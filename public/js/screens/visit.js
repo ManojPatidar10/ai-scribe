@@ -390,8 +390,8 @@ function PatientTab({ enc, onSaved }) {
           </div>`,
         )}
         <div class="note-section">
-          <span class="note-label">Next visit</span>
-          <${Write} label="Next visit" value=${english.follow_up} placeholder="No review visit planned" readOnly=${final} onInput=${(v) => edit((e) => { e.follow_up = v; })} />
+          <span class="note-label">When to come back</span>
+          <${Write} label="When to come back" value=${english.follow_up} placeholder="No review visit planned" readOnly=${final} onInput=${(v) => edit((e) => { e.follow_up = v; })} />
         </div>
         ${!final && html`<button class="btn" type="button" disabled=${!dirty || Boolean(busy)} onClick=${() => translate(language, true)}>
           ${language === "en-IN" ? "Save changes" : `Save and translate again into ${languageLabel(language)}`}

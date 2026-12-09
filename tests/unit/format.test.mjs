@@ -6,9 +6,9 @@ import {
 } from "../../public/js/lib/format.js";
 
 const labels = {
-  title: "Your visit summary", summary: "About your visit", medicines: "Your medicines", how_to_take: "How to take",
+  title: "Summary of your consultation with the doctor", summary: "Your health problem", medicines: "Your medicines", how_to_take: "How to take",
   duration: "For how long", purpose: "What it is for", tests: "Tests to get done", do: "What to do", avoid: "What to avoid",
-  warning_signs: "See the doctor at once if this happens", follow_up: "Next visit", disclaimer: "d",
+  warning_signs: "See the doctor at once if this happens", follow_up: "When to come back", disclaimer: "d",
 };
 
 test("formatWhen: today, yesterday, this year, earlier years", () => {
@@ -60,14 +60,14 @@ test("summaryToText and summaryToSpeech", () => {
     tests: [], do: ["Gargle with warm water"], avoid: [], warning_signs: ["Difficulty breathing"], follow_up: "After 3 days",
   };
   const text = summaryToText(summary, labels);
-  assert.ok(text.startsWith("Your visit summary\n\nYou have a throat infection."));
+  assert.ok(text.startsWith("Summary of your consultation with the doctor\n\nYou have a throat infection."));
   assert.ok(text.includes("1. Azithromycin 500 mg. once a day. 3 days. infection"));
   assert.ok(text.includes("What to do:\n- Gargle with warm water"));
   assert.ok(!text.includes("What to avoid"));
-  assert.ok(text.endsWith("Next visit: After 3 days"));
+  assert.ok(text.endsWith("When to come back: After 3 days"));
   const speech = summaryToSpeech(summary, labels);
   assert.ok(!speech.includes("- "));
-  assert.ok(!speech.startsWith("Your visit summary"));
+  assert.ok(!speech.startsWith("Summary of your consultation"));
 });
 
 test("linesToList", () => {

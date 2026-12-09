@@ -66,8 +66,8 @@ export interface SummaryLabels {
 }
 
 export const ENGLISH_LABELS: SummaryLabels = {
-  title: "Your visit summary",
-  summary: "About your visit",
+  title: "Summary of your consultation with the doctor",
+  summary: "Your health problem",
   medicines: "Your medicines",
   how_to_take: "How to take",
   duration: "For how long",
@@ -76,7 +76,7 @@ export const ENGLISH_LABELS: SummaryLabels = {
   do: "What to do",
   avoid: "What to avoid",
   warning_signs: "See the doctor at once if this happens",
-  follow_up: "Next visit",
+  follow_up: "When to come back",
   disclaimer: "This summary was prepared with an AI tool and checked by your doctor. If anything is unclear, ask your doctor.",
 };
 
@@ -335,11 +335,14 @@ export function buildLocaliseUserPrompt(summary: PatientSummary, language: Langu
 
 export const CONSENT_SYSTEM_PROMPT = `You translate a short patient consent statement from English into an Indian language.
 
+You receive one flat JSON object. Translate every value and return a JSON object with exactly the same keys.
+
 Rules:
-1. Translate every string value into the target language and its usual script. Keep all JSON keys exactly as they are.
+1. Translate every value into the target language and its usual script. Never leave a value in English.
 2. Use simple, respectful, everyday words that a person with primary schooling understands.
 3. Keep the meaning exact. Do not add reassurance, do not remove any point, and do not make agreeing sound expected.
-4. Reply with ONE JSON object in the same shape as the input and nothing else.`;
+4. "agree" and "decline" are the labels of two buttons the patient taps to answer the question.
+5. Reply with ONE JSON object and nothing else.`;
 
 function normaliseMedication(m: unknown): Medication | null {
   if (!m || typeof m !== "object") {

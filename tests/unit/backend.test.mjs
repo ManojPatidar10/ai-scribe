@@ -12,7 +12,7 @@ import {
   reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt, hasForeignScript,
 } from "../../supabase/functions/scribe/prompts.ts";
 import { MEDICINE_KEYTERMS } from "../../supabase/functions/scribe/keyterms.ts";
-import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
+import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, flattenConsent, normaliseConsent, rebuildConsent } from "../../supabase/functions/scribe/consent.ts";
 import { checkFixture, FIXTURES } from "../../supabase/functions/scribe/fixtures.ts";
 import { getLanguage, isLanguageCode, isSpokenLanguage, LANGUAGES } from "../../supabase/functions/scribe/languages.ts";
 
@@ -342,7 +342,7 @@ test("summaryToText lists medicines and sections in order", () => {
   assert.ok(text.startsWith("You have a throat infection"));
   assert.ok(text.includes("1. Azithromycin 500 mg. once a day. 3 days. infection"));
   assert.ok(text.includes("See the doctor at once if this happens:\n- Difficulty breathing"));
-  assert.ok(!text.includes("Next visit"), "empty follow-up is omitted");
+  assert.ok(!text.includes("When to come back"), "empty follow-up is omitted");
 });
 
 test("prompts carry the transcript, the context and the safety rules", () => {
@@ -372,6 +372,17 @@ test("normaliseConsent rejects a translation that dropped a point or a button", 
   assert.equal(normaliseConsent({ ...CONSENT_ENGLISH, points: CONSENT_ENGLISH.points.slice(1) }), null);
   assert.equal(normaliseConsent({ ...CONSENT_ENGLISH, decline: "" }), null);
   assert.equal(normaliseConsent("not an object"), null);
+});
+
+test("consent flattens to lines and rebuilds only when every line is present", () => {
+  const lines = flattenConsent(CONSENT_ENGLISH);
+  assert.deepEqual(Object.keys(lines), ["title", "intro", "point1", "point2", "point3", "point4", "point5", "point6", "question", "agree", "decline"]);
+  assert.deepEqual(rebuildConsent(lines), CONSENT_ENGLISH);
+  const { point4: _dropped, ...partial } = lines;
+  assert.equal(rebuildConsent(partial), null);
+  assert.equal(rebuildConsent({ ...lines, agree: "" }), null);
+  // An "echo" of the English must be detectable line by line.
+  assert.ok(Object.entries(lines).every(([k, text]) => lineProblem(text, lines[k]) === "untranslated"));
 });
 
 // ---- languages ------------------------------------------------------------------------

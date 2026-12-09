@@ -52,6 +52,23 @@ export function normaliseConsent(raw: unknown): ConsentContent | null {
   return out;
 }
 
+/** The consent statement as flat lines, for line-by-line translation and checking. */
+export function flattenConsent(c: ConsentContent): Record<string, string> {
+  const out: Record<string, string> = { title: c.title, intro: c.intro };
+  c.points.forEach((p, i) => { out[`point${i + 1}`] = p; });
+  out.question = c.question;
+  out.agree = c.agree;
+  out.decline = c.decline;
+  return out;
+}
+
+/** Rebuild a consent statement from translated lines. Null if any line is missing. */
+export function rebuildConsent(lines: Record<string, unknown>): ConsentContent | null {
+  const points: unknown[] = [];
+  for (let i = 1; i <= CONSENT_ENGLISH.points.length; i++) points.push(lines[`point${i}`]);
+  return normaliseConsent({ title: lines.title, intro: lines.intro, points, question: lines.question, agree: lines.agree, decline: lines.decline });
+}
+
 export function consentToSpeech(c: ConsentContent): string {
   return [c.title + ".", c.intro, ...c.points, c.question].join(" ");
 }

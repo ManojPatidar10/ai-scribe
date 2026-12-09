@@ -59,7 +59,7 @@ import {
   translationWarnings,
   untranslatedItems,
 } from "./prompts.ts";
-import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "./consent.ts";
+import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, flattenConsent, normaliseConsent, rebuildConsent } from "./consent.ts";
 import { checkFixture, FIXTURES } from "./fixtures.ts";
 import { MEDICINE_KEYTERMS } from "./keyterms.ts";
 
@@ -67,7 +67,7 @@ const VERSION = "1.0.0";
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
 const STT_MODE = "codemix"; // keeps English medical words in English letters inside Indian-language text
 const STT_USE_KEYTERMS = true; // nudge recognition towards common medicine names (see keyterms.ts)
-const LABELS_VERSION = "v2"; // bump when ENGLISH_LABELS in prompts.ts changes
+const LABELS_VERSION = "v3"; // bump when ENGLISH_LABELS in prompts.ts changes
 
 // ---------------------------------------------------------------- database
 
@@ -179,6 +179,14 @@ async function updateEncounter(id: string, patch: Row): Promise<Row> {
 
 // ---------------------------------------------------------------- consent
 
+/** True when every line of a consent statement is present and really translated. */
+function consentIsTranslated(content: unknown): boolean {
+  const c = normaliseConsent(content);
+  if (!c) return false;
+  const lines = flattenConsent(c);
+  return Object.entries(flattenConsent(CONSENT_ENGLISH)).every(([k, text]) => !lineProblem(text, lines[k]));
+}
+
 async function getConsent(lang: string) {
   if (lang === "en-IN") {
     return { language: lang, version: CONSENT_VERSION, content: CONSENT_ENGLISH, source: "master", translated: true };
@@ -189,17 +197,31 @@ async function getConsent(lang: string) {
     .eq("language_code", lang)
     .eq("version", CONSENT_VERSION)
     .maybeSingle();
-  if (cached?.content) {
+  if (cached?.content && consentIsTranslated(cached.content)) {
     return { language: lang, version: CONSENT_VERSION, content: cached.content, source: cached.source, translated: true };
   }
   const language = getLanguage(lang)!;
-  const user = `Target language: ${language.name} (${language.native}), language code ${language.code}.\n\nTranslate this JSON:\n${JSON.stringify(CONSENT_ENGLISH, null, 2)}`;
+  const source = flattenConsent(CONSENT_ENGLISH);
   try {
-    const r = await generateJson(await sarvamKey(), CONSENT_SYSTEM_PROMPT, user, { maxTokens: 2500 });
-    const content = normaliseConsent(r.data);
-    if (content) {
-      await db().from("consent_texts").upsert({ language_code: lang, version: CONSENT_VERSION, content, source: `machine:${r.model}` });
-      return { language: lang, version: CONSENT_VERSION, content, source: `machine:${r.model}`, translated: true };
+    const key = await sarvamKey();
+    let lines: Record<string, string> = {};
+    let model = "sarvam-translate:v1";
+    try {
+      const user = `Target language: ${language.name} (${language.native}), language code ${language.code}.\n\nTranslate every value of this JSON object:\n${JSON.stringify(source, null, 2)}`;
+      const r = await generateJson(key, CONSENT_SYSTEM_PROMPT, user, { maxTokens: 2500 });
+      if (r.data && typeof r.data === "object") lines = { ...(r.data as Record<string, string>) };
+      model = r.model;
+    } catch (err) {
+      if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
+      console.error("consent translation failed:", err instanceof Error ? err.message : err);
+    }
+    // Any line the model dropped or left in English goes to the translation model.
+    await repairLines(key, source, lines, lang);
+    const content = rebuildConsent(lines);
+    if (content && consentIsTranslated(content)) {
+      // A new wording replaces any cached read-aloud audio made from the old one.
+      await db().from("consent_texts").upsert({ language_code: lang, version: CONSENT_VERSION, content, source: `machine:${model}`, audio_mp3_base64: null });
+      return { language: lang, version: CONSENT_VERSION, content, source: `machine:${model}`, translated: true };
     }
   } catch (err) {
     if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
