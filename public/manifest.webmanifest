@@ -1,0 +1,10 @@
+{
+  "name": "AI Scribe",
+  "short_name": "AI Scribe",
+  "description": "Records a consultation with consent and writes the notes, in 22 Indian languages.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#e6ede8",
+  "theme_color": "#e6ede8",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

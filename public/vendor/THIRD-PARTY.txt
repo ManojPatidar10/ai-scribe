@@ -1,0 +1,11 @@
+Third-party files bundled with AI Scribe
+========================================
+
+vendor/preact-htm.js
+  htm 3.1.1 (Apache-2.0, Google LLC) bundled with Preact 10.29.8 (MIT, Jason Miller).
+  https://github.com/developit/htm  https://github.com/preactjs/preact
+
+fonts/atkinson-hyperlegible-next-*.woff2
+  Atkinson Hyperlegible Next, Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors.
+  SIL Open Font License 1.1. https://github.com/googlefonts/atkinson-hyperlegible-next
+  Designed by the Braille Institute for readers with low vision.

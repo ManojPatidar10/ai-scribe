@@ -1,0 +1,270 @@
+// Unit tests for the backend's pure logic (supabase/functions/scribe/*.ts).
+// Node 22.18+ runs TypeScript files directly by stripping the types.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  asStringList, base64ToBytes, buildWav, bytesToBase64, extractJson, parseWav, splitForSpeech, timingSafeEqual,
+} from "../../supabase/functions/scribe/util.ts";
+import {
+  ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
+  normalisePatientSummary, summaryToText, translationWarnings, buildNoteUserPrompt, buildLocaliseUserPrompt,
+  NOTE_SYSTEM_PROMPT,
+} from "../../supabase/functions/scribe/prompts.ts";
+import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
+import { checkFixture, FIXTURES } from "../../supabase/functions/scribe/fixtures.ts";
+import { getLanguage, isLanguageCode, isSpokenLanguage, LANGUAGES } from "../../supabase/functions/scribe/languages.ts";
+
+// ---- extractJson: models do not always return clean JSON -------------------
+
+test("extractJson: plain JSON", () => {
+  assert.deepEqual(extractJson('{"a": 1}'), { a: 1 });
+});
+
+test("extractJson: JSON inside a code fence with chatter around it", () => {
+  assert.deepEqual(extractJson('Here is the note:\n```json\n{"a": {"b": [1, 2]}}\n```\nHope this helps.'), { a: { b: [1, 2] } });
+});
+
+test("extractJson: ignores a <think> block and text after the object", () => {
+  assert.deepEqual(extractJson('<think>{"draft": true}</think> Sure. {"a": "x"} Done.'), { a: "x" });
+});
+
+test("extractJson: braces inside strings do not confuse it", () => {
+  assert.deepEqual(extractJson('note: {"a": "use } carefully {", "b": "quote \\" here"} end'), { a: "use } carefully {", b: 'quote " here' });
+});
+
+test("extractJson: Indian-language text survives", () => {
+  assert.deepEqual(extractJson('{"सलाह": "दिन में 3 बार"}'), { "सलाह": "दिन में 3 बार" });
+});
+
+test("extractJson: throws when there is no JSON, or it is cut off", () => {
+  assert.throws(() => extractJson("I could not write the note."));
+  assert.throws(() => extractJson('{"a": {"b": 1}'));
+});
+
+// ---- small helpers ------------------------------------------------------------
+
+test("timingSafeEqual", () => {
+  assert.equal(timingSafeEqual("ABCD-1234", "ABCD-1234"), true);
+  assert.equal(timingSafeEqual("ABCD-1234", "ABCD-1235"), false);
+  assert.equal(timingSafeEqual("ABCD", "ABCD-1234"), false);
+  assert.equal(timingSafeEqual("", ""), true);
+});
+
+test("base64 round trip, including a data: prefix", () => {
+  const bytes = Uint8Array.from({ length: 70000 }, (_, i) => (i * 31) % 256);
+  const b64 = bytesToBase64(bytes);
+  assert.deepEqual(base64ToBytes(b64), bytes);
+  assert.deepEqual(base64ToBytes("data:audio/wav;base64," + b64), bytes);
+});
+
+test("WAV build and parse round trip", () => {
+  const pcm = Uint8Array.from([1, 0, 2, 0, 3, 0, 4, 0]);
+  const wav = buildWav(pcm, 16000);
+  const parsed = parseWav(wav);
+  assert.equal(parsed.sampleRate, 16000);
+  assert.equal(parsed.channels, 1);
+  assert.equal(parsed.bitsPerSample, 16);
+  assert.deepEqual(Array.from(parsed.pcm), Array.from(pcm));
+  assert.throws(() => parseWav(new Uint8Array(100)));
+});
+
+test("asStringList strips list markers but keeps real numbers", () => {
+  assert.deepEqual(asStringList(["- Drink water", "1. Rest", "2) Walk daily", "• Eat less salt"]), ["Drink water", "Rest", "Walk daily", "Eat less salt"]);
+  assert.deepEqual(asStringList(["2.5 ml syrup at night", "3 days rest", "500 mg twice"]), ["2.5 ml syrup at night", "3 days rest", "500 mg twice"]);
+  assert.deepEqual(asStringList("one\ntwo\n\n"), ["one", "two"]);
+  assert.deepEqual(asStringList(null), []);
+  assert.deepEqual(asStringList(["", "  ", "x"]), ["x"]);
+});
+
+test("splitForSpeech keeps every piece under the limit and loses nothing", () => {
+  const sentence = "यह एक लंबा वाक्य है जो बार बार दोहराया जाता है। ";
+  const text = sentence.repeat(120).trim();
+  const parts = splitForSpeech(text, 2000);
+  assert.ok(parts.length > 1);
+  for (const p of parts) assert.ok(p.length <= 2000, `piece of ${p.length}`);
+  assert.equal(parts.join(" ").replace(/\s+/g, " "), text.replace(/\s+/g, " "));
+  assert.deepEqual(splitForSpeech("short text"), ["short text"]);
+});
+
+// ---- note and summary shapes --------------------------------------------------
+
+test("normaliseClinicianNote fills every field even from an empty reply", () => {
+  const note = normaliseClinicianNote(null);
+  assert.equal(note.chief_complaint, "");
+  assert.deepEqual(note.plan.medications, []);
+  assert.deepEqual(note.needs_review, []);
+  assert.equal(isEmptyNote(note), true);
+});
+
+test("normaliseClinicianNote keeps good data and repairs odd shapes", () => {
+  const note = normaliseClinicianNote({
+    chief_complaint: "  Fever for 3 days ",
+    assessment: ["Throat infection", "Diabetes"],
+    plan: {
+      medications: [
+        { name: "Azithromycin", dose: "500 mg", frequency: "once a day", duration: "3 days", instructions: null },
+        "Paracetamol 650",
+        {},
+        null,
+      ],
+      advice: "Warm water gargles\nAvoid cold water",
+      follow_up: 14,
+    },
+    needs_review: ["- Dose of paracetamol [?]"],
+    unknown_field: "ignored",
+  });
+  assert.equal(note.chief_complaint, "Fever for 3 days");
+  assert.equal(note.assessment, "Throat infection; Diabetes");
+  assert.equal(note.plan.medications.length, 2);
+  assert.equal(note.plan.medications[1].name, "Paracetamol 650");
+  assert.deepEqual(note.plan.advice, ["Warm water gargles", "Avoid cold water"]);
+  assert.equal(note.plan.follow_up, "14");
+  assert.deepEqual(note.needs_review, ["Dose of paracetamol [?]"]);
+  assert.equal(isEmptyNote(note), false);
+  assert.equal("unknown_field" in note, false);
+});
+
+test("normalisePatientSummary", () => {
+  const s = normalisePatientSummary({ summary: "You have a throat infection.", medicines: [{ name: "Azithromycin 500 mg", how_to_take: "once a day" }, { purpose: "nothing useful" }], do: ["Rest"], follow_up: null });
+  assert.equal(s.medicines.length, 1);
+  assert.equal(s.medicines[0].duration, "");
+  assert.deepEqual(s.tests, []);
+  assert.equal(s.follow_up, "");
+});
+
+test("normaliseLabels falls back to English for anything missing", () => {
+  const labels = normaliseLabels({ title: "आपकी विज़िट का सार", medicines: "" });
+  assert.equal(labels.title, "आपकी विज़िट का सार");
+  assert.equal(labels.medicines, ENGLISH_LABELS.medicines);
+  assert.equal(Object.keys(labels).length, Object.keys(ENGLISH_LABELS).length);
+});
+
+// ---- translation safety checks ---------------------------------------------------
+
+const english = normalisePatientSummary({
+  summary: "You have a throat infection with fever for 3 days.",
+  medicines: [
+    { name: "Azithromycin 500 mg", how_to_take: "once a day", duration: "3 days", purpose: "infection" },
+    { name: "Paracetamol 650 mg", how_to_take: "3 times a day after food", duration: "", purpose: "fever" },
+  ],
+  do: ["Gargle with warm water"],
+  avoid: ["Cold water"],
+  warning_signs: ["Difficulty breathing"],
+  follow_up: "",
+});
+
+test("translationWarnings: a faithful translation raises nothing", () => {
+  const hindi = normalisePatientSummary({
+    summary: "आपको 3 दिनों से गले में इन्फेक्शन और बुखार है।",
+    medicines: [
+      { name: "Azithromycin 500 mg", how_to_take: "दिन में एक बार", duration: "3 दिन", purpose: "इन्फेक्शन" },
+      { name: "Paracetamol 650 mg", how_to_take: "दिन में 3 बार, खाने के बाद", duration: "", purpose: "बुखार" },
+    ],
+    do: ["गुनगुने पानी से गरारे करें"],
+    avoid: ["ठंडा पानी"],
+    warning_signs: ["साँस लेने में तकलीफ़"],
+    follow_up: "",
+  });
+  assert.deepEqual(translationWarnings(english, hindi), []);
+});
+
+test("translationWarnings: catches a dropped medicine, a dropped item and a changed number", () => {
+  const bad = normalisePatientSummary({
+    summary: "आपको 3 दिनों से गले में इन्फेक्शन है।",
+    medicines: [{ name: "Azithromycin 500 mg", how_to_take: "दिन में एक बार", duration: "5 दिन", purpose: "" }],
+    do: ["गरारे करें"],
+    avoid: [],
+    warning_signs: ["साँस लेने में तकलीफ़"],
+    follow_up: "",
+  });
+  const warnings = translationWarnings(english, bad);
+  assert.ok(warnings.some((w) => w.includes("Paracetamol 650 mg")), "missing medicine");
+  assert.ok(warnings.some((w) => w.includes('"medicines"')), "medicine count");
+  assert.ok(warnings.some((w) => w.includes('"avoid"')), "avoid count");
+  assert.ok(warnings.some((w) => w.includes("650")), "lost number");
+  assert.deepEqual(missingMedicines(english, bad), ["Paracetamol 650 mg"]);
+});
+
+test("translationWarnings: medicine names marked [?] are still matched", () => {
+  const en = normalisePatientSummary({ summary: "x", medicines: [{ name: "Pantoprazole [?] 40 mg", how_to_take: "before food" }] });
+  const local = normalisePatientSummary({ summary: "எக்ஸ்", medicines: [{ name: "Pantoprazole 40 mg", how_to_take: "சாப்பாட்டுக்கு முன்" }] });
+  assert.deepEqual(missingMedicines(en, local), []);
+});
+
+test("summaryToText lists medicines and sections in order", () => {
+  const text = summaryToText(english, ENGLISH_LABELS);
+  assert.ok(text.startsWith("You have a throat infection"));
+  assert.ok(text.includes("1. Azithromycin 500 mg. once a day. 3 days. infection"));
+  assert.ok(text.includes("See the doctor quickly if:\n- Difficulty breathing"));
+  assert.ok(!text.includes("Next visit"), "empty follow-up is omitted");
+});
+
+test("prompts carry the transcript, the context and the safety rules", () => {
+  const prompt = buildNoteUserPrompt({ transcript: "Doctor: hello", patientAge: "45", patientSex: "F", spokenLanguage: "Hindi" });
+  assert.ok(prompt.includes("Doctor: hello") && prompt.includes("Patient age: 45") && prompt.includes("Hindi"));
+  assert.ok(!buildNoteUserPrompt({ transcript: "x" }).includes("Context entered"));
+  assert.match(NOTE_SYSTEM_PROMPT, /Never invent/);
+  assert.match(NOTE_SYSTEM_PROMPT, /needs_review/);
+  const loc = buildLocaliseUserPrompt(english, getLanguage("ta-IN"));
+  assert.ok(loc.includes("Tamil") && loc.includes("Azithromycin 500 mg") && loc.includes("warning_signs"));
+});
+
+// ---- consent wording ---------------------------------------------------------------
+
+test("English consent text says the things a patient must be told", () => {
+  const text = consentToSpeech(CONSENT_ENGLISH).toLowerCase();
+  for (const must of ["recorded", "ai", "does not keep the audio", "you can say no", "stop the recording", "deleted"]) {
+    assert.ok(text.includes(must), `consent text should mention "${must}"`);
+  }
+  assert.match(CONSENT_VERSION, /^\d{4}-\d{2}-v\d+$/);
+});
+
+test("normaliseConsent rejects a translation that dropped a point or a button", () => {
+  assert.deepEqual(normaliseConsent(CONSENT_ENGLISH), CONSENT_ENGLISH);
+  assert.equal(normaliseConsent({ ...CONSENT_ENGLISH, points: CONSENT_ENGLISH.points.slice(1) }), null);
+  assert.equal(normaliseConsent({ ...CONSENT_ENGLISH, decline: "" }), null);
+  assert.equal(normaliseConsent("not an object"), null);
+});
+
+// ---- languages ------------------------------------------------------------------------
+
+test("all 22 scheduled languages plus English are present, with unique codes", () => {
+  assert.equal(LANGUAGES.length, 23);
+  assert.equal(new Set(LANGUAGES.map((l) => l.code)).size, 23);
+  for (const l of LANGUAGES) {
+    assert.match(l.code, /^[a-z]{2,3}-IN$/);
+    assert.ok(l.name && l.native);
+  }
+  for (const code of ["hi-IN", "bn-IN", "ta-IN", "te-IN", "mr-IN", "gu-IN", "kn-IN", "ml-IN", "pa-IN", "od-IN", "as-IN", "ur-IN",
+    "ne-IN", "kok-IN", "ks-IN", "sd-IN", "sa-IN", "sat-IN", "mni-IN", "brx-IN", "mai-IN", "doi-IN", "en-IN"]) {
+    assert.ok(isLanguageCode(code), code);
+  }
+  assert.equal(isLanguageCode("fr-FR"), false);
+  assert.equal(isLanguageCode("unknown"), false);
+  assert.equal(isSpokenLanguage("unknown"), true);
+  assert.equal(getLanguage("ur-IN").rtl, true);
+});
+
+// ---- self-test scripts ------------------------------------------------------------------
+
+test("self-test scripts are well formed", () => {
+  for (const [code, f] of Object.entries(FIXTURES)) {
+    assert.equal(f.language, code);
+    assert.ok(isLanguageCode(code));
+    assert.ok(f.turns.length >= 4);
+    assert.ok(f.turns.some((t) => t.speaker === "doctor") && f.turns.some((t) => t.speaker === "patient"));
+    for (const t of f.turns) assert.ok(t.text.length > 0 && t.text.length < 2400, "each turn fits one text-to-speech request");
+    assert.ok(f.expect.length >= 8);
+  }
+});
+
+test("checkFixture passes a correct note and fails an empty one", () => {
+  const f = FIXTURES["hi-IN"];
+  const good = {
+    note: "Fever for 3 days with sore throat and cough. Takes metformin. Azithromycin 500 mg once a day, paracetamol 650 mg. Warm water gargles, avoid cold water. Return if breathing difficulty.",
+  };
+  assert.ok(checkFixture(f, good).every((c) => c.pass));
+  const empty = checkFixture(f, {});
+  assert.ok(empty.every((c) => !c.pass));
+  assert.equal(empty.length, f.expect.length);
+});

@@ -29,7 +29,7 @@ export const LANGUAGES: Language[] = [
   { code: "ks-IN", name: "Kashmiri", native: "کٲشُر", tts: false, rtl: true },
   { code: "sd-IN", name: "Sindhi", native: "سنڌي", tts: false, rtl: true },
   { code: "sa-IN", name: "Sanskrit", native: "संस्कृतम्", tts: false },
-  { code: "sat-IN", name: "Santali", native: "ᱥᱟᱱᱛᱟᱲᱤ", tts: false },
+  { code: "sat-IN", name: "Santali", native: "संताली", tts: false },
   { code: "mni-IN", name: "Manipuri", native: "মৈতৈলোন্", tts: false },
   { code: "brx-IN", name: "Bodo", native: "बड़ो", tts: false },
   { code: "mai-IN", name: "Maithili", native: "मैथिली", tts: false },

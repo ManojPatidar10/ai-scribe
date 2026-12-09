@@ -88,12 +88,12 @@ Write a faithful structured draft that the doctor will review and correct. Follo
 
 1. Use ONLY what is in the transcript. Never invent symptoms, durations, examination findings, diagnoses, medicines, doses, test results or advice. If something was not said, leave that field as an empty string or an empty list.
 2. Work out who is speaking from context: the doctor asks questions, examines, explains and prescribes; the patient or relative describes the problem.
-3. Record the diagnosis or impression only as the doctor stated or clearly implied it. Do not add your own diagnosis or differential.
+3. Record the diagnosis or impression in the doctor's own words, translated into English. Do not replace them with a more specific medical term, and do not add your own diagnosis or differential.
 4. Numbers, doses, frequencies and durations must match the transcript exactly. Convert spoken numbers to digits (for example "paanch sau" -> 500).
 5. If a word looks like a recognition mistake or is unclear (most often medicine names and doses), write your best reading followed by [?] and add one short line to needs_review saying what the doctor should verify.
 6. The clinician note is written in concise professional English whatever language was spoken. Medicine names stay in English letters.
 7. The patient summary is written in plain English that a person with primary schooling understands: short sentences, no medical jargon, addressed to the patient as "you". It will be translated into the patient's language afterwards, so avoid idioms.
-8. In the patient summary, list warning signs only if the doctor mentioned them.
+8. In the patient summary, list warning signs only if the doctor mentioned them. Do not state the form of a medicine (tablet, syrup, capsule) unless it was said.
 9. If the transcript is not a medical consultation at all (for example a microphone test), set is_consultation to false and leave everything else empty.
 
 Reply with ONE JSON object and nothing else, in exactly this shape:
@@ -136,8 +136,13 @@ Field guidance:
 - examination: findings and vital signs the doctor stated aloud.
 - investigations_reviewed: reports or test results discussed.
 - assessment: the doctor's diagnosis or impression.
-- plan.medications: one entry per medicine prescribed in this visit.
-- patient_summary.summary: two to four sentences on what the problem is and what the doctor found.`;
+- plan.medications: one entry per medicine prescribed in this visit. name is the medicine name with a capital letter ("Azithromycin"); dose is the strength ("500 mg"); frequency is written like "once a day" or "3 times a day"; instructions holds timing such as "after food".
+- plan.advice: non-medicine advice, including when to come back early.
+- plan.follow_up: the planned review visit only ("after 2 weeks with reports"). Leave empty if no review visit was planned.
+- patient_summary.summary: two to four sentences on what the problem is and what the doctor found.
+- patient_summary.medicines: name includes the strength exactly as prescribed ("Azithromycin 500 mg"); how_to_take says how much, how often and when in plain words ("once a day", "3 times a day after food"); purpose says what it is for, only if the doctor said so or it is obvious from the visit.
+- patient_summary.warning_signs: each situation in which the doctor said to come back early or urgently, one per item.
+- patient_summary.follow_up: the planned next visit only. Leave empty if none was planned.`;
 
 export function buildNoteUserPrompt(input: {
   transcript: string;
@@ -269,10 +274,11 @@ export function isEmptyNote(note: ClinicianNote): boolean {
  * from the English summary that no longer appears in the translated one.
  */
 export function missingMedicines(english: PatientSummary, local: PatientSummary): string[] {
-  const haystack = JSON.stringify(local).toLowerCase();
+  const tidy = (t: string) => t.replace(/\[\?\]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+  const haystack = tidy(JSON.stringify(local));
   return english.medicines
-    .map((m) => m.name.replace(/\[\?\]/g, "").trim())
-    .filter((name) => name && !haystack.includes(name.toLowerCase()));
+    .map((m) => m.name.replace(/\[\?\]/g, " ").replace(/\s+/g, " ").trim())
+    .filter((name) => name && !haystack.includes(tidy(name)));
 }
 
 /**

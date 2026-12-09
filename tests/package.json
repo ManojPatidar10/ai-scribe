@@ -1,0 +1,11 @@
+{
+  "name": "ai-scribe-tests",
+  "private": true,
+  "type": "module",
+  "description": "Tests for AI Scribe. Unit tests need only Node 22.18+. The end-to-end test needs Playwright and Chrome.",
+  "scripts": {
+    "test": "node --test \"unit/*.test.mjs\"",
+    "test:e2e": "node e2e/run.mjs",
+    "test:api": "node api/live-api.test.mjs"
+  }
+}
