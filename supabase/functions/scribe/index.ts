@@ -47,6 +47,7 @@ import {
   NOTE_SYSTEM_PROMPT,
   type PatientSummary,
   translationWarnings,
+  untranslatedItems,
 } from "./prompts.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "./consent.ts";
 import { checkFixture, FIXTURES } from "./fixtures.ts";
@@ -286,16 +287,30 @@ async function localiseSummary(enc: Row, lang: string, override?: unknown) {
   if (lang === "en-IN") {
     local = { language: lang, labels: ENGLISH_LABELS, summary: english, warnings: [], model: null };
   } else {
-    const r = await generateJson(await sarvamKey(), LOCALISE_SYSTEM_PROMPT, buildLocaliseUserPrompt(english, language), { maxTokens: 6000 });
-    const out = (r.data ?? {}) as Row;
-    const summary = normalisePatientSummary(out.patient_summary);
-    local = {
-      language: lang,
-      labels: normaliseLabels(out.labels),
-      summary,
-      warnings: translationWarnings(english, summary),
-      model: r.model,
+    const attempt = async (retry: boolean) => {
+      const r = await generateJson(
+        await sarvamKey(),
+        LOCALISE_SYSTEM_PROMPT,
+        buildLocaliseUserPrompt(english, language, { patientSex: enc.patient_sex, retry }),
+        { maxTokens: 6000 },
+      );
+      const out = (r.data ?? {}) as Row;
+      const summary = normalisePatientSummary(out.patient_summary);
+      const left = untranslatedItems(english, summary);
+      const warnings = translationWarnings(english, summary);
+      if (left.length) warnings.push(`Left in English: ${left.map((t) => `"${t}"`).join(", ")}.`);
+      return { language: lang, labels: normaliseLabels(out.labels), summary, warnings, model: r.model };
     };
+    local = await attempt(false);
+    if (local.warnings.length) {
+      // One more try; keep whichever translation has fewer problems.
+      try {
+        const second = await attempt(true);
+        if (second.warnings.length < local.warnings.length) local = second;
+      } catch (err) {
+        console.error("second translation attempt failed:", err instanceof Error ? err.message : err);
+      }
+    }
   }
   const patch: Row = { patient_summary_local: local, patient_summary_language: lang, summary_language: lang };
   if (override) patch.patient_summary_en = english;

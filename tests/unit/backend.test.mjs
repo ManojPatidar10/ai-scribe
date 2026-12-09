@@ -7,8 +7,8 @@ import {
 } from "../../supabase/functions/scribe/util.ts";
 import {
   ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
-  normalisePatientSummary, summaryToText, translationWarnings, buildNoteUserPrompt, buildLocaliseUserPrompt,
-  NOTE_SYSTEM_PROMPT,
+  normalisePatientSummary, summaryToText, translationWarnings, untranslatedItems, buildNoteUserPrompt, buildLocaliseUserPrompt,
+  NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT,
 } from "../../supabase/functions/scribe/prompts.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
 import { checkFixture, FIXTURES } from "../../supabase/functions/scribe/fixtures.ts";
@@ -189,6 +189,32 @@ test("translationWarnings: medicine names marked [?] are still matched", () => {
   const en = normalisePatientSummary({ summary: "x", medicines: [{ name: "Pantoprazole [?] 40 mg", how_to_take: "before food" }] });
   const local = normalisePatientSummary({ summary: "எக்ஸ்", medicines: [{ name: "Pantoprazole 40 mg", how_to_take: "சாப்பாட்டுக்கு முன்" }] });
   assert.deepEqual(missingMedicines(en, local), []);
+});
+
+test("untranslatedItems: finds values left in English, ignores medicine names and abbreviations", () => {
+  const en = normalisePatientSummary({
+    summary: "You have a throat infection.",
+    medicines: [{ name: "Azithromycin 500 mg", how_to_take: "once a day", duration: "3 days", purpose: "infection" }],
+    tests: ["ECG", "Kidney function test"],
+    do: ["Rest"],
+  });
+  const hi = normalisePatientSummary({
+    summary: "आपको गले का इन्फेक्शन है।",
+    medicines: [{ name: "Azithromycin 500 mg", how_to_take: "दिन में एक बार", duration: "3 days", purpose: "इन्फेक्शन" }],
+    tests: ["ECG", "Kidney function test"],
+    do: ["आराम करें"],
+  });
+  assert.deepEqual(untranslatedItems(en, hi), ["3 days", "Kidney function test"]);
+  assert.deepEqual(untranslatedItems(en, normalisePatientSummary({ ...hi, medicines: [{ ...hi.medicines[0], duration: "3 दिन" }], tests: ["ECG", "किडनी की जाँच"] })), []);
+});
+
+test("the translation prompt handles the patient's sex and forbids slash forms", () => {
+  const withSex = buildLocaliseUserPrompt(english, getLanguage("hi-IN"), { patientSex: "Female" });
+  assert.ok(withSex.includes("Patient's sex: Female."));
+  assert.ok(buildLocaliseUserPrompt(english, getLanguage("hi-IN")).includes("Patient's sex: not given."));
+  assert.ok(buildLocaliseUserPrompt(english, getLanguage("hi-IN"), { retry: true }).includes("Translate every value this time"));
+  assert.match(LOCALISE_SYSTEM_PROMPT, /does not depend on the patient's gender/);
+  assert.match(LOCALISE_SYSTEM_PROMPT, /Never write both forms with a slash/);
 });
 
 test("summaryToText lists medicines and sections in order", () => {

@@ -137,8 +137,9 @@ Field guidance:
 - investigations_reviewed: reports or test results discussed.
 - assessment: the doctor's diagnosis or impression.
 - plan.medications: one entry per medicine prescribed in this visit. name is the medicine name with a capital letter ("Azithromycin"); dose is the strength ("500 mg"); frequency is written like "once a day" or "3 times a day"; instructions holds timing such as "after food".
-- plan.advice: non-medicine advice, including when to come back early.
-- plan.follow_up: the planned review visit only ("after 2 weeks with reports"). Leave empty if no review visit was planned.
+- chief_complaint lists what the patient complained of, not what the doctor found on examination.
+- plan.advice: non-medicine advice. "Come back at once if ..." instructions go here, not in follow_up.
+- plan.follow_up: a scheduled review visit only ("after 2 weeks with reports"). If the doctor only said when to come back early, leave this empty.
 - patient_summary.summary: two to four sentences on what the problem is and what the doctor found.
 - patient_summary.medicines: name includes the strength exactly as prescribed ("Azithromycin 500 mg"); how_to_take says how much, how often and when in plain words ("once a day", "3 times a day after food"); purpose says what it is for, only if the doctor said so or it is obvious from the visit.
 - patient_summary.warning_signs: each situation in which the doctor said to come back early or urgently, one per item.
@@ -161,16 +162,19 @@ export function buildNoteUserPrompt(input: {
 export const LOCALISE_SYSTEM_PROMPT = `You translate a patient's visit summary from English into an Indian language for the patient to read.
 
 Rules:
-1. Translate every string value into the target language and its usual script. Keep all JSON keys exactly as they are, in English.
+1. Translate every string value into the target language and its usual script, including short values such as "3 days" or "once a day". Keep all JSON keys exactly as they are, in English.
 2. Use simple everyday words that a person with primary schooling understands, in the respectful form of address. Prefer common spoken words over formal or Sanskritised ones.
 3. Do not add, remove or soften any information. Every medicine, dose, number and instruction must be carried over exactly.
-4. Keep medicine names in English letters exactly as given. Keep numbers as digits (500, 3, 650).
-5. Keep empty strings and empty lists empty.
-6. Reply with ONE JSON object in the same shape as the input and nothing else.`;
+4. Keep every medicine name in English letters exactly as given, wherever it appears. Keep numbers as digits (500, 3, 650).
+5. If the patient's sex is given, use the matching verb forms. If it is not given, phrase each sentence so that it does not depend on the patient's gender. Never write both forms with a slash.
+6. Keep empty strings and empty lists empty.
+7. Reply with ONE JSON object in the same shape as the input and nothing else.`;
 
-export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language): string {
+export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language, opts: { patientSex?: string | null; retry?: boolean } = {}): string {
   const payload = { labels: ENGLISH_LABELS, patient_summary: summary };
-  return `Target language: ${language.name} (${language.native}), language code ${language.code}.\n\nTranslate this JSON:\n${JSON.stringify(payload, null, 2)}`;
+  const sex = opts.patientSex ? `\nPatient's sex: ${opts.patientSex}.` : "\nPatient's sex: not given.";
+  const nudge = opts.retry ? "\n\nA previous attempt left some values in English. Translate every value this time." : "";
+  return `Target language: ${language.name} (${language.native}), language code ${language.code}.${sex}\n\nTranslate this JSON:\n${JSON.stringify(payload, null, 2)}${nudge}`;
 }
 
 export const CONSENT_SYSTEM_PROMPT = `You translate a short patient consent statement from English into an Indian language.
@@ -306,6 +310,34 @@ export function translationWarnings(english: PatientSummary, local: PatientSumma
   const lost = [...numbers(english)].filter((n) => !localNumbers.has(n));
   if (lost.length) warnings.push(`These numbers do not appear as digits in the translation: ${lost.join(", ")}.`);
   return warnings;
+}
+
+/**
+ * Values that came back from translation still in English. Medicine names are meant
+ * to stay in English and are not checked; neither are all-capital abbreviations (ECG, CBC).
+ */
+export function untranslatedItems(english: PatientSummary, local: PatientSummary): string[] {
+  const out: string[] = [];
+  const same = (a: string, b: string) => {
+    const x = a.trim().toLowerCase();
+    return x.length > 0 && x === b.trim().toLowerCase() && /[a-z]{3,}/.test(a);
+  };
+  const check = (a: string | undefined, b: string | undefined) => {
+    if (a && b && same(a, b)) out.push(a.trim());
+  };
+  check(english.summary, local.summary);
+  check(english.follow_up, local.follow_up);
+  english.medicines.forEach((m, i) => {
+    const l = local.medicines[i];
+    if (!l) return;
+    check(m.how_to_take, l.how_to_take);
+    check(m.duration, l.duration);
+    check(m.purpose, l.purpose);
+  });
+  for (const key of ["tests", "do", "avoid", "warning_signs"] as const) {
+    english[key].forEach((item, i) => check(item, local[key][i]));
+  }
+  return out;
 }
 
 /** Plain text version of a patient summary, used for read-aloud and sharing. */
