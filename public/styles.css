@@ -30,6 +30,40 @@
     U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
+/* Two scripts that many phones and laptops have no font for. Each file is under 10 KB
+   and is only downloaded when a page actually shows that script. */
+@font-face {
+  font-family: "Scribe Ol Chiki";
+  src: url("/fonts/noto-sans-ol-chiki-ol-chiki-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+1C50-1C7F;
+}
+
+@font-face {
+  font-family: "Scribe Ol Chiki";
+  src: url("/fonts/noto-sans-ol-chiki-ol-chiki-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+1C50-1C7F;
+}
+
+@font-face {
+  font-family: "Scribe Meetei Mayek";
+  src: url("/fonts/noto-sans-meetei-mayek-meetei-mayek-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+AAE0-AAF6, U+ABC0-ABFF;
+}
+
+@font-face {
+  font-family: "Scribe Meetei Mayek";
+  src: url("/fonts/noto-sans-meetei-mayek-meetei-mayek-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+AAE0-AAF6, U+ABC0-ABFF;
+}
+
 :root {
   --desk: #e6ede8;
   --desk-deep: #d4dfd7;
@@ -45,7 +79,7 @@
   --margin-line: #e9a3ac;
   --ok: #1c6e46;
 
-  --font: "Atkinson Next", "Noto Sans", system-ui, -apple-system, "Segoe UI", "Nirmala UI", "Noto Sans Devanagari",
+  --font: "Atkinson Next", "Scribe Ol Chiki", "Scribe Meetei Mayek", "Noto Sans", system-ui, -apple-system, "Segoe UI", "Nirmala UI", "Noto Sans Devanagari",
     "Noto Sans Bengali", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Gujarati", "Noto Sans Kannada",
     "Noto Sans Malayalam", "Noto Sans Gurmukhi", "Noto Sans Oriya", "Noto Nastaliq Urdu", "Noto Sans Ol Chiki", sans-serif;
 

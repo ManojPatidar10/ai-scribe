@@ -257,6 +257,13 @@ try {
   await page.getByRole("tab", { name: "Doctor's note" }).waitFor({ timeout: 30000 });
   check("after the problem is fixed, the kept audio is transcribed and the note is written", true);
 
+  // ---- scripts without a system font ---------------------------------------------------------------
+  const fontsOk = await page.evaluate(async () => {
+    await Promise.all([document.fonts.load('700 20px "Scribe Ol Chiki"', "ᱥᱟᱱᱛᱟᱲᱤ"), document.fonts.load('700 20px "Scribe Meetei Mayek"', "ꯃꯤꯇꯩꯂꯣꯟ")]);
+    return document.fonts.check('700 20px "Scribe Ol Chiki"', "ᱥᱟᱱᱛᱟᱲᱤ") && document.fonts.check('700 20px "Scribe Meetei Mayek"', "ꯃꯤꯇꯩꯂꯣꯟ");
+  });
+  check("bundled fonts for the Santali and Manipuri scripts load", fontsOk);
+
   // ---- sign out ------------------------------------------------------------------------------------
   await button("Sign out").click();
   await page.getByLabel("Clinic access code").waitFor();

@@ -49,7 +49,7 @@ fake microphone plays a generated sound file with speech-like bursts and pauses.
 serves the app under the same security headers as production, and inspects every audio
 chunk the browser uploads the way the speech service would.
 
-44 checks, all passing (10 December 2026). Screenshots land in `tests/e2e/artifacts/`.
+45 checks, all passing (10 December 2026). Screenshots land in `tests/e2e/artifacts/`.
 
 - **Sign-in:** wrong code refused; right code accepted however it is typed; sign-out
   forgets the code.
@@ -67,7 +67,8 @@ chunk the browser uploads the way the speech service would.
   their mind" during recording deletes everything.
 - **Failure:** when credits run out the screen says so, the audio is kept, and "Try again"
   finishes the transcript once the problem is fixed.
-- **Hygiene:** runs under the production Content-Security-Policy with no console errors.
+- **Hygiene:** runs under the production Content-Security-Policy with no console errors; the
+  bundled fonts for the Santali and Manipuri scripts load.
 
 ## 3. Live self test (deployed backend)
 

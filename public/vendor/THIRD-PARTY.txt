@@ -9,3 +9,8 @@ fonts/atkinson-hyperlegible-next-*.woff2
   Atkinson Hyperlegible Next, Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors.
   SIL Open Font License 1.1. https://github.com/googlefonts/atkinson-hyperlegible-next
   Designed by the Braille Institute for readers with low vision.
+
+fonts/noto-sans-ol-chiki-*.woff2, fonts/noto-sans-meetei-mayek-*.woff2
+  Noto Sans Ol Chiki and Noto Sans Meetei Mayek, Copyright The Noto Project Authors.
+  SIL Open Font License 1.1. https://github.com/notofonts
+  Bundled because many devices have no font for the Santali and Manipuri scripts.
