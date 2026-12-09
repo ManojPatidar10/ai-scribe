@@ -8,7 +8,7 @@ import {
 const labels = {
   title: "Your visit summary", summary: "What we discussed", medicines: "Your medicines", how_to_take: "How to take",
   duration: "For how long", purpose: "What it is for", tests: "Tests to get done", do: "What to do", avoid: "What to avoid",
-  warning_signs: "See the doctor quickly if", follow_up: "Next visit", disclaimer: "d",
+  warning_signs: "See the doctor at once if this happens", follow_up: "Next visit", disclaimer: "d",
 };
 
 test("formatWhen: today, yesterday, this year, earlier years", () => {

@@ -37,10 +37,13 @@ import { activeProvider, generateJson } from "./llm.ts";
 import {
   buildLocaliseUserPrompt,
   buildNoteUserPrompt,
+  buildTranslationCheckPrompt,
   CONSENT_SYSTEM_PROMPT,
   ENGLISH_LABELS,
   flattenForTranslation,
+  groundingWarnings,
   isEmptyNote,
+  LABELS_SYSTEM_PROMPT,
   lineProblem,
   LOCALISE_SYSTEM_PROMPT,
   normaliseClinicianNote,
@@ -49,6 +52,10 @@ import {
   NOTE_SYSTEM_PROMPT,
   type PatientSummary,
   rebuildFromTranslation,
+  reconcileSummaryWithPlan,
+  type SummaryLabels,
+  TRANSLATION_CHECK_PROMPT,
+  translationCheckWarnings,
   translationWarnings,
   untranslatedItems,
 } from "./prompts.ts";
@@ -59,7 +66,8 @@ import { MEDICINE_KEYTERMS } from "./keyterms.ts";
 const VERSION = "1.0.0";
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
 const STT_MODE = "codemix"; // keeps English medical words in English letters inside Indian-language text
-const STT_USE_KEYTERMS = false; // nudge recognition towards common medicine names (see keyterms.ts)
+const STT_USE_KEYTERMS = true; // nudge recognition towards common medicine names (see keyterms.ts)
+const LABELS_VERSION = "v1"; // bump when ENGLISH_LABELS in prompts.ts changes
 
 // ---------------------------------------------------------------- database
 
@@ -267,7 +275,10 @@ async function summariseEncounter(enc: Row) {
   );
   const out = (r.data ?? {}) as Row;
   const note = normaliseClinicianNote(out.clinician_note);
-  const summary = normalisePatientSummary(out.patient_summary);
+  // Two checks that do not rely on the model: every prescribed medicine and dose must
+  // be in the transcript as written, and must reach the patient's summary.
+  note.needs_review = [...new Set([...note.needs_review, ...groundingWarnings(note, transcript)])].slice(0, 15);
+  const summary = reconcileSummaryWithPlan(note, normalisePatientSummary(out.patient_summary));
   const isConsultation = out.is_consultation !== false && !isEmptyNote(note);
   const updated = await updateEncounter(enc.id, {
     clinician_note: note,
@@ -283,6 +294,54 @@ async function summariseEncounter(enc: Row) {
   return { encounter: updated, is_consultation: isConsultation };
 }
 
+/** Repair lines the model dropped, left in English or changed a number in, one at a time. */
+async function repairLines(key: string, source: Record<string, string>, lines: Record<string, string>, lang: string, gender?: "Male" | "Female"): Promise<number> {
+  let repaired = 0;
+  for (const [k, text] of Object.entries(source)) {
+    const problem = lineProblem(text, lines[k]);
+    if (!problem || repaired >= 15) continue;
+    try {
+      const fixed = await translateText(key, text, lang, { speakerGender: gender });
+      if (!fixed) continue;
+      // Take the repair if it is clean, or if what we had was missing or untranslated.
+      if (!lineProblem(text, fixed) || problem !== "numbers") {
+        lines[k] = fixed;
+        repaired++;
+      }
+    } catch (err) {
+      if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
+      console.error(`line repair failed for ${k}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return repaired;
+}
+
+/** Headings of the patient handout in a language: translated once, then cached. */
+async function getLabels(lang: string): Promise<{ labels: SummaryLabels; source: string }> {
+  if (lang === "en-IN") return { labels: ENGLISH_LABELS, source: "master" };
+  const { data: cached } = await db().from("label_texts").select("labels,source").eq("language_code", lang).eq("version", LABELS_VERSION).maybeSingle();
+  if (cached?.labels) return { labels: normaliseLabels(cached.labels), source: cached.source };
+  const language = getLanguage(lang)!;
+  const key = await sarvamKey();
+  const source = { ...ENGLISH_LABELS } as Record<string, string>;
+  let lines: Record<string, string> = {};
+  let model = "sarvam-translate:v1";
+  try {
+    const r = await generateJson(key, LABELS_SYSTEM_PROMPT, `Target language: ${language.name} (${language.native}), language code ${language.code}.\n\nTranslate every value of this JSON object:\n${JSON.stringify(source, null, 2)}`, { maxTokens: 1500 });
+    if (r.data && typeof r.data === "object") lines = { ...(r.data as Record<string, string>) };
+    model = r.model;
+  } catch (err) {
+    if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
+    console.error("label translation failed:", err instanceof Error ? err.message : err);
+  }
+  await repairLines(key, source, lines, lang);
+  const complete = Object.entries(source).every(([k, text]) => !lineProblem(text, lines[k]));
+  const labels = normaliseLabels(lines);
+  // Only a complete set is cached; an incomplete one is retried on the next visit.
+  if (complete) await db().from("label_texts").upsert({ language_code: lang, version: LABELS_VERSION, labels, source: `machine:${model}` });
+  return { labels, source: complete ? `machine:${model}` : "partial" };
+}
+
 async function localiseSummary(enc: Row, lang: string, override?: unknown) {
   const language = getLanguage(lang)!;
   const english: PatientSummary = normalisePatientSummary(override ?? enc.patient_summary_en);
@@ -295,28 +354,29 @@ async function localiseSummary(enc: Row, lang: string, override?: unknown) {
   } else {
     const key = await sarvamKey();
     const source = flattenForTranslation(english);
-    const r = await generateJson(key, LOCALISE_SYSTEM_PROMPT, buildLocaliseUserPrompt(english, language, { patientSex: enc.patient_sex }), { maxTokens: 6000 });
-    const lines = (r.data && typeof r.data === "object" ? { ...(r.data as Row) } : {}) as Record<string, string>;
-    // Repair any line the model dropped, left in English or changed a number in, using
-    // the dedicated translation model one line at a time.
     const gender = /^f/i.test(enc.patient_sex ?? "") ? "Female" : /^m/i.test(enc.patient_sex ?? "") ? "Male" : undefined;
-    let repaired = 0;
-    for (const [k, text] of Object.entries(source)) {
-      if (!lineProblem(text, lines[k]) || repaired >= 15) continue;
-      try {
-        const fixed = await translateText(key, text, lang, { speakerGender: gender });
-        if (fixed && !lineProblem(text, fixed)) { lines[k] = fixed; repaired++; }
-        else if (fixed && lineProblem(text, lines[k]) !== "numbers") { lines[k] = fixed; repaired++; }
-      } catch (err) {
-        if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
-        console.error(`line repair failed for ${k}:`, err instanceof Error ? err.message : err);
-      }
-    }
-    const rebuilt = rebuildFromTranslation(english, lines);
-    const warnings = translationWarnings(english, rebuilt.summary);
-    const left = untranslatedItems(english, rebuilt.summary);
+    const [{ labels }, r] = await Promise.all([
+      getLabels(lang),
+      generateJson(key, LOCALISE_SYSTEM_PROMPT, buildLocaliseUserPrompt(english, language, { patientSex: enc.patient_sex }), { maxTokens: 6000 }),
+    ]);
+    const lines = (r.data && typeof r.data === "object" ? { ...(r.data as Row) } : {}) as Record<string, string>;
+    const repaired = await repairLines(key, source, lines, lang, gender);
+    const summary = rebuildFromTranslation(english, lines);
+
+    // Mechanical checks first, then a second model pass that compares meaning line by line.
+    const warnings = translationWarnings(english, summary);
+    const left = untranslatedItems(english, summary);
     if (left.length) warnings.push(`Left in English: ${left.map((t) => `"${t}"`).join(", ")}.`);
-    local = { language: lang, labels: rebuilt.labels, summary: rebuilt.summary, warnings, model: r.model, repaired_lines: repaired };
+    let meaningChecked = false;
+    try {
+      const check = await generateJson(key, TRANSLATION_CHECK_PROMPT, buildTranslationCheckPrompt(source, lines, language), { maxTokens: 1500 });
+      warnings.push(...translationCheckWarnings(check.data, source));
+      meaningChecked = true;
+    } catch (err) {
+      if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
+      console.error("translation meaning check failed:", err instanceof Error ? err.message : err);
+    }
+    local = { language: lang, labels, summary, warnings, model: r.model, repaired_lines: repaired, meaning_checked: meaningChecked };
   }
   const patch: Row = { patient_summary_local: local, patient_summary_language: lang, summary_language: lang };
   if (override) patch.patient_summary_en = english;
@@ -405,6 +465,13 @@ async function selfTest(url: URL) {
   if (step === "consent") {
     const consent = await getConsent(lang);
     return { ok: consent.translated, step, lang, consent, took: took() };
+  }
+  if (step === "prewarm") {
+    // Translate and cache the consent wording and the handout headings for one language.
+    if (!isLanguageCode(lang)) throw new HttpError(400, "bad_request", "Unknown language.");
+    const consent = await getConsent(lang);
+    const labels = await getLabels(lang);
+    return { ok: consent.translated && labels.source !== "partial", step, lang, consent_source: consent.source, consent_title: consent.content.title, consent_agree: consent.content.agree, consent_decline: consent.content.decline, labels: labels.labels, labels_source: labels.source, took: took() };
   }
 
   const fixture = FIXTURES[lang];
@@ -551,7 +618,7 @@ async function selfTest(url: URL) {
     const r = await localiseSummary(enc, target);
     return { ok: (r.encounter.patient_summary_local?.warnings ?? []).length === 0, step, lang: target, encounter_id: id, patient_summary_local: r.encounter.patient_summary_local, took: took() };
   }
-  throw new HttpError(400, "bad_request", "Unknown step. Use status, consent, fixture, loopback, stt, note, local or cleanup.");
+  throw new HttpError(400, "bad_request", "Unknown step. Use status, consent, prewarm, fixture, loopback, stt, note, local or cleanup.");
 }
 
 // ---------------------------------------------------------------- routes

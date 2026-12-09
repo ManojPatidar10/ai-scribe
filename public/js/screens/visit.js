@@ -382,7 +382,7 @@ function PatientTab({ enc, onSaved }) {
           ["tests", "Tests to get done"],
           ["do", "What to do"],
           ["avoid", "What to avoid"],
-          ["warning_signs", "See the doctor quickly if"],
+          ["warning_signs", "See the doctor at once if this happens"],
         ].map(
           ([key, label]) => html`<div class="note-section" key=${key}>
             <span class="note-label">${label}</span>

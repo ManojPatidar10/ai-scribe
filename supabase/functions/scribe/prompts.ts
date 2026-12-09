@@ -75,7 +75,7 @@ export const ENGLISH_LABELS: SummaryLabels = {
   tests: "Tests to get done",
   do: "What to do",
   avoid: "What to avoid",
-  warning_signs: "See the doctor quickly if",
+  warning_signs: "See the doctor at once if this happens",
   follow_up: "Next visit",
   disclaimer: "This summary was prepared with an AI tool and checked by your doctor. If anything is unclear, ask your doctor.",
 };
@@ -146,7 +146,9 @@ Field guidance:
 - plan.follow_up: a scheduled review visit only ("after 2 weeks with reports"). If the doctor only said when to come back early, leave this empty.
 - patient_summary.summary: two to four sentences on what the problem is and what the doctor found.
 - patient_summary.medicines: name includes the strength exactly as prescribed ("Azithromycin 500 mg"); how_to_take says how much, how often and when in plain words ("once a day", "3 times a day after food"); purpose says what it is for, only if the doctor said so or it is obvious from the visit.
-- patient_summary.warning_signs: each situation in which the doctor said to come back early or urgently, one per item.
+- patient_summary.do: short instructions, one per item ("Gargle with warm water").
+- patient_summary.avoid: the things to avoid, one per item, written as the thing itself ("Cold water", "Spicy food") without the words "avoid" or "do not".
+- patient_summary.warning_signs: each situation in which the doctor said to come back early or urgently, one per item, written as the situation itself ("Difficulty breathing", "No relief after 3 days").
 - patient_summary.follow_up: the planned next visit only. Leave empty if none was planned.`;
 
 export function buildNoteUserPrompt(input: {
@@ -181,11 +183,11 @@ const MEDICINE_FIELDS = ["how_to_take", "duration", "purpose"] as const;
 /**
  * Lay the summary out as one flat list of lines to translate. Medicine names are
  * deliberately NOT in the list: they are copied across untouched afterwards, so a
- * translation can never change one.
+ * translation can never change one. Headings are not in the list either: they are
+ * translated once per language and cached (see LABELS_SYSTEM_PROMPT).
  */
 export function flattenForTranslation(summary: PatientSummary): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(ENGLISH_LABELS)) out[`label_${key}`] = value;
   if (summary.summary) out.summary = summary.summary;
   summary.medicines.forEach((m, i) => {
     for (const field of MEDICINE_FIELDS) if (m[field]) out[`medicine${i + 1}_${field}`] = m[field];
@@ -207,13 +209,8 @@ export function lineProblem(english: string, translated: unknown): "missing" | "
 }
 
 /** Put translated lines back into the summary shape. Medicine names come from the English summary. */
-export function rebuildFromTranslation(
-  english: PatientSummary,
-  lines: Record<string, string>,
-): { summary: PatientSummary; labels: SummaryLabels } {
+export function rebuildFromTranslation(english: PatientSummary, lines: Record<string, string>): PatientSummary {
   const pick = (key: string, fallback: string) => (typeof lines[key] === "string" && lines[key].trim() ? lines[key].trim() : fallback);
-  const labels = { ...ENGLISH_LABELS };
-  for (const key of Object.keys(ENGLISH_LABELS) as (keyof SummaryLabels)[]) labels[key] = pick(`label_${key}`, ENGLISH_LABELS[key]);
   const summary: PatientSummary = {
     summary: english.summary ? pick("summary", english.summary) : "",
     medicines: english.medicines.map((m, i) => ({
@@ -228,7 +225,95 @@ export function rebuildFromTranslation(
     warning_signs: english.warning_signs.map((item, i) => pick(`warning_signs${i + 1}`, item)),
     follow_up: english.follow_up ? pick("follow_up", english.follow_up) : "",
   };
-  return { summary, labels };
+  return summary;
+}
+
+export const LABELS_SYSTEM_PROMPT = `You translate the headings of a printed visit summary that a doctor gives to a patient, from English into an Indian language.
+
+You receive one flat JSON object. Translate every value and return a JSON object with exactly the same keys.
+
+Rules:
+1. Each value is a short heading or label, except "disclaimer", which is one sentence. Keep headings short.
+2. Use simple everyday words that a person with primary schooling understands, in the respectful form of address.
+3. "avoid" is the heading above a list of things the patient must stay away from. "do" is the heading above a list of things the patient should do. "warning_signs" is the heading above a list of danger signs: it must tell the patient to see the doctor at once if any of them happens.
+4. Reply with ONE JSON object and nothing else.`;
+
+export const TRANSLATION_CHECK_PROMPT = `You check the translation of a patient's visit summary for mistakes that could harm the patient.
+
+You receive a JSON object. Each key holds the English line ("en") and its translation into an Indian language ("tr"). The key tells you what the line is: "do1" is something the patient should do, "avoid1" is something the patient must AVOID, "warning_signs1" is a danger sign, "medicine1_how_to_take" is how to take the first medicine, and so on.
+
+For each line, decide whether the translation tells the patient the same thing as the English. Ignore differences of style, word order, politeness or spelling.
+
+Report a line ONLY when the meaning differs in a way that matters:
+- an instruction is reversed (for example the translation says to do something that the English says to avoid);
+- a number, dose, time of day or duration is different;
+- a medicine, food, test or body part is different;
+- something important is missing or was added.
+
+Reply with ONE JSON object and nothing else, in this shape:
+{"problems": [{"key": "avoid1", "issue": "short description in English"}]}
+If every line is fine, reply {"problems": []}.`;
+
+export function buildTranslationCheckPrompt(source: Record<string, string>, lines: Record<string, string>, language: Language): string {
+  const pairs: Record<string, { en: string; tr: string }> = {};
+  for (const [key, en] of Object.entries(source)) pairs[key] = { en, tr: typeof lines[key] === "string" ? lines[key] : "" };
+  return `The translation is in ${language.name}.\n\n${JSON.stringify(pairs, null, 2)}`;
+}
+
+/** Turn the checker's reply into warnings for the doctor. Unknown keys are ignored. */
+export function translationCheckWarnings(reply: unknown, source: Record<string, string>): string[] {
+  const problems = reply && typeof reply === "object" ? (reply as Record<string, unknown>).problems : null;
+  if (!Array.isArray(problems)) return [];
+  const out: string[] = [];
+  for (const p of problems) {
+    if (!p || typeof p !== "object") continue;
+    const key = asString((p as Record<string, unknown>).key, 60);
+    const issue = asString((p as Record<string, unknown>).issue, 240);
+    if (!key || !issue || !(key in source)) continue;
+    out.push(`"${source[key]}" may be mistranslated: ${issue}`);
+  }
+  return [...new Set(out)].slice(0, 8);
+}
+
+/**
+ * The patient handout must list every medicine in the doctor's plan, with how to take
+ * it. If the model left one out or left its instructions blank, fill them from the plan.
+ */
+export function reconcileSummaryWithPlan(note: ClinicianNote, summary: PatientSummary): PatientSummary {
+  const key = (name: string) => name.toLowerCase().replace(/\[\?\]/g, " ").match(/[a-z][a-z-]{2,}/)?.[0] ?? name.toLowerCase().trim();
+  const medicines = summary.medicines.map((m) => ({ ...m }));
+  for (const p of note.plan.medications) {
+    if (!p.name) continue;
+    const how = [p.frequency, p.instructions].filter(Boolean).join(", ");
+    let m = medicines.find((x) => key(x.name) === key(p.name));
+    if (!m) {
+      medicines.push({ name: [p.name, p.dose].filter(Boolean).join(" "), how_to_take: how, duration: p.duration, purpose: "" });
+      continue;
+    }
+    if (!m.how_to_take && how) m.how_to_take = how;
+    if (!m.duration && p.duration) m.duration = p.duration;
+    const strength = p.dose.match(/\d+(?:\.\d+)?/)?.[0];
+    if (strength && !m.name.includes(strength)) m.name = `${m.name} ${p.dose}`;
+  }
+  return { ...summary, medicines };
+}
+
+/**
+ * Mechanical grounding check: a prescribed medicine and its dose should appear in
+ * the transcript as written. Anything that does not is flagged for the doctor.
+ */
+export function groundingWarnings(note: ClinicianNote, transcript: string): string[] {
+  const text = transcript.toLowerCase();
+  const numbers = new Set(text.match(/\d+(?:\.\d+)?/g) ?? []);
+  const out: string[] = [];
+  for (const m of note.plan.medications) {
+    const clean = m.name.replace(/\[\?\]/g, " ").replace(/\s+/g, " ").trim();
+    const word = clean.toLowerCase().match(/[a-z][a-z-]{3,}/)?.[0];
+    if (word && !text.includes(word)) out.push(`"${clean}" does not appear in the transcript as written. Check the medicine name.`);
+    const missing = (m.dose.match(/\d+(?:\.\d+)?/g) ?? []).filter((n) => !numbers.has(n));
+    if (missing.length) out.push(`The dose "${m.dose}" for ${clean || "a medicine"} does not appear in the transcript as written. Check the dose.`);
+  }
+  return out;
 }
 
 export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language, opts: { patientSex?: string | null } = {}): string {
@@ -259,6 +344,11 @@ function normaliseMedication(m: unknown): Medication | null {
     duration: asString(o.duration, 120),
     instructions: asString(o.instructions, 400),
   };
+  // "Pantoprazole 40 mg" with dose "40 mg" -> name "Pantoprazole".
+  if (med.dose && med.name.toLowerCase().endsWith(med.dose.toLowerCase()) && med.name.length > med.dose.length) {
+    med.name = med.name.slice(0, -med.dose.length).trim();
+  }
+  if (med.instructions && med.instructions.toLowerCase() === med.frequency.toLowerCase()) med.instructions = "";
   return med.name || med.dose || med.instructions ? med : null;
 }
 

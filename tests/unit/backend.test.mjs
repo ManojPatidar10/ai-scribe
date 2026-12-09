@@ -9,6 +9,7 @@ import {
   ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
   normalisePatientSummary, summaryToText, translationWarnings, untranslatedItems, buildNoteUserPrompt, buildLocaliseUserPrompt,
   NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT, flattenForTranslation, lineProblem, rebuildFromTranslation,
+  reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt,
 } from "../../supabase/functions/scribe/prompts.ts";
 import { MEDICINE_KEYTERMS } from "../../supabase/functions/scribe/keyterms.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
@@ -227,7 +228,7 @@ test("flattenForTranslation lists every line except medicine names", () => {
   assert.equal("medicine2_duration" in flat, false, "empty values are not sent");
   assert.equal(flat.do1, "Gargle with warm water");
   assert.equal(flat.warning_signs1, "Difficulty breathing");
-  assert.equal(flat.label_medicines, ENGLISH_LABELS.medicines);
+  assert.ok(!Object.keys(flat).some((k) => k.startsWith("label")), "headings are translated separately");
   assert.equal("follow_up" in flat, false);
   assert.ok(!Object.values(flat).some((v) => v.includes("Azithromycin")), "medicine names never go to the translator");
 });
@@ -236,14 +237,13 @@ test("rebuildFromTranslation restores the shape and can never change a medicine 
   const flat = flattenForTranslation(english);
   const lines = Object.fromEntries(Object.entries(flat).map(([k, v]) => [k, "अनु:" + v]));
   lines.medicine1_name = "गलत नाम"; // a model inventing a name line must be ignored
-  const { summary, labels } = rebuildFromTranslation(english, lines);
+  const summary = rebuildFromTranslation(english, lines);
   assert.equal(summary.medicines[0].name, "Azithromycin 500 mg");
   assert.equal(summary.medicines[1].name, "Paracetamol 650 mg");
   assert.equal(summary.medicines[0].duration, "अनु:3 days");
   assert.equal(summary.medicines[1].duration, "", "a field that was empty stays empty");
   assert.equal(summary.do[0], "अनु:Gargle with warm water");
   assert.equal(summary.follow_up, "");
-  assert.equal(labels.title, "अनु:" + ENGLISH_LABELS.title);
   assert.deepEqual(translationWarnings(english, summary), []);
 });
 
@@ -251,7 +251,7 @@ test("rebuildFromTranslation falls back to English for a missing line, which the
   const lines = { ...flattenForTranslation(english) };
   for (const k of Object.keys(lines)) lines[k] = "अनुवाद " + (lines[k].match(/\d+/g) ?? []).join(" ");
   delete lines.medicine1_duration;
-  const { summary } = rebuildFromTranslation(english, lines);
+  const summary = rebuildFromTranslation(english, lines);
   assert.equal(summary.medicines[0].duration, "3 days");
   assert.deepEqual(untranslatedItems(english, summary), ["3 days"]);
 });
@@ -267,6 +267,59 @@ test("lineProblem: missing, untranslated, changed numbers, fine", () => {
   assert.equal(lineProblem("ECG", "ECG"), null, "abbreviations may stay as they are");
 });
 
+const planNote = () => normaliseClinicianNote({
+  chief_complaint: "Fever",
+  plan: {
+    medications: [
+      { name: "Azithromycin", dose: "500 mg", frequency: "once a day", duration: "3 days", instructions: "" },
+      { name: "Paracetamol", dose: "650 mg", frequency: "3 times a day", duration: "", instructions: "after food" },
+    ],
+  },
+});
+
+test("reconcileSummaryWithPlan: a medicine the model left out of the handout is added", () => {
+  const summary = normalisePatientSummary({ summary: "x", medicines: [{ name: "Azithromycin 500 mg", how_to_take: "once a day", duration: "3 days" }] });
+  const fixed = reconcileSummaryWithPlan(planNote(), summary);
+  assert.equal(fixed.medicines.length, 2);
+  assert.deepEqual(fixed.medicines[1], { name: "Paracetamol 650 mg", how_to_take: "3 times a day, after food", duration: "", purpose: "" });
+});
+
+test("reconcileSummaryWithPlan: blank instructions and a missing strength are filled from the plan", () => {
+  const summary = normalisePatientSummary({ summary: "x", medicines: [{ name: "azithromycin", purpose: "infection" }, { name: "Paracetamol 650", how_to_take: "when you have fever" }] });
+  const fixed = reconcileSummaryWithPlan(planNote(), summary);
+  assert.deepEqual(fixed.medicines[0], { name: "azithromycin 500 mg", how_to_take: "once a day", duration: "3 days", purpose: "infection" });
+  assert.equal(fixed.medicines[1].name, "Paracetamol 650", "a strength already shown is not repeated");
+  assert.equal(fixed.medicines[1].how_to_take, "when you have fever", "what the model wrote is kept");
+  assert.equal(summary.medicines[0].name, "azithromycin", "the input is not modified");
+});
+
+test("groundingWarnings: medicines and doses must be in the transcript as written", () => {
+  const transcript = "मैं azithromycin 500 mg लिख रहा हूँ, दिन में 1 बार। बुखार के लिए paracetamol 650, दिन में 3 बार।";
+  assert.deepEqual(groundingWarnings(planNote(), transcript), []);
+  const invented = normaliseClinicianNote({ plan: { medications: [{ name: "Amoxicillin", dose: "250 mg" }, { name: "Paracetamol [?]", dose: "650" }] } });
+  const warnings = groundingWarnings(invented, transcript);
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings[0].includes('"Amoxicillin" does not appear'));
+  assert.ok(warnings[1].includes('"250 mg"'));
+});
+
+test("normaliseClinicianNote does not repeat the dose inside the medicine name", () => {
+  const note = normaliseClinicianNote({ plan: { medications: [{ name: "Pantoprazole 40 mg", dose: "40 mg", frequency: "before food", instructions: "Before food" }] } });
+  assert.equal(note.plan.medications[0].name, "Pantoprazole");
+  assert.equal(note.plan.medications[0].instructions, "", "instructions that only repeat the frequency are dropped");
+});
+
+test("translationCheckWarnings: reads the checker's reply and ignores anything malformed", () => {
+  const source = { avoid1: "Cold water", do1: "Rest" };
+  const reply = { problems: [{ key: "avoid1", issue: "says to drink cold water" }, { key: "nope", issue: "unknown line" }, { key: "do1" }, "junk", { key: "avoid1", issue: "says to drink cold water" }] };
+  assert.deepEqual(translationCheckWarnings(reply, source), ['"Cold water" may be mistranslated: says to drink cold water']);
+  assert.deepEqual(translationCheckWarnings({ problems: [] }, source), []);
+  assert.deepEqual(translationCheckWarnings(null, source), []);
+  assert.deepEqual(translationCheckWarnings({ problems: "none" }, source), []);
+  const prompt = buildTranslationCheckPrompt(source, { avoid1: "ঠান্ডা জল" }, getLanguage("bn-IN"));
+  assert.ok(prompt.includes("Bengali") && prompt.includes('"en": "Cold water"') && prompt.includes('"tr": "ঠান্ডা জল"') && prompt.includes('"tr": ""'));
+});
+
 test("medicine key terms fit the speech service limits", () => {
   assert.ok(MEDICINE_KEYTERMS.length > 0 && MEDICINE_KEYTERMS.length <= 50);
   assert.equal(new Set(MEDICINE_KEYTERMS.map((t) => t.toLowerCase())).size, MEDICINE_KEYTERMS.length);
@@ -277,7 +330,7 @@ test("summaryToText lists medicines and sections in order", () => {
   const text = summaryToText(english, ENGLISH_LABELS);
   assert.ok(text.startsWith("You have a throat infection"));
   assert.ok(text.includes("1. Azithromycin 500 mg. once a day. 3 days. infection"));
-  assert.ok(text.includes("See the doctor quickly if:\n- Difficulty breathing"));
+  assert.ok(text.includes("See the doctor at once if this happens:\n- Difficulty breathing"));
   assert.ok(!text.includes("Next visit"), "empty follow-up is omitted");
 });
 
