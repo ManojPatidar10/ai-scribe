@@ -42,6 +42,7 @@ import {
   ENGLISH_LABELS,
   flattenForTranslation,
   groundingWarnings,
+  hasWrongScript,
   isEmptyNote,
   LABELS_SYSTEM_PROMPT,
   lineProblem,
@@ -180,11 +181,11 @@ async function updateEncounter(id: string, patch: Row): Promise<Row> {
 // ---------------------------------------------------------------- consent
 
 /** True when every line of a consent statement is present and really translated. */
-function consentIsTranslated(content: unknown): boolean {
+function consentIsTranslated(content: unknown, lang: string): boolean {
   const c = normaliseConsent(content);
   if (!c) return false;
   const lines = flattenConsent(c);
-  return Object.entries(flattenConsent(CONSENT_ENGLISH)).every(([k, text]) => !lineProblem(text, lines[k]));
+  return Object.entries(flattenConsent(CONSENT_ENGLISH)).every(([k, text]) => !lineProblem(text, lines[k], lang));
 }
 
 async function getConsent(lang: string) {
@@ -197,7 +198,7 @@ async function getConsent(lang: string) {
     .eq("language_code", lang)
     .eq("version", CONSENT_VERSION)
     .maybeSingle();
-  if (cached?.content && consentIsTranslated(cached.content)) {
+  if (cached?.content && consentIsTranslated(cached.content, lang)) {
     return { language: lang, version: CONSENT_VERSION, content: cached.content, source: cached.source, translated: true };
   }
   const language = getLanguage(lang)!;
@@ -218,7 +219,7 @@ async function getConsent(lang: string) {
     // Any line the model dropped or left in English goes to the translation model.
     await repairLines(key, source, lines, lang);
     const content = rebuildConsent(lines);
-    if (content && consentIsTranslated(content)) {
+    if (content && consentIsTranslated(content, lang)) {
       // A new wording replaces any cached read-aloud audio made from the old one.
       await db().from("consent_texts").upsert({ language_code: lang, version: CONSENT_VERSION, content, source: `machine:${model}`, audio_mp3_base64: null });
       return { language: lang, version: CONSENT_VERSION, content, source: `machine:${model}`, translated: true };
@@ -330,13 +331,13 @@ async function summariseEncounter(enc: Row) {
 async function repairLines(key: string, source: Record<string, string>, lines: Record<string, string>, lang: string, gender?: "Male" | "Female"): Promise<number> {
   let repaired = 0;
   for (const [k, text] of Object.entries(source)) {
-    const problem = lineProblem(text, lines[k]);
+    const problem = lineProblem(text, lines[k], lang);
     if (!problem || repaired >= 15) continue;
     try {
       const fixed = await translateText(key, text, lang, { speakerGender: gender });
       if (!fixed) continue;
       // Take the repair if it is clean, or if what we had was missing or untranslated.
-      if (!lineProblem(text, fixed) || problem !== "numbers") {
+      if (!lineProblem(text, fixed, lang) || problem !== "numbers") {
         lines[k] = fixed;
         repaired++;
       }
@@ -352,7 +353,7 @@ async function repairLines(key: string, source: Record<string, string>, lines: R
 async function getLabels(lang: string): Promise<{ labels: SummaryLabels; source: string }> {
   if (lang === "en-IN") return { labels: ENGLISH_LABELS, source: "master" };
   const { data: cached } = await db().from("label_texts").select("labels,source").eq("language_code", lang).eq("version", LABELS_VERSION).maybeSingle();
-  if (cached?.labels) return { labels: normaliseLabels(cached.labels), source: cached.source };
+  if (cached?.labels && !hasWrongScript(JSON.stringify(cached.labels), lang)) return { labels: normaliseLabels(cached.labels), source: cached.source };
   const language = getLanguage(lang)!;
   const key = await sarvamKey();
   const source = { ...ENGLISH_LABELS } as Record<string, string>;
@@ -367,7 +368,11 @@ async function getLabels(lang: string): Promise<{ labels: SummaryLabels; source:
     console.error("label translation failed:", err instanceof Error ? err.message : err);
   }
   await repairLines(key, source, lines, lang);
-  const complete = Object.entries(source).every(([k, text]) => !lineProblem(text, lines[k]));
+  // Headings do not end in a full stop.
+  for (const k of Object.keys(source)) {
+    if (k !== "disclaimer" && typeof lines[k] === "string") lines[k] = lines[k].trim().replace(/[.।॥۔]+$/u, "").trim();
+  }
+  const complete = Object.entries(source).every(([k, text]) => !lineProblem(text, lines[k], lang));
   const labels = normaliseLabels(lines);
   // Only a complete set is cached; an incomplete one is retried on the next visit.
   if (complete) await db().from("label_texts").upsert({ language_code: lang, version: LABELS_VERSION, labels, source: `machine:${model}` });
@@ -396,7 +401,7 @@ async function localiseSummary(enc: Row, lang: string, override?: unknown) {
     const summary = rebuildFromTranslation(english, lines);
 
     // Mechanical checks first, then a second model pass that compares meaning line by line.
-    const warnings = translationWarnings(english, summary);
+    const warnings = translationWarnings(english, summary, lang);
     const left = untranslatedItems(english, summary);
     if (left.length) warnings.push(`Left in English: ${left.map((t) => `"${t}"`).join(", ")}.`);
     let meaningChecked = false;

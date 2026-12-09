@@ -206,11 +206,55 @@ export function hasForeignScript(text: string): boolean {
   return FOREIGN_SCRIPT.test(text);
 }
 
+const SCRIPT_RANGES: Record<string, [number, number][]> = {
+  devanagari: [[0x0900, 0x097f], [0xa8e0, 0xa8ff]],
+  bengali: [[0x0980, 0x09ff]],
+  gurmukhi: [[0x0a00, 0x0a7f]],
+  gujarati: [[0x0a80, 0x0aff]],
+  odia: [[0x0b00, 0x0b7f]],
+  tamil: [[0x0b80, 0x0bff]],
+  telugu: [[0x0c00, 0x0c7f]],
+  kannada: [[0x0c80, 0x0cff]],
+  malayalam: [[0x0d00, 0x0d7f]],
+  arabic: [[0x0600, 0x06ff], [0x0750, 0x077f], [0xfb50, 0xfdff], [0xfe70, 0xfeff]],
+  olchiki: [[0x1c50, 0x1c7f]],
+  meetei: [[0xabc0, 0xabff], [0xaae0, 0xaaff]],
+};
+
+// The script(s) each language is normally written in. Latin letters, digits and
+// punctuation are always allowed (medicine names stay in English letters).
+const LANGUAGE_SCRIPTS: Record<string, string[]> = {
+  "hi-IN": ["devanagari"], "mr-IN": ["devanagari"], "ne-IN": ["devanagari"], "kok-IN": ["devanagari"],
+  "sa-IN": ["devanagari"], "brx-IN": ["devanagari"], "mai-IN": ["devanagari"], "doi-IN": ["devanagari"],
+  "bn-IN": ["bengali"], "as-IN": ["bengali"], "mni-IN": ["bengali", "meetei"],
+  "pa-IN": ["gurmukhi"], "gu-IN": ["gujarati"], "od-IN": ["odia"], "ta-IN": ["tamil"], "te-IN": ["telugu"],
+  "kn-IN": ["kannada"], "ml-IN": ["malayalam"],
+  "ur-IN": ["arabic"], "ks-IN": ["arabic", "devanagari"], "sd-IN": ["arabic", "devanagari"], "sat-IN": ["olchiki", "devanagari"],
+};
+
+/**
+ * True when text meant for `lang` contains letters from a script that language is not
+ * written in. Seen in testing: a Punjabi word inside a Bengali sentence.
+ */
+export function hasWrongScript(text: string, lang?: string): boolean {
+  if (FOREIGN_SCRIPT.test(text)) return true;
+  const allowed = lang ? LANGUAGE_SCRIPTS[lang] : undefined;
+  if (!allowed) return false;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp < 0x0600 || cp === 0x0964 || cp === 0x0965) continue; // Latin, digits, punctuation, shared danda
+    for (const [name, ranges] of Object.entries(SCRIPT_RANGES)) {
+      if (!allowed.includes(name) && ranges.some(([a, b]) => cp >= a && cp <= b)) return true;
+    }
+  }
+  return false;
+}
+
 /** What is wrong with one translated line, or null if it looks right. */
-export function lineProblem(english: string, translated: unknown): "missing" | "untranslated" | "script" | "numbers" | null {
+export function lineProblem(english: string, translated: unknown, lang?: string): "missing" | "untranslated" | "script" | "numbers" | null {
   if (typeof translated !== "string" || !translated.trim()) return "missing";
   const t = translated.trim();
-  if (hasForeignScript(t)) return "script";
+  if (hasWrongScript(t, lang)) return "script";
   if (t.toLowerCase() === english.trim().toLowerCase() && /[a-z]{3,}/.test(english)) return "untranslated";
   const digits = (x: string) => x.match(/\d+(?:\.\d+)?/g) ?? [];
   const have = new Set(digits(t));
@@ -454,7 +498,7 @@ export function missingMedicines(english: PatientSummary, local: PatientSummary)
  * a medicine, a number or a list item. Anything found here is shown to the doctor
  * next to the translated summary.
  */
-export function translationWarnings(english: PatientSummary, local: PatientSummary): string[] {
+export function translationWarnings(english: PatientSummary, local: PatientSummary, lang?: string): string[] {
   const warnings: string[] = [];
   for (const name of missingMedicines(english, local)) {
     warnings.push(`Medicine "${name}" is missing from the translated summary.`);
@@ -469,7 +513,7 @@ export function translationWarnings(english: PatientSummary, local: PatientSumma
     warnings.push("The follow-up instruction differs between English and the translation.");
   }
   if (english.summary && !local.summary) warnings.push("The translated summary text is empty.");
-  if (hasForeignScript(JSON.stringify(local))) warnings.push("The translation contains characters from an unrelated script (for example Chinese). Read it carefully.");
+  if (hasWrongScript(JSON.stringify(local), lang)) warnings.push("The translation contains words in an unrelated script (another language slipped in). Read it carefully.");
   const numbers = (s: unknown) => new Set(JSON.stringify(s).match(/\d+(?:\.\d+)?/g) ?? []);
   const localNumbers = numbers(local);
   const lost = [...numbers(english)].filter((n) => !localNumbers.has(n));

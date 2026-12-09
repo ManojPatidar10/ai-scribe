@@ -9,7 +9,7 @@ import {
   ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
   normalisePatientSummary, summaryToText, translationWarnings, untranslatedItems, buildNoteUserPrompt, buildLocaliseUserPrompt,
   NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT, flattenForTranslation, lineProblem, rebuildFromTranslation,
-  reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt, hasForeignScript,
+  reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt, hasForeignScript, hasWrongScript,
 } from "../../supabase/functions/scribe/prompts.ts";
 import { MEDICINE_KEYTERMS } from "../../supabase/functions/scribe/keyterms.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, flattenConsent, normaliseConsent, rebuildConsent } from "../../supabase/functions/scribe/consent.ts";
@@ -329,6 +329,20 @@ test("a foreign word slipped into a translation is caught", () => {
   assert.equal(lineProblem("For the throat infection", "গলার感染"), "script");
   const local = normalisePatientSummary({ summary: "আপনার গলার感染 হয়েছে।" });
   assert.ok(translationWarnings(normalisePatientSummary({ summary: "You have a throat infection." }), local).some((w) => w.includes("unrelated script")));
+});
+
+test("a word from another Indian language's script is caught", () => {
+  assert.equal(hasWrongScript("হ্যাঁ, আমি ਸਹਿਮਤ", "bn-IN"), true); // seen in testing: Punjabi inside Bengali
+  assert.equal(lineProblem("Yes, I agree", "হ্যাঁ, আমি ਸਹਿਮਤ", "bn-IN"), "script");
+  assert.equal(hasWrongScript("हाँ, मैं सहमत हूँ", "ta-IN"), true);
+  const fine = [
+    ["hi-IN", "Azithromycin 500 mg दिन में 1 बार, 3 दिन तक।"], ["bn-IN", "হ্যাঁ, আমি সম্মত। 3 দিন।"], ["as-IN", "হয়, মই সন্মত"],
+    ["ta-IN", "ஆம், நான் ஒப்புக்கொள்கிறேன்"], ["te-IN", "అవును"], ["kn-IN", "ಹೌದು"], ["ml-IN", "അതെ"], ["gu-IN", "હા, હું સંમત છું."],
+    ["pa-IN", "ਹਾਂ, ਮੈਂ ਸਹਿਮਤ ਹਾਂ"], ["od-IN", "ହଁ, ମୁଁ ରାଜି ଅଛି।"], ["ur-IN", "جی ہاں، میں متفق ہوں"], ["ks-IN", "आ, बु छुस रज़ामंद"],
+    ["ks-IN", "آ، بہٕ چھُس"], ["sat-IN", "ᱦᱮᱸ"], ["mni-IN", "ꯍꯣꯏ"], ["mr-IN", "होय, मी सहमत आहे"],
+  ];
+  for (const [lang, text] of fine) assert.equal(hasWrongScript(text, lang), false, `${lang}: ${text}`);
+  assert.equal(hasWrongScript("anything at all ਸਹਿਮਤ"), false, "without a language only non-Indian scripts are checked");
 });
 
 test("medicine key terms fit the speech service limits", () => {

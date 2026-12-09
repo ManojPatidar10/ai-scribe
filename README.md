@@ -114,7 +114,7 @@ vercel.json                 hosting settings and security headers
 
 ```bash
 cd tests
-npm test                 # 62 unit tests, needs only Node 22.18 or newer
+npm test                 # 77 unit tests, needs only Node 22.18 or newer
 npm install --no-save playwright && npm run test:e2e   # Chrome with a fake microphone
 SCRIBE_API_BASE=... SCRIBE_ACCESS_CODE=... npm run test:api   # smoke test a live backend
 ```
