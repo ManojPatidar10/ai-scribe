@@ -67,7 +67,7 @@ export interface SummaryLabels {
 
 export const ENGLISH_LABELS: SummaryLabels = {
   title: "Your visit summary",
-  summary: "What we discussed",
+  summary: "About your visit",
   medicines: "Your medicines",
   how_to_take: "How to take",
   duration: "For how long",
@@ -197,10 +197,20 @@ export function flattenForTranslation(summary: PatientSummary): Record<string, s
   return out;
 }
 
+// Scripts that never belong in text written for an Indian reader: Greek, Cyrillic,
+// Hebrew, Thai, Japanese kana, Chinese characters, Korean. Models occasionally slip
+// a foreign word in (for example a Chinese word inside a Bengali sentence).
+const FOREIGN_SCRIPT = /[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+
+export function hasForeignScript(text: string): boolean {
+  return FOREIGN_SCRIPT.test(text);
+}
+
 /** What is wrong with one translated line, or null if it looks right. */
-export function lineProblem(english: string, translated: unknown): "missing" | "untranslated" | "numbers" | null {
+export function lineProblem(english: string, translated: unknown): "missing" | "untranslated" | "script" | "numbers" | null {
   if (typeof translated !== "string" || !translated.trim()) return "missing";
   const t = translated.trim();
+  if (hasForeignScript(t)) return "script";
   if (t.toLowerCase() === english.trim().toLowerCase() && /[a-z]{3,}/.test(english)) return "untranslated";
   const digits = (x: string) => x.match(/\d+(?:\.\d+)?/g) ?? [];
   const have = new Set(digits(t));
@@ -456,6 +466,7 @@ export function translationWarnings(english: PatientSummary, local: PatientSumma
     warnings.push("The follow-up instruction differs between English and the translation.");
   }
   if (english.summary && !local.summary) warnings.push("The translated summary text is empty.");
+  if (hasForeignScript(JSON.stringify(local))) warnings.push("The translation contains characters from an unrelated script (for example Chinese). Read it carefully.");
   const numbers = (s: unknown) => new Set(JSON.stringify(s).match(/\d+(?:\.\d+)?/g) ?? []);
   const localNumbers = numbers(local);
   const lost = [...numbers(english)].filter((n) => !localNumbers.has(n));

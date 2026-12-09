@@ -350,7 +350,7 @@ function PatientTab({ enc, onSaved }) {
       <summary>English version${local?.language !== "en-IN" ? " (the translation is made from this)" : ""}</summary>
       <div class="stack-tight">
         <div class="note-section">
-          <span class="note-label">What we discussed</span>
+          <span class="note-label">About the visit</span>
           <${Write} label="Summary" rows="2" value=${english.summary} readOnly=${final} onInput=${(v) => edit((e) => { e.summary = v; })} />
         </div>
         <div class="note-section">

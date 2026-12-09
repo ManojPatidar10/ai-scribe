@@ -6,7 +6,7 @@ import {
 } from "../../public/js/lib/format.js";
 
 const labels = {
-  title: "Your visit summary", summary: "What we discussed", medicines: "Your medicines", how_to_take: "How to take",
+  title: "Your visit summary", summary: "About your visit", medicines: "Your medicines", how_to_take: "How to take",
   duration: "For how long", purpose: "What it is for", tests: "Tests to get done", do: "What to do", avoid: "What to avoid",
   warning_signs: "See the doctor at once if this happens", follow_up: "Next visit", disclaimer: "d",
 };

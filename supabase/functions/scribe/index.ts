@@ -67,7 +67,7 @@ const VERSION = "1.0.0";
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
 const STT_MODE = "codemix"; // keeps English medical words in English letters inside Indian-language text
 const STT_USE_KEYTERMS = true; // nudge recognition towards common medicine names (see keyterms.ts)
-const LABELS_VERSION = "v1"; // bump when ENGLISH_LABELS in prompts.ts changes
+const LABELS_VERSION = "v2"; // bump when ENGLISH_LABELS in prompts.ts changes
 
 // ---------------------------------------------------------------- database
 
@@ -267,14 +267,24 @@ async function summariseEncounter(enc: Row) {
     throw new HttpError(422, "transcript_too_short", "There is not enough speech in this recording to write a note.");
   }
   const spoken = getLanguage(enc.spoken_language)?.name ?? null;
-  const r = await generateJson(
-    await sarvamKey(),
-    NOTE_SYSTEM_PROMPT,
-    buildNoteUserPrompt({ transcript, patientAge: enc.patient_age, patientSex: enc.patient_sex, spokenLanguage: spoken }),
-    { maxTokens: 6000 },
-  );
-  const out = (r.data ?? {}) as Row;
-  const note = normaliseClinicianNote(out.clinician_note);
+  const draft = async () => {
+    const r = await generateJson(
+      await sarvamKey(),
+      NOTE_SYSTEM_PROMPT,
+      buildNoteUserPrompt({ transcript, patientAge: enc.patient_age, patientSex: enc.patient_sex, spokenLanguage: spoken }),
+      { maxTokens: 6000 },
+    );
+    const out = (r.data ?? {}) as Row;
+    return { r, out, note: normaliseClinicianNote(out.clinician_note) };
+  };
+  let { r, out, note } = await draft();
+  // The model occasionally returns an empty note for a perfectly good transcript.
+  // For anything longer than a few sentences, ask once more before believing it.
+  if ((out.is_consultation === false || isEmptyNote(note)) && transcript.length > 200) {
+    console.error(`empty note on first attempt (is_consultation=${out.is_consultation}, transcript ${transcript.length} chars); retrying`);
+    const second = await draft();
+    if (!isEmptyNote(second.note)) ({ r, out, note } = second);
+  }
   // Two checks that do not rely on the model: every prescribed medicine and dose must
   // be in the transcript as written, and must reach the patient's summary.
   note.needs_review = [...new Set([...note.needs_review, ...groundingWarnings(note, transcript)])].slice(0, 15);

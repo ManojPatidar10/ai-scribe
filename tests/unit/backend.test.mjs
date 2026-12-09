@@ -9,7 +9,7 @@ import {
   ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
   normalisePatientSummary, summaryToText, translationWarnings, untranslatedItems, buildNoteUserPrompt, buildLocaliseUserPrompt,
   NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT, flattenForTranslation, lineProblem, rebuildFromTranslation,
-  reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt,
+  reconcileSummaryWithPlan, groundingWarnings, translationCheckWarnings, buildTranslationCheckPrompt, hasForeignScript,
 } from "../../supabase/functions/scribe/prompts.ts";
 import { MEDICINE_KEYTERMS } from "../../supabase/functions/scribe/keyterms.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
@@ -318,6 +318,17 @@ test("translationCheckWarnings: reads the checker's reply and ignores anything m
   assert.deepEqual(translationCheckWarnings({ problems: "none" }, source), []);
   const prompt = buildTranslationCheckPrompt(source, { avoid1: "ঠান্ডা জল" }, getLanguage("bn-IN"));
   assert.ok(prompt.includes("Bengali") && prompt.includes('"en": "Cold water"') && prompt.includes('"tr": "ঠান্ডা জল"') && prompt.includes('"tr": ""'));
+});
+
+test("a foreign word slipped into a translation is caught", () => {
+  assert.equal(hasForeignScript("গলার感染"), true); // seen in testing: Chinese inside Bengali
+  assert.equal(hasForeignScript("боль в горле"), true);
+  for (const fine of ["গলার সংক্রমণের জন্য", "दिन में 3 बार", "காலை உணவுக்கு முன்", "اردو میں", "ᱥᱟᱱᱛᱟᱲᱤ", "Azithromycin 500 mg, ½ tablet — once"]) {
+    assert.equal(hasForeignScript(fine), false, fine);
+  }
+  assert.equal(lineProblem("For the throat infection", "গলার感染"), "script");
+  const local = normalisePatientSummary({ summary: "আপনার গলার感染 হয়েছে।" });
+  assert.ok(translationWarnings(normalisePatientSummary({ summary: "You have a throat infection." }), local).some((w) => w.includes("unrelated script")));
 });
 
 test("medicine key terms fit the speech service limits", () => {
