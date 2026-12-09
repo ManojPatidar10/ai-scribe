@@ -11,6 +11,11 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
 const PUBLIC = fileURLToPath(new URL("../../public/", import.meta.url));
+
+// Serve the app under the same security headers as production (vercel.json), so a
+// Content-Security-Policy that would break the live site breaks the tests first.
+const vercel = JSON.parse(await readFile(new URL("../../vercel.json", import.meta.url), "utf8"));
+const SECURITY_HEADERS = Object.fromEntries(vercel.headers.find((h) => h.source === "/(.*)").headers.map((h) => [h.key, h.value]));
 export const ACCESS_CODE = "TEST-CODE-0001";
 
 const TYPES = {
@@ -325,7 +330,7 @@ export function startMockServer({ port = 0 } = {}) {
       const file = join(PUBLIC, path);
       if (!file.startsWith(PUBLIC)) throw new Error("outside public");
       const data = await readFile(file);
-      res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
+      res.writeHead(200, { ...SECURITY_HEADERS, "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
       res.end(data);
     } catch (err) {
       if (!res.headersSent) res.writeHead(err.code === "ENOENT" || err.code === "EISDIR" ? 404 : 500, { "content-type": "text/plain" });

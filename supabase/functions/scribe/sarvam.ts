@@ -42,7 +42,7 @@ export interface SttResult {
 export async function speechToText(
   key: string,
   audio: Uint8Array,
-  opts: { language?: string; mode?: string; mime?: string } = {},
+  opts: { language?: string; mode?: string; mime?: string; keyterms?: string[] } = {},
 ): Promise<SttResult> {
   const mime = opts.mime || "audio/wav";
   const ext = mime.includes("webm") ? "webm" : mime.includes("mp4") || mime.includes("m4a") ? "m4a" : mime.includes("mpeg") ? "mp3" : mime.includes("ogg") ? "ogg" : "wav";
@@ -53,6 +53,8 @@ export async function speechToText(
     form.append("model", model);
     form.append("mode", opts.mode || "transcribe");
     form.append("language_code", opts.language && opts.language !== "unknown" ? opts.language : "unknown");
+    // Key terms are only understood by saaras:v4.
+    if (opts.keyterms?.length && model === "saaras:v4") form.append("keyterms", JSON.stringify(opts.keyterms.slice(0, 50)));
     const res = await fetch(`${BASE}/speech-to-text`, {
       method: "POST",
       headers: { "api-subscription-key": key },
@@ -143,4 +145,31 @@ export async function textToSpeech(
     throw new HttpError(502, "empty_audio", "Text-to-speech returned no audio.");
   }
   return { audioBase64: audios.join(""), mime: codec === "wav" ? "audio/wav" : "audio/mpeg" };
+}
+
+/** Translate one short English line (<= 2,000 characters) with Sarvam's translation model. */
+export async function translateText(
+  key: string,
+  input: string,
+  target: string,
+  opts: { speakerGender?: "Male" | "Female" } = {},
+): Promise<string> {
+  const body: Record<string, unknown> = {
+    input,
+    source_language_code: "en-IN",
+    target_language_code: target,
+    model: "sarvam-translate:v1",
+    mode: "formal",
+    numerals_format: "international",
+  };
+  if (opts.speakerGender) body.speaker_gender = opts.speakerGender;
+  const res = await fetch(`${BASE}/translate`, {
+    method: "POST",
+    headers: { "api-subscription-key": key, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw await toHttpError(res, "Translation");
+  const data = await res.json();
+  return typeof data?.translated_text === "string" ? data.translated_text.trim() : "";
 }

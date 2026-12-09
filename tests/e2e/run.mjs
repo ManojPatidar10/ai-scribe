@@ -272,6 +272,8 @@ try {
   await sleep(500);
   await snap("desktop-note");
 
+  const csp = (await page.request.get(mock.url + "/")).headers()["content-security-policy"] ?? "";
+  check("the app runs under the production Content-Security-Policy", csp.includes("script-src 'self'") && !consoleErrors.some((e) => /Content Security Policy/i.test(e)), consoleErrors.find((e) => /Content Security Policy/i.test(e)) ?? "");
   check("no errors in the browser console", consoleErrors.filter((e) => !/Failed to load resource.*(401|402|503)/.test(e)).length === 0, consoleErrors.slice(0, 3).join(" | "));
 } catch (err) {
   check("test run completed", false, err.message.split("\n")[0]);

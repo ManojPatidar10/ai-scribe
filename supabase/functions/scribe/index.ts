@@ -32,29 +32,34 @@ import {
   timingSafeEqual,
 } from "./util.ts";
 import { getLanguage, isLanguageCode, isSpokenLanguage, LANGUAGES } from "./languages.ts";
-import { speechToText, textToSpeech } from "./sarvam.ts";
+import { speechToText, textToSpeech, translateText } from "./sarvam.ts";
 import { activeProvider, generateJson } from "./llm.ts";
 import {
   buildLocaliseUserPrompt,
   buildNoteUserPrompt,
   CONSENT_SYSTEM_PROMPT,
   ENGLISH_LABELS,
+  flattenForTranslation,
   isEmptyNote,
+  lineProblem,
   LOCALISE_SYSTEM_PROMPT,
   normaliseClinicianNote,
   normaliseLabels,
   normalisePatientSummary,
   NOTE_SYSTEM_PROMPT,
   type PatientSummary,
+  rebuildFromTranslation,
   translationWarnings,
   untranslatedItems,
 } from "./prompts.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "./consent.ts";
 import { checkFixture, FIXTURES } from "./fixtures.ts";
+import { MEDICINE_KEYTERMS } from "./keyterms.ts";
 
 const VERSION = "1.0.0";
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
 const STT_MODE = "codemix"; // keeps English medical words in English letters inside Indian-language text
+const STT_USE_KEYTERMS = false; // nudge recognition towards common medicine names (see keyterms.ts)
 
 // ---------------------------------------------------------------- database
 
@@ -224,11 +229,12 @@ async function transcribeChunk(
   seq: number,
   audio: Uint8Array,
   mime: string,
-  meta: { start?: number; duration?: number; language?: string },
+  meta: { start?: number; duration?: number; language?: string; keyterms?: boolean },
 ) {
   if (enc.status === "finalised") throw new HttpError(409, "finalised", "This consultation is finalised. Reopen it before adding audio.");
   const language = meta.language && isSpokenLanguage(meta.language) ? meta.language : enc.spoken_language;
-  const result = await speechToText(await sarvamKey(), audio, { language, mode: STT_MODE, mime });
+  const useKeyterms = meta.keyterms ?? STT_USE_KEYTERMS;
+  const result = await speechToText(await sarvamKey(), audio, { language, mode: STT_MODE, mime, keyterms: useKeyterms ? MEDICINE_KEYTERMS : undefined });
   const { error } = await db().from("segments").upsert({
     encounter_id: enc.id,
     seq,
@@ -287,30 +293,30 @@ async function localiseSummary(enc: Row, lang: string, override?: unknown) {
   if (lang === "en-IN") {
     local = { language: lang, labels: ENGLISH_LABELS, summary: english, warnings: [], model: null };
   } else {
-    const attempt = async (retry: boolean) => {
-      const r = await generateJson(
-        await sarvamKey(),
-        LOCALISE_SYSTEM_PROMPT,
-        buildLocaliseUserPrompt(english, language, { patientSex: enc.patient_sex, retry }),
-        { maxTokens: 6000 },
-      );
-      const out = (r.data ?? {}) as Row;
-      const summary = normalisePatientSummary(out.patient_summary);
-      const left = untranslatedItems(english, summary);
-      const warnings = translationWarnings(english, summary);
-      if (left.length) warnings.push(`Left in English: ${left.map((t) => `"${t}"`).join(", ")}.`);
-      return { language: lang, labels: normaliseLabels(out.labels), summary, warnings, model: r.model };
-    };
-    local = await attempt(false);
-    if (local.warnings.length) {
-      // One more try; keep whichever translation has fewer problems.
+    const key = await sarvamKey();
+    const source = flattenForTranslation(english);
+    const r = await generateJson(key, LOCALISE_SYSTEM_PROMPT, buildLocaliseUserPrompt(english, language, { patientSex: enc.patient_sex }), { maxTokens: 6000 });
+    const lines = (r.data && typeof r.data === "object" ? { ...(r.data as Row) } : {}) as Record<string, string>;
+    // Repair any line the model dropped, left in English or changed a number in, using
+    // the dedicated translation model one line at a time.
+    const gender = /^f/i.test(enc.patient_sex ?? "") ? "Female" : /^m/i.test(enc.patient_sex ?? "") ? "Male" : undefined;
+    let repaired = 0;
+    for (const [k, text] of Object.entries(source)) {
+      if (!lineProblem(text, lines[k]) || repaired >= 15) continue;
       try {
-        const second = await attempt(true);
-        if (second.warnings.length < local.warnings.length) local = second;
+        const fixed = await translateText(key, text, lang, { speakerGender: gender });
+        if (fixed && !lineProblem(text, fixed)) { lines[k] = fixed; repaired++; }
+        else if (fixed && lineProblem(text, lines[k]) !== "numbers") { lines[k] = fixed; repaired++; }
       } catch (err) {
-        console.error("second translation attempt failed:", err instanceof Error ? err.message : err);
+        if (err instanceof HttpError && err.code === "credits_exhausted") throw err;
+        console.error(`line repair failed for ${k}:`, err instanceof Error ? err.message : err);
       }
     }
+    const rebuilt = rebuildFromTranslation(english, lines);
+    const warnings = translationWarnings(english, rebuilt.summary);
+    const left = untranslatedItems(english, rebuilt.summary);
+    if (left.length) warnings.push(`Left in English: ${left.map((t) => `"${t}"`).join(", ")}.`);
+    local = { language: lang, labels: rebuilt.labels, summary: rebuilt.summary, warnings, model: r.model, repaired_lines: repaired };
   }
   const patch: Row = { patient_summary_local: local, patient_summary_language: lang, summary_language: lang };
   if (override) patch.patient_summary_en = english;
@@ -428,7 +434,8 @@ async function selfTest(url: URL) {
     for (let i = 0; i < audio.chunks.length; i++) {
       const bytes = base64ToBytes(audio.chunks[i]);
       const duration = (bytes.length - 44) / 32000;
-      results.push(await transcribeChunk(enc, i, bytes, "audio/wav", { start, duration }));
+      const keyterms = url.searchParams.has("keyterms") ? url.searchParams.get("keyterms") === "1" : undefined;
+      results.push(await transcribeChunk(enc, i, bytes, "audio/wav", { start, duration, keyterms }));
       start += duration;
     }
     return { ok: results.some((r) => r.text.length > 0), step, lang, encounter_id: enc.id, segments: results, took: took() };

@@ -88,9 +88,13 @@ Write a faithful structured draft that the doctor will review and correct. Follo
 
 1. Use ONLY what is in the transcript. Never invent symptoms, durations, examination findings, diagnoses, medicines, doses, test results or advice. If something was not said, leave that field as an empty string or an empty list.
 2. Work out who is speaking from context: the doctor asks questions, examines, explains and prescribes; the patient or relative describes the problem.
-3. Record the diagnosis or impression in the doctor's own words, translated into English. Do not replace them with a more specific medical term, and do not add your own diagnosis or differential.
+3. Record the diagnosis or impression ONLY if the doctor said one aloud, in the doctor's own words translated into English. If the doctor did not name a diagnosis, leave assessment empty: do not turn the findings into a diagnosis yourself, do not replace the doctor's words with a more specific medical term, and do not add a differential.
 4. Numbers, doses, frequencies and durations must match the transcript exactly. Convert spoken numbers to digits (for example "paanch sau" -> 500).
-5. If a word looks like a recognition mistake or is unclear (most often medicine names and doses), write your best reading followed by [?] and add one short line to needs_review saying what the doctor should verify.
+5. Speech recognition often gets medicine names, doses and short words wrong. Whenever something does not fit, keep what was heard followed by [?] and add one short line to needs_review saying what the doctor should verify. Always do this when:
+   - a word makes no sense where it stands (for example a stray letter such as "D" in a list of foods);
+   - the doctor says to restart, continue, increase, reduce or stop a medicine, but the name does not match a medicine the patient was said to be taking (name both medicines in needs_review);
+   - the same medicine appears with two different names or two different doses;
+   - a prescribed medicine has no dose, no frequency or no duration in the transcript (leave the missing part empty, never guess it).
 6. The clinician note is written in concise professional English whatever language was spoken. Medicine names stay in English letters.
 7. The patient summary is written in plain English that a person with primary schooling understands: short sentences, no medical jargon, addressed to the patient as "you". It will be translated into the patient's language afterwards, so avoid idioms.
 8. In the patient summary, list warning signs only if the doctor mentioned them. Do not state the form of a medicine (tablet, syrup, capsule) unless it was said.
@@ -159,22 +163,79 @@ export function buildNoteUserPrompt(input: {
   return `${header}Transcript of the consultation (automatic, unlabelled):\n"""\n${input.transcript}\n"""\n\nWrite the JSON now.`;
 }
 
-export const LOCALISE_SYSTEM_PROMPT = `You translate a patient's visit summary from English into an Indian language for the patient to read.
+export const LOCALISE_SYSTEM_PROMPT = `You translate the lines of a patient's visit summary from English into an Indian language for the patient to read.
+
+You receive one flat JSON object. Translate every value and return a JSON object with exactly the same keys.
 
 Rules:
-1. Translate every string value into the target language and its usual script, including short values such as "3 days" or "once a day". Keep all JSON keys exactly as they are, in English.
+1. Translate every value into the target language and its usual script, including short values such as "3 days" or "once a day". Never leave a value in English and never leave one out.
 2. Use simple everyday words that a person with primary schooling understands, in the respectful form of address. Prefer common spoken words over formal or Sanskritised ones.
-3. Do not add, remove or soften any information. Every medicine, dose, number and instruction must be carried over exactly.
-4. Keep every medicine name in English letters exactly as given, wherever it appears. Keep numbers as digits (500, 3, 650).
+3. Do not add, remove or soften any information. Every dose, number and instruction must be carried over exactly.
+4. Keep every medicine name in English letters exactly as given, wherever it appears in a sentence. Keep numbers as digits (500, 3, 650).
 5. If the patient's sex is given, use the matching verb forms. If it is not given, phrase each sentence so that it does not depend on the patient's gender. Never write both forms with a slash.
-6. Keep empty strings and empty lists empty.
-7. Reply with ONE JSON object in the same shape as the input and nothing else.`;
+6. Reply with ONE JSON object and nothing else.`;
 
-export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language, opts: { patientSex?: string | null; retry?: boolean } = {}): string {
-  const payload = { labels: ENGLISH_LABELS, patient_summary: summary };
-  const sex = opts.patientSex ? `\nPatient's sex: ${opts.patientSex}.` : "\nPatient's sex: not given.";
-  const nudge = opts.retry ? "\n\nA previous attempt left some values in English. Translate every value this time." : "";
-  return `Target language: ${language.name} (${language.native}), language code ${language.code}.${sex}\n\nTranslate this JSON:\n${JSON.stringify(payload, null, 2)}${nudge}`;
+const LIST_KEYS = ["tests", "do", "avoid", "warning_signs"] as const;
+const MEDICINE_FIELDS = ["how_to_take", "duration", "purpose"] as const;
+
+/**
+ * Lay the summary out as one flat list of lines to translate. Medicine names are
+ * deliberately NOT in the list: they are copied across untouched afterwards, so a
+ * translation can never change one.
+ */
+export function flattenForTranslation(summary: PatientSummary): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(ENGLISH_LABELS)) out[`label_${key}`] = value;
+  if (summary.summary) out.summary = summary.summary;
+  summary.medicines.forEach((m, i) => {
+    for (const field of MEDICINE_FIELDS) if (m[field]) out[`medicine${i + 1}_${field}`] = m[field];
+  });
+  for (const key of LIST_KEYS) summary[key].forEach((item, i) => { out[`${key}${i + 1}`] = item; });
+  if (summary.follow_up) out.follow_up = summary.follow_up;
+  return out;
+}
+
+/** What is wrong with one translated line, or null if it looks right. */
+export function lineProblem(english: string, translated: unknown): "missing" | "untranslated" | "numbers" | null {
+  if (typeof translated !== "string" || !translated.trim()) return "missing";
+  const t = translated.trim();
+  if (t.toLowerCase() === english.trim().toLowerCase() && /[a-z]{3,}/.test(english)) return "untranslated";
+  const digits = (x: string) => x.match(/\d+(?:\.\d+)?/g) ?? [];
+  const have = new Set(digits(t));
+  if (digits(english).some((n) => !have.has(n))) return "numbers";
+  return null;
+}
+
+/** Put translated lines back into the summary shape. Medicine names come from the English summary. */
+export function rebuildFromTranslation(
+  english: PatientSummary,
+  lines: Record<string, string>,
+): { summary: PatientSummary; labels: SummaryLabels } {
+  const pick = (key: string, fallback: string) => (typeof lines[key] === "string" && lines[key].trim() ? lines[key].trim() : fallback);
+  const labels = { ...ENGLISH_LABELS };
+  for (const key of Object.keys(ENGLISH_LABELS) as (keyof SummaryLabels)[]) labels[key] = pick(`label_${key}`, ENGLISH_LABELS[key]);
+  const summary: PatientSummary = {
+    summary: english.summary ? pick("summary", english.summary) : "",
+    medicines: english.medicines.map((m, i) => ({
+      name: m.name,
+      how_to_take: m.how_to_take ? pick(`medicine${i + 1}_how_to_take`, m.how_to_take) : "",
+      duration: m.duration ? pick(`medicine${i + 1}_duration`, m.duration) : "",
+      purpose: m.purpose ? pick(`medicine${i + 1}_purpose`, m.purpose) : "",
+    })),
+    tests: english.tests.map((item, i) => pick(`tests${i + 1}`, item)),
+    do: english.do.map((item, i) => pick(`do${i + 1}`, item)),
+    avoid: english.avoid.map((item, i) => pick(`avoid${i + 1}`, item)),
+    warning_signs: english.warning_signs.map((item, i) => pick(`warning_signs${i + 1}`, item)),
+    follow_up: english.follow_up ? pick("follow_up", english.follow_up) : "",
+  };
+  return { summary, labels };
+}
+
+export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language, opts: { patientSex?: string | null } = {}): string {
+  const sex = opts.patientSex ? `Patient's sex: ${opts.patientSex}.` : "Patient's sex: not given.";
+  const names = summary.medicines.map((m) => m.name).filter(Boolean);
+  const keep = names.length ? `\nMedicine names that stay in English letters: ${names.join("; ")}.` : "";
+  return `Target language: ${language.name} (${language.native}), language code ${language.code}.\n${sex}${keep}\n\nTranslate every value of this JSON object:\n${JSON.stringify(flattenForTranslation(summary), null, 2)}`;
 }
 
 export const CONSENT_SYSTEM_PROMPT = `You translate a short patient consent statement from English into an Indian language.

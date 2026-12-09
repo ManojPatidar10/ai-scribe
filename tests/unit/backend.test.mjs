@@ -8,8 +8,9 @@ import {
 import {
   ENGLISH_LABELS, isEmptyNote, missingMedicines, normaliseClinicianNote, normaliseLabels,
   normalisePatientSummary, summaryToText, translationWarnings, untranslatedItems, buildNoteUserPrompt, buildLocaliseUserPrompt,
-  NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT,
+  NOTE_SYSTEM_PROMPT, LOCALISE_SYSTEM_PROMPT, flattenForTranslation, lineProblem, rebuildFromTranslation,
 } from "../../supabase/functions/scribe/prompts.ts";
+import { MEDICINE_KEYTERMS } from "../../supabase/functions/scribe/keyterms.ts";
 import { CONSENT_ENGLISH, CONSENT_VERSION, consentToSpeech, normaliseConsent } from "../../supabase/functions/scribe/consent.ts";
 import { checkFixture, FIXTURES } from "../../supabase/functions/scribe/fixtures.ts";
 import { getLanguage, isLanguageCode, isSpokenLanguage, LANGUAGES } from "../../supabase/functions/scribe/languages.ts";
@@ -212,9 +213,64 @@ test("the translation prompt handles the patient's sex and forbids slash forms",
   const withSex = buildLocaliseUserPrompt(english, getLanguage("hi-IN"), { patientSex: "Female" });
   assert.ok(withSex.includes("Patient's sex: Female."));
   assert.ok(buildLocaliseUserPrompt(english, getLanguage("hi-IN")).includes("Patient's sex: not given."));
-  assert.ok(buildLocaliseUserPrompt(english, getLanguage("hi-IN"), { retry: true }).includes("Translate every value this time"));
+  assert.ok(withSex.includes("Medicine names that stay in English letters: Azithromycin 500 mg; Paracetamol 650 mg."));
   assert.match(LOCALISE_SYSTEM_PROMPT, /does not depend on the patient's gender/);
   assert.match(LOCALISE_SYSTEM_PROMPT, /Never write both forms with a slash/);
+});
+
+test("flattenForTranslation lists every line except medicine names", () => {
+  const flat = flattenForTranslation(english);
+  assert.equal(flat.summary, english.summary);
+  assert.equal(flat.medicine1_how_to_take, "once a day");
+  assert.equal(flat.medicine1_duration, "3 days");
+  assert.equal(flat.medicine2_purpose, "fever");
+  assert.equal("medicine2_duration" in flat, false, "empty values are not sent");
+  assert.equal(flat.do1, "Gargle with warm water");
+  assert.equal(flat.warning_signs1, "Difficulty breathing");
+  assert.equal(flat.label_medicines, ENGLISH_LABELS.medicines);
+  assert.equal("follow_up" in flat, false);
+  assert.ok(!Object.values(flat).some((v) => v.includes("Azithromycin")), "medicine names never go to the translator");
+});
+
+test("rebuildFromTranslation restores the shape and can never change a medicine name", () => {
+  const flat = flattenForTranslation(english);
+  const lines = Object.fromEntries(Object.entries(flat).map(([k, v]) => [k, "अनु:" + v]));
+  lines.medicine1_name = "गलत नाम"; // a model inventing a name line must be ignored
+  const { summary, labels } = rebuildFromTranslation(english, lines);
+  assert.equal(summary.medicines[0].name, "Azithromycin 500 mg");
+  assert.equal(summary.medicines[1].name, "Paracetamol 650 mg");
+  assert.equal(summary.medicines[0].duration, "अनु:3 days");
+  assert.equal(summary.medicines[1].duration, "", "a field that was empty stays empty");
+  assert.equal(summary.do[0], "अनु:Gargle with warm water");
+  assert.equal(summary.follow_up, "");
+  assert.equal(labels.title, "अनु:" + ENGLISH_LABELS.title);
+  assert.deepEqual(translationWarnings(english, summary), []);
+});
+
+test("rebuildFromTranslation falls back to English for a missing line, which the checks then report", () => {
+  const lines = { ...flattenForTranslation(english) };
+  for (const k of Object.keys(lines)) lines[k] = "अनुवाद " + (lines[k].match(/\d+/g) ?? []).join(" ");
+  delete lines.medicine1_duration;
+  const { summary } = rebuildFromTranslation(english, lines);
+  assert.equal(summary.medicines[0].duration, "3 days");
+  assert.deepEqual(untranslatedItems(english, summary), ["3 days"]);
+});
+
+test("lineProblem: missing, untranslated, changed numbers, fine", () => {
+  assert.equal(lineProblem("3 days", undefined), "missing");
+  assert.equal(lineProblem("3 days", "  "), "missing");
+  assert.equal(lineProblem("3 days", "3 Days"), "untranslated");
+  assert.equal(lineProblem("3 times a day after food", "खाने के बाद दिन में तीन बार"), "numbers");
+  assert.equal(lineProblem("Take 2.5 ml at night", "रात को 25 ml लें"), "numbers");
+  assert.equal(lineProblem("3 days", "3 दिन"), null);
+  assert.equal(lineProblem("once a day", "दिन में 1 बार"), null, "an extra digit in the translation is fine");
+  assert.equal(lineProblem("ECG", "ECG"), null, "abbreviations may stay as they are");
+});
+
+test("medicine key terms fit the speech service limits", () => {
+  assert.ok(MEDICINE_KEYTERMS.length > 0 && MEDICINE_KEYTERMS.length <= 50);
+  assert.equal(new Set(MEDICINE_KEYTERMS.map((t) => t.toLowerCase())).size, MEDICINE_KEYTERMS.length);
+  for (const t of MEDICINE_KEYTERMS) assert.ok(t.length > 0 && t.length <= 64);
 });
 
 test("summaryToText lists medicines and sections in order", () => {
@@ -232,7 +288,9 @@ test("prompts carry the transcript, the context and the safety rules", () => {
   assert.match(NOTE_SYSTEM_PROMPT, /Never invent/);
   assert.match(NOTE_SYSTEM_PROMPT, /needs_review/);
   const loc = buildLocaliseUserPrompt(english, getLanguage("ta-IN"));
-  assert.ok(loc.includes("Tamil") && loc.includes("Azithromycin 500 mg") && loc.includes("warning_signs"));
+  assert.ok(loc.includes("Tamil") && loc.includes("Azithromycin 500 mg") && loc.includes("warning_signs1"));
+  assert.match(NOTE_SYSTEM_PROMPT, /leave assessment empty/);
+  assert.match(NOTE_SYSTEM_PROMPT, /restart, continue, increase, reduce or stop/);
 });
 
 // ---- consent wording ---------------------------------------------------------------
