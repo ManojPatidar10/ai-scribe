@@ -76,8 +76,8 @@ test("linesToList", () => {
 });
 
 test("tidyAccessCode accepts sloppy typing", () => {
-  assert.equal(tidyAccessCode("4jd8 4j76dn28"), "4JD8-4J76-DN28");
-  assert.equal(tidyAccessCode(" 4JD8-4J76-DN28 "), "4JD8-4J76-DN28");
+  assert.equal(tidyAccessCode("abcd 2345efgh"), "ABCD-2345-EFGH");
+  assert.equal(tidyAccessCode(" ABCD-2345-EFGH "), "ABCD-2345-EFGH");
   assert.equal(tidyAccessCode("abc"), "ABC");
   assert.equal(tidyAccessCode(""), "");
 });

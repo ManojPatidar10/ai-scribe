@@ -119,7 +119,7 @@ export function linesToList(text) {
   return String(text ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
-/** Normalise what a doctor types as an access code: "4jd8 4j76dn28" -> "4JD8-4J76-DN28". */
+/** Normalise what a doctor types as an access code: "abcd 2345efgh" -> "ABCD-2345-EFGH". */
 export function tidyAccessCode(raw) {
   const clean = String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   return clean.match(/.{1,4}/g)?.join("-") ?? "";
