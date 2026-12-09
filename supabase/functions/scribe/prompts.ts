@@ -1,0 +1,327 @@
+// Prompts and output shapes for the two language-model steps:
+//   1. transcript  -> doctor's note (English) + patient summary (plain English)
+//   2. patient summary (English) -> the patient's own language
+// Also the normalisers that force whatever the model returns into a known shape,
+// so the app never renders something half-formed.
+
+import { asString, asStringList } from "./util.ts";
+import type { Language } from "./languages.ts";
+
+export interface Medication {
+  name: string;
+  dose: string;
+  frequency: string;
+  duration: string;
+  instructions: string;
+}
+
+export interface ClinicianNote {
+  chief_complaint: string;
+  history_of_present_illness: string;
+  past_history: string;
+  medications_and_allergies: string;
+  examination: string;
+  investigations_reviewed: string;
+  assessment: string;
+  plan: {
+    medications: Medication[];
+    investigations: string[];
+    advice: string[];
+    follow_up: string;
+    referral: string;
+  };
+  needs_review: string[];
+}
+
+export interface PatientMedicine {
+  name: string;
+  how_to_take: string;
+  duration: string;
+  purpose: string;
+}
+
+export interface PatientSummary {
+  summary: string;
+  medicines: PatientMedicine[];
+  tests: string[];
+  do: string[];
+  avoid: string[];
+  warning_signs: string[];
+  follow_up: string;
+}
+
+export interface SummaryLabels {
+  title: string;
+  summary: string;
+  medicines: string;
+  how_to_take: string;
+  duration: string;
+  purpose: string;
+  tests: string;
+  do: string;
+  avoid: string;
+  warning_signs: string;
+  follow_up: string;
+  disclaimer: string;
+}
+
+export const ENGLISH_LABELS: SummaryLabels = {
+  title: "Your visit summary",
+  summary: "What we discussed",
+  medicines: "Your medicines",
+  how_to_take: "How to take",
+  duration: "For how long",
+  purpose: "What it is for",
+  tests: "Tests to get done",
+  do: "What to do",
+  avoid: "What to avoid",
+  warning_signs: "See the doctor quickly if",
+  follow_up: "Next visit",
+  disclaimer: "This summary was prepared with an AI tool and checked by your doctor. If anything is unclear, ask your doctor.",
+};
+
+export const NOTE_SYSTEM_PROMPT = `You are a clinical documentation assistant for a doctor in India.
+
+You receive an automatic speech-to-text transcript of a consultation between a doctor and a patient (sometimes a relative also speaks). The transcript has NO speaker labels, may switch between languages (for example Hindi with English medical words), and may contain speech recognition mistakes.
+
+Write a faithful structured draft that the doctor will review and correct. Follow these rules strictly:
+
+1. Use ONLY what is in the transcript. Never invent symptoms, durations, examination findings, diagnoses, medicines, doses, test results or advice. If something was not said, leave that field as an empty string or an empty list.
+2. Work out who is speaking from context: the doctor asks questions, examines, explains and prescribes; the patient or relative describes the problem.
+3. Record the diagnosis or impression only as the doctor stated or clearly implied it. Do not add your own diagnosis or differential.
+4. Numbers, doses, frequencies and durations must match the transcript exactly. Convert spoken numbers to digits (for example "paanch sau" -> 500).
+5. If a word looks like a recognition mistake or is unclear (most often medicine names and doses), write your best reading followed by [?] and add one short line to needs_review saying what the doctor should verify.
+6. The clinician note is written in concise professional English whatever language was spoken. Medicine names stay in English letters.
+7. The patient summary is written in plain English that a person with primary schooling understands: short sentences, no medical jargon, addressed to the patient as "you". It will be translated into the patient's language afterwards, so avoid idioms.
+8. In the patient summary, list warning signs only if the doctor mentioned them.
+9. If the transcript is not a medical consultation at all (for example a microphone test), set is_consultation to false and leave everything else empty.
+
+Reply with ONE JSON object and nothing else, in exactly this shape:
+
+{
+  "is_consultation": true,
+  "clinician_note": {
+    "chief_complaint": "",
+    "history_of_present_illness": "",
+    "past_history": "",
+    "medications_and_allergies": "",
+    "examination": "",
+    "investigations_reviewed": "",
+    "assessment": "",
+    "plan": {
+      "medications": [{"name": "", "dose": "", "frequency": "", "duration": "", "instructions": ""}],
+      "investigations": [""],
+      "advice": [""],
+      "follow_up": "",
+      "referral": ""
+    },
+    "needs_review": [""]
+  },
+  "patient_summary": {
+    "summary": "",
+    "medicines": [{"name": "", "how_to_take": "", "duration": "", "purpose": ""}],
+    "tests": [""],
+    "do": [""],
+    "avoid": [""],
+    "warning_signs": [""],
+    "follow_up": ""
+  }
+}
+
+Field guidance:
+- chief_complaint: the main problem with its duration, in one line.
+- history_of_present_illness: the story of the current problem as the patient told it.
+- past_history: earlier illnesses, operations, family and social history that were mentioned.
+- medications_and_allergies: medicines the patient already takes, and any allergies mentioned.
+- examination: findings and vital signs the doctor stated aloud.
+- investigations_reviewed: reports or test results discussed.
+- assessment: the doctor's diagnosis or impression.
+- plan.medications: one entry per medicine prescribed in this visit.
+- patient_summary.summary: two to four sentences on what the problem is and what the doctor found.`;
+
+export function buildNoteUserPrompt(input: {
+  transcript: string;
+  patientAge?: string | null;
+  patientSex?: string | null;
+  spokenLanguage?: string | null;
+}): string {
+  const context: string[] = [];
+  if (input.patientAge) context.push(`Patient age: ${input.patientAge}`);
+  if (input.patientSex) context.push(`Patient sex: ${input.patientSex}`);
+  if (input.spokenLanguage) context.push(`Main language spoken: ${input.spokenLanguage}`);
+  const header = context.length ? `Context entered by the doctor before recording:\n${context.join("\n")}\n\n` : "";
+  return `${header}Transcript of the consultation (automatic, unlabelled):\n"""\n${input.transcript}\n"""\n\nWrite the JSON now.`;
+}
+
+export const LOCALISE_SYSTEM_PROMPT = `You translate a patient's visit summary from English into an Indian language for the patient to read.
+
+Rules:
+1. Translate every string value into the target language and its usual script. Keep all JSON keys exactly as they are, in English.
+2. Use simple everyday words that a person with primary schooling understands, in the respectful form of address. Prefer common spoken words over formal or Sanskritised ones.
+3. Do not add, remove or soften any information. Every medicine, dose, number and instruction must be carried over exactly.
+4. Keep medicine names in English letters exactly as given. Keep numbers as digits (500, 3, 650).
+5. Keep empty strings and empty lists empty.
+6. Reply with ONE JSON object in the same shape as the input and nothing else.`;
+
+export function buildLocaliseUserPrompt(summary: PatientSummary, language: Language): string {
+  const payload = { labels: ENGLISH_LABELS, patient_summary: summary };
+  return `Target language: ${language.name} (${language.native}), language code ${language.code}.\n\nTranslate this JSON:\n${JSON.stringify(payload, null, 2)}`;
+}
+
+export const CONSENT_SYSTEM_PROMPT = `You translate a short patient consent statement from English into an Indian language.
+
+Rules:
+1. Translate every string value into the target language and its usual script. Keep all JSON keys exactly as they are.
+2. Use simple, respectful, everyday words that a person with primary schooling understands.
+3. Keep the meaning exact. Do not add reassurance, do not remove any point, and do not make agreeing sound expected.
+4. Reply with ONE JSON object in the same shape as the input and nothing else.`;
+
+function normaliseMedication(m: unknown): Medication | null {
+  if (!m || typeof m !== "object") {
+    const name = asString(m, 200);
+    return name ? { name, dose: "", frequency: "", duration: "", instructions: "" } : null;
+  }
+  const o = m as Record<string, unknown>;
+  const med = {
+    name: asString(o.name, 200),
+    dose: asString(o.dose, 120),
+    frequency: asString(o.frequency, 160),
+    duration: asString(o.duration, 120),
+    instructions: asString(o.instructions, 400),
+  };
+  return med.name || med.dose || med.instructions ? med : null;
+}
+
+export function normaliseClinicianNote(raw: unknown): ClinicianNote {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const plan = (o.plan && typeof o.plan === "object" ? o.plan : {}) as Record<string, unknown>;
+  const meds = Array.isArray(plan.medications) ? plan.medications : [];
+  return {
+    chief_complaint: asString(o.chief_complaint, 600),
+    history_of_present_illness: asString(o.history_of_present_illness),
+    past_history: asString(o.past_history),
+    medications_and_allergies: asString(o.medications_and_allergies),
+    examination: asString(o.examination),
+    investigations_reviewed: asString(o.investigations_reviewed),
+    assessment: asString(o.assessment),
+    plan: {
+      medications: meds.map(normaliseMedication).filter((m): m is Medication => m !== null).slice(0, 30),
+      investigations: asStringList(plan.investigations),
+      advice: asStringList(plan.advice),
+      follow_up: asString(plan.follow_up, 600),
+      referral: asString(plan.referral, 600),
+    },
+    needs_review: asStringList(o.needs_review),
+  };
+}
+
+function normalisePatientMedicine(m: unknown): PatientMedicine | null {
+  if (!m || typeof m !== "object") {
+    const name = asString(m, 200);
+    return name ? { name, how_to_take: "", duration: "", purpose: "" } : null;
+  }
+  const o = m as Record<string, unknown>;
+  const med = {
+    name: asString(o.name, 200),
+    how_to_take: asString(o.how_to_take, 500),
+    duration: asString(o.duration, 200),
+    purpose: asString(o.purpose, 300),
+  };
+  return med.name || med.how_to_take ? med : null;
+}
+
+export function normalisePatientSummary(raw: unknown): PatientSummary {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const meds = Array.isArray(o.medicines) ? o.medicines : [];
+  return {
+    summary: asString(o.summary, 2000),
+    medicines: meds.map(normalisePatientMedicine).filter((m): m is PatientMedicine => m !== null).slice(0, 30),
+    tests: asStringList(o.tests),
+    do: asStringList(o.do),
+    avoid: asStringList(o.avoid),
+    warning_signs: asStringList(o.warning_signs),
+    follow_up: asString(o.follow_up, 600),
+  };
+}
+
+export function normaliseLabels(raw: unknown): SummaryLabels {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const out = { ...ENGLISH_LABELS };
+  for (const key of Object.keys(ENGLISH_LABELS) as (keyof SummaryLabels)[]) {
+    const v = asString(o[key], 400);
+    if (v) out[key] = v;
+  }
+  return out;
+}
+
+/** True when the note has no clinical content at all. */
+export function isEmptyNote(note: ClinicianNote): boolean {
+  return !(
+    note.chief_complaint || note.history_of_present_illness || note.past_history ||
+    note.medications_and_allergies || note.examination || note.investigations_reviewed ||
+    note.assessment || note.plan.medications.length || note.plan.investigations.length ||
+    note.plan.advice.length || note.plan.follow_up || note.plan.referral
+  );
+}
+
+/**
+ * Medicines must survive translation untouched. Returns the names of any medicine
+ * from the English summary that no longer appears in the translated one.
+ */
+export function missingMedicines(english: PatientSummary, local: PatientSummary): string[] {
+  const haystack = JSON.stringify(local).toLowerCase();
+  return english.medicines
+    .map((m) => m.name.replace(/\[\?\]/g, "").trim())
+    .filter((name) => name && !haystack.includes(name.toLowerCase()));
+}
+
+/**
+ * Mechanical safety checks on a translated summary. A translation must not lose
+ * a medicine, a number or a list item. Anything found here is shown to the doctor
+ * next to the translated summary.
+ */
+export function translationWarnings(english: PatientSummary, local: PatientSummary): string[] {
+  const warnings: string[] = [];
+  for (const name of missingMedicines(english, local)) {
+    warnings.push(`Medicine "${name}" is missing from the translated summary.`);
+  }
+  const lists: (keyof PatientSummary)[] = ["medicines", "tests", "do", "avoid", "warning_signs"];
+  for (const key of lists) {
+    const a = (english[key] as unknown[]).length;
+    const b = (local[key] as unknown[]).length;
+    if (a !== b) warnings.push(`"${key}" has ${a} item(s) in English but ${b} in the translation.`);
+  }
+  if (Boolean(english.follow_up) !== Boolean(local.follow_up)) {
+    warnings.push("The follow-up instruction differs between English and the translation.");
+  }
+  if (english.summary && !local.summary) warnings.push("The translated summary text is empty.");
+  const numbers = (s: unknown) => new Set(JSON.stringify(s).match(/\d+(?:\.\d+)?/g) ?? []);
+  const localNumbers = numbers(local);
+  const lost = [...numbers(english)].filter((n) => !localNumbers.has(n));
+  if (lost.length) warnings.push(`These numbers do not appear as digits in the translation: ${lost.join(", ")}.`);
+  return warnings;
+}
+
+/** Plain text version of a patient summary, used for read-aloud and sharing. */
+export function summaryToText(summary: PatientSummary, labels: SummaryLabels): string {
+  const lines: string[] = [];
+  if (summary.summary) lines.push(summary.summary);
+  if (summary.medicines.length) {
+    lines.push("", `${labels.medicines}:`);
+    summary.medicines.forEach((m, i) => {
+      const bits = [m.name, m.how_to_take, m.duration, m.purpose].filter(Boolean);
+      lines.push(`${i + 1}. ${bits.join(". ")}`);
+    });
+  }
+  const section = (label: string, items: string[]) => {
+    if (!items.length) return;
+    lines.push("", `${label}:`);
+    items.forEach((it) => lines.push(`- ${it}`));
+  };
+  section(labels.tests, summary.tests);
+  section(labels.do, summary.do);
+  section(labels.avoid, summary.avoid);
+  section(labels.warning_signs, summary.warning_signs);
+  if (summary.follow_up) lines.push("", `${labels.follow_up}: ${summary.follow_up}`);
+  return lines.join("\n").trim();
+}
