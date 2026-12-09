@@ -419,6 +419,93 @@ async function selfTest(url: URL) {
     return { ok: results.some((r) => r.text.length > 0), step, lang, encounter_id: enc.id, segments: results, took: took() };
   }
 
+  if (step === "loopback") {
+    // Calls this backend's own public address exactly as the browser does: raw WAV
+    // uploads, JSON requests and the access-code header, through the API gateway.
+    const audio = await buildFixtureAudio(lang);
+    const summaryLang = url.searchParams.get("summary") ?? lang;
+    const base = `${Deno.env.get("SUPABASE_URL")}/functions/v1/scribe`;
+    const code = (await getSecret("access_code")) ?? "";
+    const call = async (method: string, path: string, body?: unknown, raw?: Uint8Array) => {
+      const headers: Record<string, string> = { "x-access-code": code };
+      let payload: BodyInit | undefined;
+      if (raw) { headers["content-type"] = "audio/wav"; payload = raw as unknown as BodyInit; }
+      else if (body !== undefined) { headers["content-type"] = "application/json"; payload = JSON.stringify(body); }
+      const res = await fetch(base + path, { method, headers, body: payload });
+      return { status: res.status, body: (await res.json().catch(() => null)) as Row | null };
+    };
+    const steps: { name: string; pass: boolean; detail?: string }[] = [];
+    const step_ = (name: string, pass: boolean, detail?: string) => steps.push(detail ? { name, pass, detail } : { name, pass });
+
+    const wrong = await fetch(base + "/login", { method: "POST", headers: { "x-access-code": "WRONG-CODE-0000", "content-type": "application/json" }, body: "{}" });
+    step_("a wrong access code is refused", wrong.status === 401, String(wrong.status));
+    await wrong.body?.cancel();
+
+    const consent = { method: "verbal_confirmed_by_clinician", language: lang };
+    const refused = await call("POST", "/encounters", { patient_label: "Self-test loopback", consent: { ...consent, given: false } });
+    step_("no consultation can be created without consent", refused.status === 403, String(refused.status));
+
+    const created = await call("POST", "/encounters", {
+      patient_label: `Self-test loopback ${fixture.name}`, clinician_name: "Self-test", spoken_language: "unknown",
+      summary_language: summaryLang, consent: { ...consent, given: true },
+    });
+    const id = created.body?.encounter?.id as string | undefined;
+    step_("a consultation is created once consent is given", created.status === 201 && Boolean(id), String(created.status));
+    if (!id) return { ok: false, step, lang, steps, took: took() };
+    await db().from("encounters").update({ is_test: true }).eq("id", id);
+
+    let start = 0;
+    const texts: string[] = [];
+    for (let i = 0; i < audio.chunks.length; i++) {
+      const bytes = base64ToBytes(audio.chunks[i]);
+      const duration = (bytes.length - 44) / 32000;
+      const r = await call("POST", `/encounters/${id}/transcribe?seq=${i}&start=${start.toFixed(2)}&dur=${duration.toFixed(2)}&lang=unknown`, undefined, bytes);
+      step_(`audio chunk ${i + 1} (${duration.toFixed(1)} s, raw WAV upload) is transcribed`, r.status === 200 && Boolean(r.body?.text), `${r.status} ${r.body?.language_code ?? r.body?.error?.code ?? ""}`);
+      texts.push(r.body?.text ?? "");
+      start += duration;
+    }
+
+    const tooBig = await call("POST", `/encounters/${id}/transcribe?seq=99`, undefined, new Uint8Array(500));
+    step_("an empty audio chunk is rejected", tooBig.status === 400, String(tooBig.status));
+
+    const written = await call("POST", `/encounters/${id}/summarise`, {});
+    const checks = checkFixture(fixture, { n: written.body?.encounter?.clinician_note, s: written.body?.encounter?.patient_summary_en });
+    step_("the note is written", written.status === 200 && written.body?.is_consultation === true, String(written.status));
+    step_(`the note contains the facts of the scripted consultation (${checks.filter((c) => c.pass).length}/${checks.length})`, checks.every((c) => c.pass), checks.filter((c) => !c.pass).map((c) => c.label).join("; "));
+
+    const local = await call("POST", `/encounters/${id}/patient-summary`, { language: summaryLang });
+    const warnings = (local.body?.encounter?.patient_summary_local?.warnings ?? []) as string[];
+    step_(`the patient summary is written in ${summaryLang}`, local.status === 200 && Boolean(local.body?.encounter?.patient_summary_local?.summary?.summary), String(local.status));
+    step_("the translation keeps every medicine, number and list item", warnings.length === 0, warnings.join(" "));
+
+    const edited = await call("PATCH", `/encounters/${id}`, { clinician_note: { ...(written.body?.encounter?.clinician_note ?? {}), assessment: "Edited by self-test" }, status: "finalised" });
+    step_("edits are saved and the note can be finalised", edited.status === 200 && edited.body?.encounter?.status === "finalised" && edited.body?.encounter?.clinician_note?.assessment === "Edited by self-test", String(edited.status));
+
+    const late = await call("POST", `/encounters/${id}/transcribe?seq=50&start=0&dur=1`, undefined, base64ToBytes(audio.chunks[0]).subarray(0, 44 + 32000));
+    step_("a finalised consultation refuses new audio", late.status === 409, String(late.status));
+
+    const fetched = await call("GET", `/encounters/${id}`);
+    step_("the consultation can be read back with its transcript", fetched.status === 200 && (fetched.body?.segments?.length ?? 0) === audio.chunks.length, String(fetched.status));
+
+    const result = {
+      transcript: texts.join("\n"),
+      clinician_note: written.body?.encounter?.clinician_note ?? null,
+      patient_summary_en: written.body?.encounter?.patient_summary_en ?? null,
+      patient_summary_local: local.body?.encounter?.patient_summary_local ?? null,
+      failed_checks: checks.filter((c) => !c.pass),
+    };
+
+    if (url.searchParams.get("keep") !== "1") {
+      const removed = await call("DELETE", `/encounters/${id}?reason=self_test`);
+      const gone = await call("GET", `/encounters/${id}`);
+      step_("deleting removes the consultation and its transcript", removed.status === 200 && gone.status === 404, `${removed.status}/${gone.status}`);
+      const { count } = await db().from("segments").select("seq", { count: "exact", head: true }).eq("encounter_id", id);
+      step_("no transcript segments remain after deletion", (count ?? 0) === 0, String(count));
+    }
+    const failed = steps.filter((x) => !x.pass);
+    return { ok: failed.length === 0, step, lang, summary_language: summaryLang, passed: steps.length - failed.length, total: steps.length, steps, ...result, took: took() };
+  }
+
   const id = url.searchParams.get("encounter_id") ?? "";
   const enc = await loadEncounter(id);
   if (!enc.is_test) throw new HttpError(403, "forbidden", "The self test only works on its own test consultations.");
@@ -442,7 +529,7 @@ async function selfTest(url: URL) {
     const r = await localiseSummary(enc, target);
     return { ok: (r.encounter.patient_summary_local?.warnings ?? []).length === 0, step, lang: target, encounter_id: id, patient_summary_local: r.encounter.patient_summary_local, took: took() };
   }
-  throw new HttpError(400, "bad_request", "Unknown step. Use status, consent, fixture, stt, note, local or cleanup.");
+  throw new HttpError(400, "bad_request", "Unknown step. Use status, consent, fixture, loopback, stt, note, local or cleanup.");
 }
 
 // ---------------------------------------------------------------- routes
