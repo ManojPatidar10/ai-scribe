@@ -14,3 +14,7 @@ fonts/noto-sans-ol-chiki-*.woff2, fonts/noto-sans-meetei-mayek-*.woff2
   Noto Sans Ol Chiki and Noto Sans Meetei Mayek, Copyright The Noto Project Authors.
   SIL Open Font License 1.1. https://github.com/notofonts
   Bundled because many devices have no font for the Santali and Manipuri scripts.
+
+Bricolage Grotesque (public/physio/fonts/)
+  Copyright 2022 The Bricolage Grotesque Project Authors (https://github.com/ateliertriay/bricolage)
+  SIL Open Font License, Version 1.1. https://openfontlicense.org

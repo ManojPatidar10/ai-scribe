@@ -1,0 +1,273 @@
+// Every call the physio app makes to its backend. Screens import `api` and `auth`
+// from here and never call fetch themselves. Paths and shapes: docs/physio/SPEC.md.
+
+export const API_BASE = window.__PHYSIO_API_BASE__ || "https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio";
+
+export class ApiError extends Error {
+  /**
+   * @param {number} status HTTP status, or 0 when the request never reached the server
+   * @param {string} code machine-readable reason, e.g. "consent_required"
+   * @param {string} message a sentence the user can read
+   */
+  constructor(status, code, message) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const KEY_SESSION = "physio.session";
+const KEY_WHO = "physio.practitioner";
+const listeners = new Set();
+
+function read(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key) || "null");
+  } catch (_) {
+    return null;
+  }
+}
+
+function write(key, value) {
+  try {
+    if (value == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    // Private browsing can refuse storage. The session then lasts until the tab closes.
+  }
+}
+
+let memory = { session: read(KEY_SESSION), practitioner: read(KEY_WHO) };
+
+/** Who is signed in. `auth.onChange(fn)` fires on sign-in, sign-out and profile changes. */
+export const auth = {
+  get session() {
+    return memory.session;
+  },
+  get practitioner() {
+    return memory.practitioner;
+  },
+  signedIn() {
+    return Boolean(memory.session?.access_token);
+  },
+  save(session, practitioner) {
+    if (session) memory.session = session;
+    if (practitioner) memory.practitioner = practitioner;
+    write(KEY_SESSION, memory.session);
+    write(KEY_WHO, memory.practitioner);
+    listeners.forEach((fn) => fn());
+  },
+  clear() {
+    memory = { session: null, practitioner: null };
+    write(KEY_SESSION, null);
+    write(KEY_WHO, null);
+    listeners.forEach((fn) => fn());
+  },
+  onChange(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  },
+};
+
+let refreshing = null;
+
+async function refreshSession() {
+  if (!memory.session?.refresh_token) throw new ApiError(401, "unauthorised", "Sign in again to continue.");
+  if (!refreshing) {
+    refreshing = send("POST", "/auth/refresh", { body: { refresh_token: memory.session.refresh_token }, open: true })
+      .then((data) => auth.save(data.session, null))
+      .finally(() => {
+        refreshing = null;
+      });
+  }
+  return refreshing;
+}
+
+async function send(method, path, { body, query, raw, open = false, signal } = {}) {
+  const url = new URL(API_BASE + path);
+  for (const [k, v] of Object.entries(query || {})) {
+    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+  }
+  const headers = {};
+  if (!open && memory.session?.access_token) headers.authorization = "Bearer " + memory.session.access_token;
+  if (window.__PHYSIO_FAKE_AI__) headers["x-fake-ai"] = "1";
+  let payload;
+  if (raw) {
+    headers["content-type"] = raw.type;
+    payload = raw.bytes;
+  } else if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(url, { method, headers, body: payload, signal });
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    throw new ApiError(0, "offline", "Could not reach the server. Check the internet connection and try again.");
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (_) {
+    data = null;
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, data?.error || "error", data?.message || "Something went wrong (" + res.status + "). Try again.");
+  }
+  return data;
+}
+
+/** Signed-in request. An expired token is refreshed once, then the request is repeated. */
+async function call(method, path, opts = {}) {
+  if (opts.open) return send(method, path, opts);
+  const soon = Date.now() / 1000 + 30;
+  if (memory.session?.expires_at && memory.session.expires_at < soon) {
+    try {
+      await refreshSession();
+    } catch (_) {
+      // Fall through: the request below reports the real problem.
+    }
+  }
+  try {
+    return await send(method, path, opts);
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 401) throw err;
+    try {
+      await refreshSession();
+    } catch (_) {
+      auth.clear();
+      throw new ApiError(401, "unauthorised", "You have been signed out. Sign in again to continue.");
+    }
+    return send(method, path, opts);
+  }
+}
+
+const id = encodeURIComponent;
+
+export const api = {
+  health: () => send("GET", "/health", { open: true }),
+
+  // Accounts
+  async signup(details) {
+    const data = await send("POST", "/auth/signup", { body: details, open: true });
+    auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  async login(email, password) {
+    const data = await send("POST", "/auth/login", { body: { email, password }, open: true });
+    auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  logout() {
+    auth.clear();
+  },
+  async me() {
+    const data = await call("GET", "/me");
+    auth.save(null, data.practitioner);
+    return data.practitioner;
+  },
+  async updateMe(changes) {
+    const data = await call("PATCH", "/me", { body: changes });
+    auth.save(null, data.practitioner);
+    return data.practitioner;
+  },
+
+  // Clinic
+  clinic: () => call("GET", "/clinic"),
+  renameClinic: (name) => call("PATCH", "/clinic", { body: { name } }),
+  newJoinCode: () => call("POST", "/clinic/join-code"),
+
+  // Note formats
+  formats: () => call("GET", "/formats").then((d) => d.formats),
+  createFormat: (format) => call("POST", "/formats", { body: format }).then((d) => d.format),
+  updateFormat: (formatId, changes) => call("PATCH", "/formats/" + id(formatId), { body: changes }).then((d) => d.format),
+  deleteFormat: (formatId) => call("DELETE", "/formats/" + id(formatId)),
+
+  // Patients
+  patients: (q) => call("GET", "/patients", { query: { q } }).then((d) => d.patients),
+  createPatient: (details) => call("POST", "/patients", { body: details }).then((d) => d.patient),
+  /** @returns PatientDetail: { patient, sessions, plan, published, published_at, documents, videos, progress } */
+  patient: (patientId) => call("GET", "/patients/" + id(patientId)),
+  updatePatient: (patientId, changes) => call("PATCH", "/patients/" + id(patientId), { body: changes }).then((d) => d.patient),
+  deletePatient: (patientId) => call("DELETE", "/patients/" + id(patientId)),
+
+  // Sessions
+  sessionsOn: (date) => call("GET", "/sessions", { query: { date } }).then((d) => d.sessions),
+  createSession: (details) => call("POST", "/sessions", { body: details }).then((d) => d.session),
+  session: (sessionId, opts) => call("GET", "/sessions/" + id(sessionId), opts).then((d) => d.session),
+  updateSession: (sessionId, changes) => call("PATCH", "/sessions/" + id(sessionId), { body: changes }).then((d) => d.session),
+  deleteSession: (sessionId) => call("DELETE", "/sessions/" + id(sessionId)),
+  /** Send one audio chunk. `wav` is a Uint8Array of 16 kHz mono WAV. Answers { seq, text, provider }. */
+  transcribe: (sessionId, { seq, start, duration, wav }) =>
+    call("POST", "/sessions/" + id(sessionId) + "/transcribe", {
+      query: { seq, start: Math.round(start * 1000) / 1000, dur: Math.round(duration * 1000) / 1000 },
+      raw: { type: "audio/wav", bytes: wav },
+    }),
+  assist: (sessionId) => call("POST", "/sessions/" + id(sessionId) + "/assist").then((d) => d.assistant),
+  writeNote: (sessionId, formatId) =>
+    call("POST", "/sessions/" + id(sessionId) + "/note", { body: formatId ? { format_id: formatId } : {} }).then((d) => d.session),
+  signSession: (sessionId) => call("POST", "/sessions/" + id(sessionId) + "/sign").then((d) => d.session),
+
+  // Plan and exercises. Each answers { plan, published, published_at }.
+  generatePlan: (patientId) => call("POST", "/patients/" + id(patientId) + "/plan/generate"),
+  savePlan: (patientId, plan) => call("PUT", "/patients/" + id(patientId) + "/plan", { body: { plan } }),
+  publishPlan: (patientId, published) => call("POST", "/patients/" + id(patientId) + "/plan/publish", { body: { published } }),
+  describeExercise: (patientId, name) =>
+    call("POST", "/patients/" + id(patientId) + "/exercises/describe", { body: { name } }).then((d) => d.exercise),
+
+  // Documents
+  createDocument: (patientId, details) => call("POST", "/patients/" + id(patientId) + "/documents", { body: details }).then((d) => d.document),
+  document: (documentId) => call("GET", "/documents/" + id(documentId)).then((d) => d.document),
+  updateDocument: (documentId, changes) => call("PATCH", "/documents/" + id(documentId), { body: changes }).then((d) => d.document),
+  deleteDocument: (documentId) => call("DELETE", "/documents/" + id(documentId)),
+
+  // Patient link
+  share: (patientId) => call("POST", "/patients/" + id(patientId) + "/share").then((d) => d.share_token),
+  unshare: (patientId) => call("DELETE", "/patients/" + id(patientId) + "/share"),
+
+  // Exercise videos: ask for an upload address, send the file, then confirm.
+  async addVideo(patientId, { exercise_id, title, file }) {
+    const made = await call("POST", "/patients/" + id(patientId) + "/videos", {
+      body: { exercise_id, title: title || "", content_type: file.type, size_bytes: file.size },
+    });
+    await putFile(made.upload.url, file);
+    return call("POST", "/videos/" + id(made.video.id) + "/ready").then((d) => d.video);
+  },
+  deleteVideo: (videoId) => call("DELETE", "/videos/" + id(videoId)),
+
+  daySummary: (date) => call("POST", "/day-summary", { body: { date } }),
+
+  // The patient's own page. No sign-in: the token in the link is the key.
+  portal: {
+    get: (token) => send("GET", "/portal/" + id(token), { open: true }),
+    progress: (token, entry) => send("POST", "/portal/" + id(token) + "/progress", { body: entry, open: true }),
+    async addVideo(token, { exercise_id, title, file }) {
+      const made = await send("POST", "/portal/" + id(token) + "/videos", {
+        body: { exercise_id, title: title || "", content_type: file.type, size_bytes: file.size },
+        open: true,
+      });
+      await putFile(made.upload.url, file);
+      return send("POST", "/portal/" + id(token) + "/videos/" + id(made.video.id) + "/ready", { open: true });
+    },
+  },
+};
+
+export const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
+export const VIDEO_TYPES = ["video/mp4", "video/quicktime", "video/webm"];
+
+async function putFile(url, file) {
+  let res;
+  try {
+    res = await fetch(url, { method: "PUT", headers: { "content-type": file.type }, body: file });
+  } catch (_) {
+    throw new ApiError(0, "offline", "The video did not upload. Check the internet connection and try again.");
+  }
+  if (!res.ok) throw new ApiError(res.status, "upload_failed", "The video did not upload (" + res.status + "). Try again.");
+}
+
+/** The link a patient opens. */
+export function portalUrl(token) {
+  return location.origin + "/physio/portal/#" + token;
+}
