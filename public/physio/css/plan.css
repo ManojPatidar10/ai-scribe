@@ -1,0 +1,933 @@
+/* Treatment plan screen (#/patients/:id/plan). Every class here starts with pl-.
+   The band idea is loudest in the phases: one strip of bands for the whole progression,
+   and each phase carries its band down its left edge. Filled means reached, outlined
+   means still ahead. Everything else stays paper and hairlines. */
+
+.pl-seg[data-level="1"],
+.pl-phase[data-level="1"],
+.pl-pr-phase[data-level="1"] {
+  --band-colour: var(--band-1);
+}
+.pl-seg[data-level="2"],
+.pl-phase[data-level="2"],
+.pl-pr-phase[data-level="2"] {
+  --band-colour: var(--band-2);
+}
+.pl-seg[data-level="3"],
+.pl-phase[data-level="3"],
+.pl-pr-phase[data-level="3"] {
+  --band-colour: var(--band-3);
+}
+.pl-seg[data-level="4"],
+.pl-phase[data-level="4"],
+.pl-pr-phase[data-level="4"] {
+  --band-colour: var(--band-4);
+}
+.pl-seg[data-level="5"],
+.pl-phase[data-level="5"],
+.pl-pr-phase[data-level="5"] {
+  --band-colour: var(--band-5);
+}
+
+/* ---------------------------------------------------------------- layout */
+
+.pl-layout {
+  display: grid;
+  gap: var(--s5);
+}
+.pl-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+  min-width: 0;
+}
+.pl-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.pl-section > .sheet-head {
+  margin-bottom: 0;
+}
+.pl-page.is-dirty {
+  padding-bottom: 128px;
+}
+.pl-page h4 {
+  font-family: var(--text);
+  font-size: var(--t0);
+  font-weight: 650;
+  margin: 0 0 var(--s1);
+}
+@media (max-width: 559px) {
+  .pl-section,
+  .pl-status {
+    padding: var(--s4);
+  }
+}
+@media (min-width: 900px) {
+  .pl-layout {
+    grid-template-columns: minmax(0, 1fr) 320px;
+    align-items: start;
+  }
+  .pl-main {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .pl-side {
+    grid-column: 2;
+    grid-row: 1;
+    position: sticky;
+    top: 72px;
+    max-height: calc(100dvh - 88px);
+    overflow: auto;
+  }
+  .pl-page.is-dirty {
+    padding-bottom: var(--s7);
+  }
+}
+
+/* ---------------------------------------------------------------- status: arc, publishing, saving */
+
+.pl-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+.pl-status .rule {
+  margin: var(--s1) 0;
+}
+.pl-arc {
+  display: flex;
+  align-items: center;
+  gap: var(--s4);
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--line-2);
+}
+.pl-arc .arc {
+  flex: none;
+}
+.pl-pub {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+.pl-pub h2 {
+  font-size: var(--t2);
+}
+.pl-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+.pl-status-actions .btn {
+  flex: 1 1 auto;
+  width: auto;
+}
+.pl-pub .pl-status-actions {
+  margin-top: var(--s2);
+}
+.pl-save {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: var(--s3);
+}
+.pl-save .btn {
+  width: auto;
+  min-width: 132px;
+}
+.pl-save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  font-weight: 650;
+  font-size: var(--t0);
+}
+.pl-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ink);
+  flex: none;
+}
+@media (min-width: 900px) {
+  .pl-arc {
+    gap: var(--s3);
+  }
+  .pl-save .btn {
+    min-width: 116px;
+  }
+  .pl-status-actions {
+    flex-direction: column;
+  }
+}
+
+/* On a phone the save button follows the thumb once something has changed. */
+.pl-savebar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  background: var(--paper);
+  border-top: 1px solid var(--ink);
+  padding: var(--s3) var(--s4) calc(var(--s3) + env(safe-area-inset-bottom, 0px));
+}
+.pl-savebar-in {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+.pl-savebar-error {
+  margin-top: var(--s2);
+  font-size: var(--t0);
+  color: var(--band-2);
+}
+@media (min-width: 900px) {
+  .pl-savebar {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- before there is a plan */
+
+.pl-empty,
+.pl-writing {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  max-width: 720px;
+  padding: var(--s6) var(--s5);
+}
+.pl-empty h2,
+.pl-writing h2 {
+  font-size: var(--t3);
+}
+.pl-empty-actions {
+  margin-top: var(--s2);
+}
+.pl-writing .busy {
+  padding: 0;
+  color: var(--ink);
+}
+@media (max-width: 559px) {
+  .pl-empty,
+  .pl-writing {
+    padding: var(--s5) var(--s4);
+  }
+  .pl-empty-actions .btn {
+    width: 100%;
+  }
+}
+
+/* ---------------------------------------------------------------- lists of lines */
+
+.textarea.pl-line {
+  min-height: 46px;
+  resize: none;
+  overflow: hidden;
+}
+.pl-flag,
+.input.pl-flag,
+.textarea.pl-flag {
+  background: var(--mark);
+  border-color: #e2c93a;
+}
+.pl-lines-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.pl-lines-list > li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s1);
+}
+.pl-lines-list.numbered {
+  counter-reset: pl-step;
+}
+.pl-lines-list.numbered > li::before {
+  counter-increment: pl-step;
+  content: counter(pl-step);
+  font-family: var(--display);
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+  width: 1.3em;
+  line-height: 46px;
+  flex: none;
+}
+.pl-x {
+  flex: none;
+  width: 44px;
+  height: 46px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--r-control);
+  background: none;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.pl-x:hover {
+  background: var(--floor);
+  color: var(--band-2);
+}
+.btn.pl-add-line {
+  padding-left: 0;
+}
+.btn.pl-add-line:hover {
+  background: none;
+  text-decoration-thickness: 2px;
+}
+
+.pl-read-list {
+  margin: 0;
+  padding-left: 1.15em;
+  list-style: disc;
+}
+.pl-read-list > li + li {
+  margin-top: var(--s1);
+}
+.pl-read-list.numbered {
+  list-style: none;
+  padding-left: 0;
+  counter-reset: pl-step;
+}
+.pl-read-list.numbered > li {
+  display: grid;
+  grid-template-columns: 1.5em minmax(0, 1fr);
+}
+.pl-read-list.numbered > li::before {
+  counter-increment: pl-step;
+  content: counter(pl-step);
+  font-family: var(--display);
+  font-weight: 620;
+}
+.pl-read-list.numbered > li + li {
+  margin-top: var(--s2);
+}
+
+/* ---------------------------------------------------------------- basics, check these, goals */
+
+.pl-basics {
+  display: grid;
+  gap: var(--s4);
+}
+@media (min-width: 700px) {
+  .pl-basics {
+    grid-template-columns: 1fr 1fr;
+    align-items: start;
+  }
+}
+
+/* A stroke of highlighter down the margin. */
+.pl-check {
+  border-left: 8px solid var(--mark);
+}
+.pl-check-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pl-check-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: var(--s2) 0;
+}
+.pl-check-list > li + li {
+  border-top: 1px solid var(--line-2);
+}
+.pl-check-list .mark {
+  line-height: 1.7;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.pl-goals {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pl-goal {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s4) 0;
+  border-top: 1px solid var(--line-2);
+}
+.pl-goal:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.pl-goal.is-dropped .textarea {
+  color: var(--ink-2);
+  text-decoration: line-through;
+}
+.pl-goal-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s3);
+  align-items: start;
+}
+.pl-goal-row .select {
+  height: 46px;
+}
+.pl-goal-row > :first-child,
+.pl-goal-row > .pl-goal-remove {
+  grid-column: 1 / -1;
+}
+.pl-goal-row > .pl-goal-remove {
+  justify-self: start;
+  padding-left: 0;
+}
+@media (min-width: 700px) {
+  .pl-goal-row {
+    grid-template-columns: minmax(0, 1fr) 132px 132px auto;
+  }
+  .pl-goal-row > :first-child,
+  .pl-goal-row > .pl-goal-remove {
+    grid-column: auto;
+  }
+  .pl-goal-row > .pl-goal-remove {
+    padding-left: var(--s2);
+    align-self: end;
+  }
+}
+
+/* ---------------------------------------------------------------- phases: the rail of bands */
+
+.pl-rail {
+  display: flex;
+  gap: 3px;
+}
+.pl-seg {
+  flex: 1 1 0;
+  min-width: 44px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  position: relative;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.pl-seg-track {
+  height: 34px;
+  display: flex;
+  align-items: flex-end;
+  margin-bottom: var(--s1);
+}
+.pl-seg-band {
+  display: block;
+  width: 100%;
+  height: 12px;
+  border: 2px solid var(--band-colour);
+  border-radius: 2px;
+  background: var(--band-colour);
+  transition: height 0.18s ease-out;
+}
+.pl-seg.is-ahead .pl-seg-band {
+  background: var(--paper);
+}
+.pl-seg.is-now .pl-seg-band {
+  height: 34px;
+}
+.pl-seg-n {
+  font-size: var(--t1);
+  line-height: 1;
+  color: var(--ink-2);
+}
+.pl-seg.is-now .pl-seg-n {
+  color: var(--ink);
+}
+.pl-seg-w {
+  font-size: var(--t-1);
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pl-seg.is-now .pl-seg-w {
+  color: var(--ink);
+  font-weight: 650;
+}
+.pl-seg:hover .pl-seg-n {
+  color: var(--ink);
+}
+.pl-seg:has(input:focus-visible) {
+  box-shadow: var(--focus);
+}
+.pl-rail-note {
+  font-size: var(--t0);
+  max-width: none;
+}
+
+/* ---------------------------------------------------------------- phases: one block each */
+
+.pl-phases {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  overflow: hidden;
+}
+.pl-phase {
+  position: relative;
+  padding: var(--s4) var(--s4) var(--s4) calc(var(--s4) + 12px);
+}
+.pl-phase + .pl-phase {
+  border-top: 1px solid var(--line);
+}
+.pl-phase::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  background: var(--band-colour);
+  border: 2px solid var(--band-colour);
+}
+.pl-phase.is-ahead::before {
+  background: var(--paper);
+}
+.pl-phase.is-now {
+  background: var(--floor);
+}
+.pl-phase-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+.pl-phase-head h3 {
+  font-size: var(--t2);
+  letter-spacing: -0.012em;
+}
+.pl-phase.is-open .pl-phase-head {
+  align-items: center;
+}
+.pl-phase-n,
+.pl-ex-n {
+  font-size: var(--t3);
+  line-height: 0.95;
+  min-width: 1.1em;
+  flex: none;
+}
+.pl-phase-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s2);
+  margin-top: 2px;
+}
+.pl-phase-body {
+  margin-top: var(--s3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+.pl-pair {
+  display: grid;
+  gap: var(--s4);
+}
+.pl-name-row {
+  display: grid;
+  gap: var(--s3);
+}
+.pl-block-actions {
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line-2);
+  gap: var(--s2);
+}
+@media (min-width: 700px) {
+  .pl-pair {
+    grid-template-columns: 1fr 1fr;
+    gap: var(--s5);
+  }
+  .pl-name-row {
+    grid-template-columns: minmax(0, 1fr) 160px;
+    align-items: start;
+  }
+  .pl-phase-body {
+    padding-left: calc(var(--t3) * 1.1 + var(--s3));
+  }
+}
+
+/* ---------------------------------------------------------------- exercises and videos */
+
+.pl-exercises {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pl-ex {
+  padding: var(--s5) 0;
+  border-top: 1px solid var(--line);
+  scroll-margin-top: 72px;
+}
+.pl-ex:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.pl-ex-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+.pl-ex.is-open .pl-ex-head {
+  align-items: center;
+}
+.pl-ex-head h3 {
+  font-size: var(--t2);
+  letter-spacing: -0.012em;
+}
+.pl-dose {
+  font-weight: 650;
+  margin-top: 2px;
+}
+.pl-ex-body {
+  margin-top: var(--s3);
+  display: grid;
+  gap: var(--s4);
+}
+.pl-ex-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-width: 0;
+}
+.pl-ex-text.stack {
+  gap: var(--s4);
+}
+.pl-caution {
+  padding-left: var(--s3);
+  border-left: 2px solid var(--ink);
+}
+.pl-dose-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s3);
+  align-items: end;
+}
+@media (min-width: 700px) {
+  .pl-dose-row {
+    grid-template-columns: 96px 1fr 132px 1.4fr;
+  }
+  .pl-ex-body {
+    padding-left: calc(var(--t3) * 1.1 + var(--s3));
+  }
+}
+.pl-ex-body > .pl-block-actions {
+  grid-column: 1 / -1;
+}
+@media (min-width: 1040px) {
+  .pl-ex-body {
+    grid-template-columns: minmax(0, 1fr) 232px;
+    gap: var(--s4) var(--s5);
+    align-items: start;
+  }
+}
+
+.pl-videos {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+  min-width: 0;
+}
+.pl-video-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--s3);
+}
+.pl-video video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--ink);
+  border-radius: var(--r-control);
+}
+.pl-video-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 var(--s2);
+}
+.pl-video-foot .btn {
+  padding: 0;
+}
+.pl-film {
+  position: relative;
+  cursor: pointer;
+}
+.pl-film:focus-within {
+  box-shadow: var(--focus);
+}
+.pl-videos .busy {
+  padding: var(--s2) 0;
+}
+
+.pl-add {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s4);
+  background: var(--floor);
+  border-radius: var(--r-control);
+}
+.pl-add .busy {
+  padding: var(--s2) 0;
+  color: var(--ink);
+}
+.pl-add .field > label {
+  font-family: var(--display);
+  font-size: var(--t1);
+}
+
+/* ---------------------------------------------------------------- what the patient reads */
+
+.pl-preview-wrap {
+  display: grid;
+  gap: var(--s4);
+}
+.pl-preview {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s4);
+  background: var(--floor);
+  border-radius: var(--r-sheet);
+}
+.pl-pv-hello {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t3);
+  line-height: 1.1;
+  letter-spacing: -0.012em;
+  padding: var(--s2) 0 var(--s1);
+}
+.pl-pv-sheet {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sheet);
+  padding: var(--s4);
+}
+.pl-pv-sheet .field > label,
+.pl-pv-sheet .field > .label {
+  font-family: var(--display);
+  font-size: var(--t1);
+}
+.textarea.pl-pv-headline {
+  min-height: 46px;
+  resize: none;
+  overflow: hidden;
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 620;
+  line-height: 1.2;
+}
+.textarea.pl-pv-text {
+  min-height: 46px;
+  resize: none;
+  overflow: hidden;
+}
+.pl-pv-contact {
+  border-left: 8px solid var(--band-2);
+  display: grid;
+  gap: var(--s3);
+}
+@media (max-width: 559px) {
+  .pl-preview {
+    padding: var(--s3) var(--s2);
+  }
+  .pl-pv-sheet {
+    padding: var(--s3);
+  }
+  .pl-pv-hello {
+    padding-left: var(--s2);
+  }
+}
+@media (min-width: 1040px) {
+  .pl-preview-wrap {
+    grid-template-columns: minmax(0, 1fr) 200px;
+    gap: var(--s5);
+    align-items: start;
+  }
+}
+
+/* ---------------------------------------------------------------- print: A4, two layouts */
+
+.pl-print {
+  display: none;
+}
+@page pl-plan {
+  size: A4;
+  margin: 16mm 16mm 18mm;
+}
+@media print {
+  .pl-print {
+    display: block;
+    page: pl-plan;
+    color: #000;
+    font-size: 10.5pt;
+    line-height: 1.4;
+  }
+  .pl-print h1 {
+    font-size: 24pt;
+    margin-bottom: 4pt;
+  }
+  .pl-print h2 {
+    font-size: 13pt;
+    margin: 0 0 4pt;
+  }
+  .pl-print h3 {
+    font-size: 11.5pt;
+    margin: 0 0 2pt;
+  }
+  .pl-print h4 {
+    font-family: var(--text);
+    font-size: 9.5pt;
+    font-weight: 650;
+    margin: 4pt 0 2pt;
+  }
+  .pl-print p {
+    max-width: none;
+    margin: 0 0 4pt;
+  }
+  .pl-print section {
+    margin-top: 12pt;
+    padding-top: 8pt;
+    border-top: 0.75pt solid #000;
+  }
+  .pl-print .muted {
+    color: #444;
+  }
+  .pl-pr-head p {
+    margin: 0;
+  }
+  .pl-pr-pairs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 18pt;
+  }
+  .pl-print .pl-read-list > li + li {
+    margin-top: 2pt;
+  }
+  .pl-pr-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .pl-pr-table th {
+    text-align: left;
+    font-size: 9pt;
+    font-weight: 650;
+    padding: 0 8pt 3pt 0;
+    border-bottom: 0.75pt solid #000;
+  }
+  .pl-pr-table td {
+    vertical-align: top;
+    padding: 4pt 8pt 4pt 0;
+    border-bottom: 0.5pt solid #999;
+  }
+  .pl-pr-phase {
+    margin-top: 8pt;
+    padding-left: 9pt;
+    border-left: 6pt solid var(--band-colour);
+    break-inside: avoid;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .pl-pr-now {
+    font-family: var(--text);
+    font-size: 9pt;
+    font-weight: 650;
+    padding: 1pt 6pt;
+    border: 0.75pt solid #000;
+    border-radius: 99pt;
+    white-space: nowrap;
+  }
+  .pl-pr-ex {
+    margin-top: 8pt;
+    break-inside: avoid;
+  }
+  .pl-pr-dose {
+    font-weight: 650;
+  }
+  .pl-pr-foot {
+    margin-top: 16pt;
+    padding-top: 6pt;
+    border-top: 0.5pt solid #999;
+    font-size: 8.5pt;
+    color: #444;
+  }
+
+  /* The handout is for reading at home: bigger type, more air, a tick box for each day. */
+  .pl-print-handout {
+    font-size: 12.5pt;
+    line-height: 1.45;
+  }
+  .pl-print-handout h1 {
+    font-size: 28pt;
+  }
+  .pl-print-handout h2 {
+    font-size: 16pt;
+    margin-bottom: 5pt;
+  }
+  .pl-print-handout h3 {
+    font-size: 13.5pt;
+  }
+  .pl-print .pl-pr-lead {
+    font-family: var(--display);
+    font-size: 16pt;
+    font-weight: 620;
+    line-height: 1.25;
+    margin-top: 12pt;
+  }
+  .pl-pr-ex .pl-read-list + p {
+    margin-top: 4pt;
+  }
+  .pl-print-handout .pl-pr-ex {
+    margin-top: 12pt;
+  }
+  .pl-pr-ticks {
+    display: flex;
+    align-items: flex-end;
+    gap: 9pt;
+    margin-top: 6pt;
+    font-size: 9.5pt;
+  }
+  .pl-pr-ticks > span:first-child {
+    margin-right: 4pt;
+    padding-bottom: 1pt;
+  }
+  .pl-pr-tick {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2pt;
+  }
+  .pl-pr-tick i {
+    display: block;
+    width: 15pt;
+    height: 15pt;
+    border: 0.75pt solid #000;
+    border-radius: 2pt;
+  }
+  .pl-print .pl-pr-contact {
+    border: 0;
+    border-left: 6pt solid var(--band-2);
+    padding: 2pt 0 2pt 10pt;
+    margin-top: 14pt;
+    break-inside: avoid;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}

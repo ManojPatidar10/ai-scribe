@@ -1,0 +1,889 @@
+/* Clinic-side screens: sign in, today, patient, clinic.
+   Every class here starts with cl- so it cannot collide with the other screens' CSS.
+   Tokens and base components come from base.css. */
+
+/* ------------------------------------------------------------------ shared parts */
+
+/* A flush sheet holds a list of rows; its heading and any text need their own padding. */
+.cl-flush-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s4);
+  min-height: 44px;
+  padding: var(--s4) var(--s5) var(--s3);
+}
+.cl-flush-body {
+  padding: 0 var(--s5) var(--s4);
+  max-width: none;
+}
+.cl-flush-empty {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s2) var(--s5) var(--s5);
+}
+.cl-flush-empty h3 {
+  font-size: var(--t1);
+}
+.cl-flush-foot {
+  padding: var(--s3) var(--s5) var(--s4);
+  border-top: 1px solid var(--line-2);
+  max-width: none;
+}
+.cl-head-flat {
+  margin-bottom: 0;
+  align-items: center;
+}
+.cl-quiet-empty {
+  display: grid;
+  gap: var(--s2);
+}
+.cl-quiet-empty .btn {
+  margin-top: var(--s2);
+}
+
+/* The focus ring of a full-width row would be cut off by the sheet edge, so draw it inside. */
+.cl-rows .row:focus-visible,
+.cl-visit:focus-visible,
+.cl-format > summary:focus-visible {
+  box-shadow: inset 0 0 0 3px var(--band-4);
+  border-radius: 0;
+}
+
+/* A list whose marker is a short tick, like the marks on a goniometer. */
+.cl-ticks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.cl-ticks li {
+  position: relative;
+  padding-left: 20px;
+}
+.cl-ticks li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.7em;
+  width: 10px;
+  height: 2px;
+  background: var(--ink-2);
+}
+
+.cl-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.cl-fieldset > legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-size: var(--t0);
+  font-weight: 650;
+}
+.cl-pair {
+  display: grid;
+  gap: var(--s4);
+}
+@media (min-width: 480px) {
+  .cl-pair {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.cl-form .dialog-actions {
+  margin-top: var(--s2);
+}
+.cl-error {
+  color: var(--band-2);
+  font-size: var(--t0);
+}
+.btn.cl-danger-text {
+  color: var(--band-2);
+}
+/* A choice with a single line of text sits centred on its radio. */
+.cl-choice {
+  align-items: center;
+  min-height: 48px;
+  padding-top: var(--s2);
+  padding-bottom: var(--s2);
+}
+.cl-choice input {
+  margin-top: 0;
+}
+/* A link inside a notice, given its own line so it is easy to tap. */
+.cl-notice-link {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 44px;
+  font-weight: 650;
+}
+
+.cl-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+}
+
+/* ------------------------------------------------------------------ sign in, create account */
+
+.cl-auth {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: var(--s5) var(--s4) var(--s7);
+  display: grid;
+  grid-template-areas: "pitch" "form" "figure";
+  gap: var(--s5);
+}
+.cl-auth-pitch {
+  grid-area: pitch;
+  display: grid;
+  gap: var(--s4);
+  align-content: start;
+  justify-items: start;
+}
+.cl-auth-form {
+  grid-area: form;
+}
+.cl-auth-figure {
+  grid-area: figure;
+  padding: var(--s4) var(--s4) 0;
+}
+.cl-claim {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t3);
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+  margin-top: var(--s4);
+}
+.cl-claim span {
+  display: block;
+}
+.cl-claim span:nth-child(2) {
+  color: var(--ink-2);
+}
+.cl-auth-lede {
+  font-size: var(--t0);
+  max-width: 46ch;
+  text-wrap: pretty;
+}
+.cl-auth-form h1 {
+  font-size: var(--t2);
+}
+.cl-auth-switch a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-weight: 650;
+}
+.cl-pass {
+  display: flex;
+  gap: var(--s2);
+}
+.cl-pass .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cl-pass .btn {
+  flex: none;
+  min-height: 46px;
+  min-width: 68px;
+}
+
+.cl-gonio {
+  display: block;
+  width: min(100%, 340px);
+  overflow: visible;
+}
+.cl-gonio-track,
+.cl-gonio-fill {
+  fill: none;
+  stroke-width: 16;
+}
+.cl-gonio-track {
+  stroke: var(--line);
+}
+.cl-gonio-fill {
+  stroke: var(--ink);
+  animation: cl-sweep 0.9s ease-out both;
+}
+@keyframes cl-sweep {
+  from {
+    stroke-dashoffset: var(--cl-gonio-length);
+  }
+}
+.cl-gonio-tick {
+  stroke: var(--ink-2);
+  stroke-width: 1.5;
+}
+.cl-gonio-tick.long {
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+.cl-gonio-num {
+  font-family: var(--display);
+  font-size: 13px;
+  font-weight: 500;
+  fill: var(--ink-2);
+}
+.cl-gonio-base {
+  stroke: var(--line);
+  stroke-width: 2;
+}
+.cl-gonio-arm {
+  stroke: var(--ink);
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.cl-gonio-pivot {
+  fill: var(--paper);
+  stroke: var(--ink);
+  stroke-width: 3;
+}
+.cl-gonio-read {
+  font-family: var(--display);
+  font-weight: 650;
+  font-size: 40px;
+  fill: var(--ink);
+}
+
+@media (min-width: 900px) {
+  .cl-auth {
+    grid-template-columns: minmax(0, 1fr) minmax(380px, 440px);
+    grid-template-areas: "pitch form" "figure form";
+    grid-template-rows: auto 1fr;
+    gap: var(--s6) var(--s7);
+    padding-top: var(--s7);
+    align-items: start;
+  }
+  .cl-auth-figure {
+    padding: 0;
+  }
+  .cl-claim {
+    font-size: var(--t4);
+    margin-top: var(--s6);
+  }
+  .cl-auth-lede {
+    font-size: var(--t1);
+  }
+  .cl-gonio {
+    width: min(100%, 440px);
+  }
+}
+
+/* ------------------------------------------------------------------ today */
+
+.cl-today {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+}
+/* On a phone the day card sits between the date and the lists; on a wide screen it heads the side column. */
+.cl-today-main,
+.cl-today-side {
+  display: contents;
+}
+.cl-today-head {
+  order: 1;
+}
+.cl-order-day {
+  order: 2;
+}
+.cl-order-sessions {
+  order: 3;
+}
+.cl-order-patients {
+  order: 4;
+}
+.cl-order-summary {
+  order: 5;
+}
+.cl-date-title {
+  font-size: var(--t3);
+}
+@media (min-width: 900px) {
+  .cl-today {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+    align-items: start;
+  }
+  .cl-today-main,
+  .cl-today-side {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s5);
+    min-width: 0;
+  }
+  .cl-date-title {
+    font-size: var(--t4);
+  }
+}
+
+.cl-day {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--s4) var(--s5);
+}
+.cl-day > .btn {
+  grid-column: 1 / -1;
+}
+.cl-day-words {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
+.cl-session {
+  align-items: center;
+}
+.cl-time {
+  flex: none;
+  width: 46px;
+  display: grid;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.cl-time .numeral {
+  font-size: var(--t0);
+}
+@media (max-width: 559px) {
+  .cl-session .cl-tags {
+    flex-direction: column;
+    align-items: flex-end;
+  }
+}
+@media (min-width: 560px) {
+  .cl-time {
+    width: 74px;
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+  }
+}
+.cl-meta {
+  flex: none;
+  width: 92px;
+  display: grid;
+  font-size: var(--t-1);
+  line-height: 1.4;
+}
+.cl-search {
+  padding-bottom: var(--s4);
+}
+
+.cl-summary {
+  display: grid;
+  gap: var(--s4);
+}
+.cl-summary-headline {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+.cl-summary-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.cl-summary-lines li {
+  display: grid;
+  gap: 2px;
+  padding: var(--s3) 0;
+  border-top: 1px solid var(--line-2);
+  font-size: var(--t0);
+}
+.cl-summary-lines li:last-child {
+  border-bottom: 1px solid var(--line-2);
+}
+.cl-summary h3 {
+  margin-bottom: var(--s2);
+}
+.cl-summary .cl-ticks {
+  font-size: var(--t0);
+}
+
+/* ------------------------------------------------------------------ patient */
+
+.cl-patient-head {
+  display: grid;
+  gap: var(--s4);
+  margin: var(--s1) 0 var(--s5);
+}
+.cl-name {
+  font-size: var(--t3);
+}
+.cl-condition {
+  font-size: var(--t1);
+}
+.cl-contact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--s4);
+  max-width: none;
+  margin-top: calc(-1 * var(--s2));
+}
+.cl-contact a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+.cl-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: start;
+}
+.cl-actions-main {
+  grid-column: 1 / -1;
+  min-height: 54px;
+  font-size: var(--t1);
+}
+.cl-more {
+  grid-column: 1 / -1;
+}
+.cl-more > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  border-radius: var(--r-control);
+  color: var(--ink-2);
+  font-size: var(--t0);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  list-style: none;
+}
+.cl-more > summary::-webkit-details-marker {
+  display: none;
+}
+.cl-more > summary:hover {
+  color: var(--ink);
+}
+.cl-more-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  padding-top: var(--s2);
+}
+.cl-banner {
+  margin-bottom: var(--s5);
+}
+.cl-banner .btn {
+  min-height: 32px;
+}
+@media (min-width: 640px) {
+  .cl-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .cl-actions-main {
+    min-height: 44px;
+    font-size: var(--t0);
+  }
+  .cl-more[open] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s3);
+  }
+  .cl-more-body {
+    padding-top: 0;
+  }
+}
+@media (min-width: 900px) {
+  .cl-patient-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: var(--s5);
+  }
+  .cl-name {
+    font-size: var(--t4);
+  }
+  .cl-actions {
+    justify-content: flex-end;
+    max-width: 560px;
+  }
+}
+
+/* Wide screens: visits and documents on the wide side. On a phone, what we know comes first. */
+.cl-patient-wide,
+.cl-patient-narrow {
+  display: contents;
+}
+.cl-order-know {
+  order: 1;
+}
+.cl-order-visits {
+  order: 2;
+}
+.cl-order-documents {
+  order: 3;
+}
+.cl-order-link {
+  order: 4;
+}
+.cl-order-progress {
+  order: 5;
+}
+.cl-patient > * > * {
+  min-width: 0;
+}
+@media (min-width: 900px) {
+  .cl-patient-wide,
+  .cl-patient-narrow {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s5);
+    min-width: 0;
+  }
+}
+
+/* Precautions are safety information: red is the danger colour, used here and nowhere decorative. */
+.cl-precautions {
+  border: 1px solid var(--band-2);
+  border-left-width: 6px;
+  border-radius: var(--r-control);
+  padding: var(--s3) var(--s4) var(--s4);
+}
+.cl-precautions h3 {
+  margin-bottom: var(--s2);
+}
+.cl-precautions-none {
+  border-color: var(--line);
+  border-left-color: var(--ink-2);
+}
+.cl-precautions .cl-ticks li {
+  font-weight: 650;
+}
+.cl-precautions .cl-ticks li::before {
+  background: var(--band-2);
+}
+.cl-know-summary {
+  margin-top: var(--s4);
+}
+.cl-know-block {
+  margin-top: var(--s4);
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line-2);
+}
+.sheet.stack > .cl-know-block {
+  margin-top: 0;
+}
+.cl-know-block h3 {
+  margin-bottom: var(--s2);
+}
+.cl-know-progress {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s3);
+  font-size: var(--t0);
+}
+.cl-know-progress li {
+  display: grid;
+  gap: 2px;
+}
+.cl-know > .cl-quiet-empty {
+  margin-top: var(--s4);
+}
+.cl-progress-edit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--s2);
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--line-2);
+}
+.cl-progress-edit .textarea {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  min-height: 46px;
+}
+
+.cl-visit {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: var(--s3);
+  padding: var(--s4) var(--s5);
+  text-decoration: none;
+}
+.cl-visit:hover {
+  background: #f5f8f9;
+}
+.cl-date {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+.cl-date-day {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t3);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.cl-date-month {
+  font-size: var(--t-1);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.cl-visit-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s1) var(--s3);
+}
+.cl-visit-format {
+  font-weight: 650;
+}
+.cl-visit-summary {
+  margin-top: var(--s1);
+  font-size: var(--t0);
+}
+
+.cl-link {
+  font-size: var(--t0);
+}
+
+.cl-adherence {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--s5);
+}
+.cl-figure {
+  font-size: var(--t3);
+  line-height: 1;
+}
+.cl-grid-wrap {
+  display: grid;
+  gap: var(--s3);
+  max-width: 440px;
+}
+.cl-grid {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 3px;
+}
+.cl-grid-days {
+  margin-bottom: -6px;
+}
+.cl-grid-days span {
+  text-align: center;
+  font-size: var(--t-1);
+  color: var(--ink-2);
+}
+.cl-grid-days .cl-today-mark {
+  color: var(--ink);
+  font-weight: 700;
+}
+.cl-cell {
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line-2);
+  font-size: var(--t-1);
+  font-weight: 650;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+}
+.cl-cell[data-state="done"] {
+  background: var(--ink);
+  color: var(--paper);
+}
+.cl-cell[data-state="pain"] {
+  background: var(--paper);
+  border: 1.5px solid var(--ink-2);
+  color: var(--ink);
+}
+.cl-cell[data-state="done"][data-high] {
+  background: var(--band-2);
+}
+.cl-cell[data-state="pain"][data-high] {
+  border-color: var(--band-2);
+  color: var(--band-2);
+}
+.cl-exercise-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s3);
+  margin-bottom: 6px;
+}
+.cl-exercise-head .muted {
+  white-space: nowrap;
+}
+.cl-legend {
+  list-style: none;
+  margin: var(--s1) 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px var(--s4);
+}
+.cl-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cl-legend .cl-cell {
+  width: 20px;
+  flex: none;
+}
+
+/* ------------------------------------------------------------------ clinic */
+
+.cl-gap {
+  gap: var(--s5);
+}
+.cl-clinic > * {
+  min-width: 0;
+}
+.cl-person {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 60px;
+  padding: var(--s3) var(--s5);
+}
+.cl-you {
+  font-weight: 400;
+  color: var(--ink-2);
+}
+.cl-code {
+  font-family: var(--display);
+  font-weight: 650;
+  font-size: var(--t3);
+  line-height: 1.1;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+  padding: var(--s4);
+  border: 1px dashed var(--ink-2);
+  border-radius: var(--r-control);
+  overflow-wrap: anywhere;
+  user-select: all;
+  max-width: none;
+}
+
+.cl-group {
+  padding: var(--s4) var(--s5) var(--s2);
+  border-top: 1px solid var(--line-2);
+}
+.cl-format > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 60px;
+  padding: var(--s3) var(--s5);
+  cursor: pointer;
+  list-style: none;
+}
+.cl-format > summary::-webkit-details-marker {
+  display: none;
+}
+.cl-format > summary::after {
+  content: "";
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin: 0 4px 5px 0;
+  border-right: 2px solid var(--ink-2);
+  border-bottom: 2px solid var(--ink-2);
+  transform: rotate(45deg);
+}
+.cl-format[open] > summary::after {
+  margin-bottom: -5px;
+  transform: rotate(-135deg);
+}
+.cl-format > summary:hover {
+  background: #f5f8f9;
+}
+.cl-format > summary .row-title,
+.cl-format > summary .row-sub {
+  display: block;
+}
+.cl-format-body {
+  display: grid;
+  gap: var(--s4);
+  padding: var(--s1) var(--s5) var(--s5);
+}
+.cl-format-sections {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s3);
+}
+.cl-format-sections li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: var(--s2);
+}
+.cl-section-n {
+  color: var(--ink-2);
+}
+.cl-section-heading {
+  font-weight: 650;
+}
+
+.cl-editor-title {
+  font-size: var(--t2);
+}
+.cl-sections-lede {
+  margin-bottom: var(--s3);
+}
+.cl-sections {
+  list-style: none;
+  margin: 0 0 var(--s4);
+  padding: 0;
+}
+.cl-section-edit {
+  padding: var(--s4) 0;
+  border-top: 1px solid var(--line-2);
+}
+.cl-section-edit:last-child {
+  border-bottom: 1px solid var(--line-2);
+}
+.cl-section-edit > .cl-section-n {
+  display: none;
+}
+.cl-section-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin-top: var(--s1);
+}
+.cl-section-tools .btn {
+  padding: 0 var(--s3);
+}
+@media (min-width: 560px) {
+  .cl-section-edit {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: var(--s3);
+  }
+  .cl-section-edit > .cl-section-n {
+    display: block;
+    font-size: var(--t2);
+    line-height: 1.2;
+    color: var(--ink);
+  }
+}

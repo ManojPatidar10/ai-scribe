@@ -1,0 +1,622 @@
+/* The patient's own page (/physio/portal/#<token>). Every class here starts with po-.
+   Read on a phone, often by someone older or in pain: one calm column, large type,
+   big targets. It should feel like a handout from a clinic that cares. */
+
+/* Body text of at least 18 px. The type scale in base.css is in rem, so every step
+   grows with this and stays in proportion. */
+html {
+  font-size: 120%;
+}
+body {
+  line-height: 1.5;
+}
+
+.po-page {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: var(--s6) var(--s4) var(--s7);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s5);
+}
+.po-main,
+.po-aside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+  min-width: 0;
+}
+.po-page p {
+  max-width: 60ch;
+}
+.po-page h1 {
+  font-size: var(--t4);
+  line-height: 1.02;
+  letter-spacing: -0.022em;
+}
+.po-page h2 {
+  font-size: var(--t3);
+}
+.po-page h3 {
+  font-size: var(--t2);
+  letter-spacing: -0.012em;
+}
+
+/* Controls a thumb can hit. */
+.po-page .btn {
+  min-height: 52px;
+  padding: 0 var(--s5);
+  font-size: var(--t1);
+}
+.po-page .btn.plain {
+  padding: 0;
+  justify-content: flex-start;
+}
+.po-page .textarea {
+  min-height: 84px;
+  font-size: var(--t1);
+}
+.po-page .field > label {
+  font-size: var(--t1);
+  font-weight: 400;
+}
+
+/* ---------------------------------------------------------------- greeting */
+
+.po-top {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding-top: var(--s4);
+}
+.po-from {
+  color: var(--ink-2);
+}
+.po-headline {
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 560;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  margin-top: var(--s3);
+  text-wrap: pretty;
+}
+
+/* ---------------------------------------------------------------- sheets */
+
+.po-sheet {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sheet);
+  padding: var(--s5) var(--s4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.po-over {
+  margin-top: var(--s3);
+}
+.po-plan > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+.po-list {
+  margin: 0;
+  padding-left: 1.1em;
+}
+.po-list > li + li {
+  margin-top: var(--s2);
+}
+.po-lead-in {
+  color: var(--ink-2);
+}
+
+/* ---------------------------------------------------------------- today */
+
+.po-arc {
+  gap: var(--s3);
+}
+.po-arc-top {
+  display: flex;
+  align-items: center;
+  gap: var(--s4);
+}
+.po-arc .arc {
+  flex: none;
+}
+.po-arc .arc-label {
+  font-size: var(--t0);
+  color: var(--ink);
+}
+.po-arc-line {
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 620;
+  line-height: 1.15;
+  letter-spacing: -0.012em;
+  margin-bottom: var(--s1);
+}
+.po-arc-week {
+  color: var(--ink-2);
+  font-size: var(--t0);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line-2);
+}
+@media (max-width: 359px) {
+  .po-arc-top {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+/* ---------------------------------------------------------------- exercises */
+
+.po-exercises {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+}
+.po-ex {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sheet);
+  padding: var(--s5) var(--s4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.po-ex-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+.po-ex-n {
+  font-size: var(--t4);
+  line-height: 0.82;
+  min-width: 0.9em;
+  flex: none;
+}
+.po-dose {
+  font-weight: 650;
+  margin-top: var(--s1);
+}
+.po-video {
+  margin: 0;
+}
+.po-video video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--ink);
+  border-radius: var(--r-control);
+}
+.po-video figcaption {
+  font-size: var(--t0);
+  color: var(--ink-2);
+  margin-top: var(--s1);
+}
+.po-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  counter-reset: po-step;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+.po-steps > li {
+  display: grid;
+  grid-template-columns: 1.6em minmax(0, 1fr);
+}
+.po-steps > li::before {
+  counter-increment: po-step;
+  content: counter(po-step);
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.25;
+}
+.po-care {
+  padding-left: var(--s3);
+  border-left: 3px solid var(--ink);
+}
+
+.po-today {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+.po-week-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+.po-week-words {
+  font-size: var(--t0);
+  color: var(--ink-2);
+}
+.po-week {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: var(--s1);
+}
+.po-day {
+  display: grid;
+  justify-items: start;
+  gap: var(--s1);
+  font-size: var(--t-1);
+  color: var(--ink-2);
+}
+.po-day i {
+  display: block;
+  width: 100%;
+  height: 12px;
+  border: 2px solid var(--ink-2);
+  border-radius: 2px;
+}
+.po-day.is-done i {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.po-day.is-today {
+  color: var(--ink);
+  font-weight: 650;
+}
+.po-day.is-today i {
+  border-color: var(--ink);
+}
+
+.po-done {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 64px;
+  padding: var(--s2) var(--s4);
+  border: 2px solid var(--ink);
+  border-radius: var(--r-control);
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 620;
+  cursor: pointer;
+}
+.po-done-box {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid currentColor;
+  border-radius: 6px;
+}
+.po-done-box svg {
+  visibility: hidden;
+}
+.po-done:has(input:checked) {
+  background: var(--ink);
+  color: var(--paper);
+}
+.po-done:has(input:checked) .po-done-box svg {
+  visibility: visible;
+}
+.po-done:has(input:focus-visible) {
+  box-shadow: var(--focus);
+}
+
+.po-pain {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+.po-pain legend {
+  padding: 0;
+  margin-bottom: var(--s2);
+  font-weight: 650;
+}
+.po-pain-end {
+  font-size: var(--t0);
+  color: var(--ink-2);
+}
+.po-pain-end.is-worst {
+  align-self: flex-end;
+}
+.po-pain-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+.po-pain-grid label {
+  position: relative;
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ink-2);
+  border-radius: var(--r-control);
+  background: var(--paper);
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.po-pain-grid label:last-child {
+  grid-column: span 2;
+}
+.po-pain-grid label:has(input:checked) {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+.po-pain-grid label:has(input:focus-visible) {
+  box-shadow: var(--focus);
+}
+
+.po-quiet {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--ink-2);
+  font-size: var(--t0);
+}
+.po-spin {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--line);
+  border-top-color: var(--ink);
+  animation: spin 0.8s linear infinite;
+}
+.po-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s3);
+  padding: var(--s4);
+  border: 1px solid var(--line);
+  border-left: 8px solid var(--band-2);
+  border-radius: var(--r-control);
+}
+.po-problem {
+  padding-left: var(--s3);
+  border-left: 3px solid var(--band-2);
+}
+
+.po-film-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+.po-film {
+  position: relative;
+  cursor: pointer;
+}
+.po-film:focus-within {
+  box-shadow: var(--focus);
+}
+.po-note {
+  font-size: var(--t0);
+  color: var(--ink-2);
+}
+
+/* ---------------------------------------------------------------- goals */
+
+.po-goals {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.po-goals > li {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: start;
+}
+.po-goal-box {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--ink);
+  border-radius: 50%;
+}
+.po-goals > .is-met .po-goal-box {
+  background: var(--ink);
+  color: var(--paper);
+}
+.po-goals > .is-dropped .po-goal-box {
+  border-color: var(--line);
+}
+.po-goal-text,
+.po-goal-status {
+  display: block;
+}
+.po-goals > .is-dropped .po-goal-text {
+  color: var(--ink-2);
+}
+.po-goal-status {
+  font-size: var(--t0);
+  color: var(--ink-2);
+}
+.po-goals > .is-met .po-goal-status {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+/* ---------------------------------------------------------------- where you are: the bands, lightest to heaviest */
+
+.po-ladder {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.po-step {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: var(--s3) 0 var(--s3) 34px;
+  min-height: 64px;
+  justify-content: center;
+}
+.po-step::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 16px;
+  border: 2px solid var(--band-colour);
+  border-radius: 2px;
+  background: var(--band-colour);
+}
+.po-step.is-ahead::before {
+  background: var(--paper);
+}
+.po-step[data-level="1"] {
+  --band-colour: var(--band-1);
+}
+.po-step[data-level="2"] {
+  --band-colour: var(--band-2);
+}
+.po-step[data-level="3"] {
+  --band-colour: var(--band-3);
+}
+.po-step[data-level="4"] {
+  --band-colour: var(--band-4);
+}
+.po-step[data-level="5"] {
+  --band-colour: var(--band-5);
+}
+.po-step-sub {
+  font-size: var(--t0);
+  color: var(--ink-2);
+}
+.po-step.is-now {
+  padding-top: var(--s4);
+  padding-bottom: var(--s4);
+}
+.po-step.is-now .po-step-name {
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 620;
+  line-height: 1.15;
+}
+.po-step.is-now .po-step-sub {
+  color: var(--ink);
+  font-weight: 650;
+}
+.po-step.is-ahead .po-step-name {
+  color: var(--ink-2);
+}
+
+/* ---------------------------------------------------------------- contact, visits, footer, states */
+
+.po-contact {
+  border-left: 8px solid var(--band-2);
+}
+.po-000 {
+  font-weight: 650;
+}
+.po-000 a {
+  font-family: var(--display);
+  font-size: var(--t2);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  min-width: 48px;
+  margin-left: var(--s1);
+}
+
+.po-visits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.po-visits > li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s3) 0;
+}
+.po-visits > li + li {
+  border-top: 1px solid var(--line-2);
+}
+.po-visits > li:first-child {
+  padding-top: 0;
+}
+.po-visits > li:last-child {
+  padding-bottom: 0;
+}
+.po-visit-date {
+  font-family: var(--display);
+  font-weight: 620;
+}
+
+.po-foot {
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: var(--t0);
+}
+.po-state h1 {
+  font-size: var(--t3);
+  line-height: 1.1;
+}
+
+/* A wide screen: exercises on the left, the plan beside them. */
+@media (min-width: 1000px) {
+  .po-page:not(.is-single) {
+    max-width: 1120px;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    column-gap: var(--s7);
+    align-items: start;
+  }
+  .po-page:not(.is-single) > .po-top,
+  .po-page:not(.is-single) > .po-foot {
+    grid-column: 1 / -1;
+  }
+  .po-top {
+    max-width: 760px;
+    padding-bottom: var(--s4);
+  }
+  .po-sheet,
+  .po-ex {
+    padding: var(--s5);
+  }
+}
+
+@media print {
+  .po-film-wrap,
+  .po-done,
+  .po-pain,
+  .po-tried,
+  .po-today .field {
+    display: none;
+  }
+  .po-sheet,
+  .po-ex {
+    border: 0;
+    padding: 0;
+    break-inside: avoid;
+  }
+}

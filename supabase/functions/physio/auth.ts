@@ -1,0 +1,476 @@
+// Who is calling: sign-up, sign-in, token refresh, the bearer-token check used by every
+// signed-in route, and the two ways an admin route can be authorised (a GitHub Actions
+// identity token, or the self-test token).
+//
+// Supabase Auth holds the users. The admin client (db()) creates and looks up users;
+// it never signs anyone in, because that would replace its secret key with the user's
+// token and break every database call that follows. Signing in and refreshing happen
+// on a throwaway client made with the publishable key.
+
+import { createRemoteJWKSet, decodeJwt, jwtVerify } from "npm:jose@5";
+import { HttpError, timingSafeEqual } from "../scribe/util.ts";
+import { audit, db, dbFail, getSecret, publicClient, type Row } from "./db.ts";
+
+export interface Practitioner {
+  id: string;
+  clinic_id: string;
+  email: string;
+  name: string;
+  role: "owner" | "member";
+  clinic: { id: string; name: string; join_code: string; is_test: boolean };
+}
+
+export interface SessionTokens {
+  access_token: string;
+  refresh_token: string;
+  /** Epoch seconds. */
+  expires_at: number;
+}
+
+export interface PractitionerAnswer {
+  id: string;
+  name: string;
+  email: string;
+  role: "owner" | "member";
+  clinic: { id: string; name: string; join_code: string | null };
+}
+
+const MIN_PASSWORD = 10;
+const MAX_PASSWORD = 72; // Supabase Auth hashes with bcrypt, which reads at most 72 bytes
+const FAIL_DELAY_MS = 400;
+const PRACTITIONER_TTL_MS = 60_000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- random values
+
+/** URL-safe random text: 24 bytes gives 32 characters. */
+export function randomToken(bytes = 24): string {
+  const raw = crypto.getRandomValues(new Uint8Array(bytes));
+  let bin = "";
+  for (const b of raw) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function randomFrom(alphabet: string, length: number): string {
+  // Alphabets here have 32 symbols, so masking five bits picks each one equally often.
+  const raw = crypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (const b of raw) out += alphabet[b & 31];
+  return out;
+}
+
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I, easy to read out
+
+/** A clinic join code: ten characters, about 50 bits. */
+export function newJoinCode(): string {
+  return randomFrom(CODE_ALPHABET, 10);
+}
+
+/** Random lower-case hex, for the names of test clinics and their accounts. */
+export function randomHex(bytes: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Join codes are typed by hand, so ignore case, spaces and dashes. */
+export function normaliseJoinCode(v: unknown): string {
+  return typeof v === "string" ? v.toUpperCase().replace(/[\s-]+/g, "").slice(0, 40) : "";
+}
+
+// ---------------------------------------------------------------- input
+
+function cleanName(v: unknown): string {
+  return typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
+}
+
+export function cleanEmail(v: unknown): string {
+  return typeof v === "string" ? v.trim().toLowerCase() : "";
+}
+
+function requireEmail(v: unknown): string {
+  const email = cleanEmail(v);
+  if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+    throw new HttpError(400, "bad_request", "Enter a valid email address.");
+  }
+  return email;
+}
+
+// ---------------------------------------------------------------- practitioner lookup
+
+const practitionerCache = new Map<string, { value: Practitioner; at: number }>();
+
+/** Drop one cached practitioner, or everyone (after a clinic is renamed or its code changes). */
+export function forgetPractitioner(id?: string): void {
+  if (id) practitionerCache.delete(id);
+  else practitionerCache.clear();
+}
+
+/**
+ * The practitioner row and its clinic for an auth user id, or null when that user is
+ * not a practitioner. Cached for 60 seconds; pass `fresh` to read the database.
+ */
+export async function loadPractitioner(userId: string, fresh = false): Promise<Practitioner | null> {
+  if (!UUID_RE.test(userId)) return null;
+  if (!fresh) {
+    const hit = practitionerCache.get(userId);
+    if (hit && Date.now() - hit.at < PRACTITIONER_TTL_MS) return hit.value;
+  }
+  const { data: row, error } = await db()
+    .from("physio_practitioners")
+    .select("id,clinic_id,email,name,role")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw dbFail("practitioner read", error);
+  if (!row) {
+    practitionerCache.delete(userId);
+    return null;
+  }
+  const { data: clinic, error: clinicError } = await db()
+    .from("physio_clinics")
+    .select("id,name,join_code,is_test")
+    .eq("id", row.clinic_id)
+    .maybeSingle();
+  if (clinicError) throw dbFail("clinic read", clinicError);
+  if (!clinic) {
+    practitionerCache.delete(userId);
+    return null;
+  }
+  const value: Practitioner = {
+    id: row.id,
+    clinic_id: row.clinic_id,
+    email: row.email,
+    name: row.name,
+    role: row.role === "owner" ? "owner" : "member",
+    clinic: { id: clinic.id, name: clinic.name, join_code: clinic.join_code, is_test: clinic.is_test === true },
+  };
+  if (practitionerCache.size > 2000) practitionerCache.clear();
+  practitionerCache.set(userId, { value, at: Date.now() });
+  return value;
+}
+
+/** The `practitioner` shape of the spec. Only the owner sees the join code. */
+export function practitionerAnswer(p: Practitioner): PractitionerAnswer {
+  return {
+    id: p.id,
+    name: p.name,
+    email: p.email,
+    role: p.role,
+    clinic: { id: p.clinic.id, name: p.clinic.name, join_code: p.role === "owner" ? p.clinic.join_code : null },
+  };
+}
+
+// ---------------------------------------------------------------- bearer token
+
+function bearer(req: Request): string {
+  const header = req.headers.get("authorization") ?? "";
+  const m = header.match(/^Bearer\s+(\S+)\s*$/i);
+  return m ? m[1] : "";
+}
+
+function signInAgain(): HttpError {
+  return new HttpError(401, "unauthorised", "Sign in to continue.");
+}
+
+/** Every signed-in route starts here. Throws 401 `unauthorised` unless the token is good. */
+export async function requirePractitioner(req: Request): Promise<Practitioner> {
+  const token = bearer(req);
+  if (!token || token.length > 4096) throw signInAgain();
+  // getUser(jwt) only asks the auth server about this token; it does not sign the admin client in.
+  const { data, error } = await db().auth.getUser(token);
+  if (error || !data?.user?.id) {
+    const status = Number((error as { status?: number } | null)?.status ?? 0);
+    // An auth server that is down must not look like "you are signed out".
+    if (error && (status === 0 || status >= 500 || status === 429)) {
+      console.error(`auth getUser failed: status ${status}`);
+      throw new HttpError(502, "upstream_error", "The sign-in service did not answer. Try again in a moment.");
+    }
+    throw signInAgain();
+  }
+  const practitioner = await loadPractitioner(data.user.id);
+  if (!practitioner) throw signInAgain();
+  return practitioner;
+}
+
+export function requireOwner(p: Practitioner): void {
+  if (p.role !== "owner") throw new HttpError(403, "forbidden", "Only the clinic owner can do this.");
+}
+
+// ---------------------------------------------------------------- sessions
+
+// deno-lint-ignore no-explicit-any
+function toTokens(session: any): SessionTokens | null {
+  if (!session?.access_token || !session?.refresh_token) return null;
+  const expires = Number(session.expires_at) || Math.floor(Date.now() / 1000) + (Number(session.expires_in) || 3600);
+  return { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: expires };
+}
+
+type SignIn = { ok: true; session: SessionTokens; userId: string } | { ok: false; status: number };
+
+async function passwordSignIn(email: string, password: string): Promise<SignIn> {
+  try {
+    const { data, error } = await publicClient().auth.signInWithPassword({ email, password });
+    const session = toTokens(data?.session);
+    if (error || !session || !data?.user?.id) return { ok: false, status: Number((error as { status?: number } | null)?.status ?? 400) || 0 };
+    return { ok: true, session, userId: data.user.id };
+  } catch (_) {
+    return { ok: false, status: 0 };
+  }
+}
+
+function authServiceError(status: number): HttpError | null {
+  if (status === 429) return new HttpError(429, "rate_limited", "Too many sign-in attempts. Wait a minute, then try again.");
+  if (status === 0 || status >= 500) return new HttpError(502, "upstream_error", "The sign-in service did not answer. Try again in a moment.");
+  return null;
+}
+
+// ---------------------------------------------------------------- account creation
+
+interface NewAccount {
+  name: string;
+  email: string;
+  password: string;
+  /** Join this clinic as a member... */
+  joinClinicId?: string;
+  /** ...or create this clinic and own it. */
+  newClinic?: { name: string; is_test: boolean };
+}
+
+async function removeAccount(userId: string | null, clinicId: string | null): Promise<void> {
+  // Deleting the auth user removes the practitioner row with it (foreign key, cascade).
+  if (userId) {
+    const { error } = await db().auth.admin.deleteUser(userId);
+    if (error) console.error(`signup cleanup: could not delete auth user ${userId}: status ${(error as { status?: number }).status ?? "?"}`);
+  }
+  if (clinicId) {
+    const { error } = await db().from("physio_clinics").delete().eq("id", clinicId);
+    if (error) console.error(`signup cleanup: could not delete clinic ${clinicId}: ${error.code ?? "?"}`);
+  }
+}
+
+/**
+ * Creates the auth user (already confirmed, so no email is sent), then the clinic if a
+ * new one was asked for, then the practitioner row. If a later step fails, the earlier
+ * ones are undone so the email address is not left stranded.
+ */
+export async function createAccount(input: NewAccount): Promise<{ userId: string; clinicId: string; createdClinic: boolean }> {
+  const { data, error } = await db().auth.admin.createUser({ email: input.email, password: input.password, email_confirm: true });
+  if (error || !data?.user?.id) {
+    const status = Number((error as { status?: number } | null)?.status ?? 0);
+    const code = String((error as { code?: string } | null)?.code ?? "");
+    const message = String(error?.message ?? "");
+    if (code === "email_exists" || code === "user_already_exists" || /already (been )?registered|already exists/i.test(message)) {
+      throw new HttpError(409, "email_taken", "An account with this email address already exists. Sign in instead.");
+    }
+    if (code === "weak_password" || (status === 422 && /password/i.test(message))) {
+      throw new HttpError(400, "bad_request", "Choose a stronger password: at least 10 characters, and not one that is easy to guess.");
+    }
+    if (code === "validation_failed" || code === "email_address_invalid" || (status === 400 && /email/i.test(message))) {
+      throw new HttpError(400, "bad_request", "Enter a valid email address.");
+    }
+    console.error(`auth createUser failed: status ${status} code ${code || "?"}`);
+    throw new HttpError(502, "upstream_error", "The account could not be created. Try again in a moment.");
+  }
+  const userId = data.user.id;
+  let clinicId = input.joinClinicId ?? null;
+  let createdClinicId: string | null = null;
+  try {
+    if (!clinicId && input.newClinic) {
+      // The join code is unique; on the rare collision, draw another.
+      for (let attempt = 0; attempt < 4 && !clinicId; attempt++) {
+        const { data: clinic, error: clinicError } = await db()
+          .from("physio_clinics")
+          .insert({ name: input.newClinic.name, join_code: newJoinCode(), is_test: input.newClinic.is_test })
+          .select("id")
+          .single();
+        if (clinic?.id) {
+          clinicId = clinic.id;
+          createdClinicId = clinic.id;
+        } else if (clinicError?.code !== "23505" || attempt === 3) {
+          throw dbFail("clinic insert", clinicError);
+        }
+      }
+    }
+    if (!clinicId) throw new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
+    const { error: rowError } = await db().from("physio_practitioners").insert({
+      id: userId,
+      clinic_id: clinicId,
+      email: input.email,
+      name: input.name,
+      role: createdClinicId ? "owner" : "member",
+    });
+    if (rowError) throw dbFail("practitioner insert", rowError);
+  } catch (err) {
+    await removeAccount(userId, createdClinicId);
+    throw err;
+  }
+  return { userId, clinicId, createdClinic: Boolean(createdClinicId) };
+}
+
+// ---------------------------------------------------------------- public auth routes
+
+/** POST /auth/signup */
+export async function signup(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+  const name = cleanName(body.name);
+  if (!name) throw new HttpError(400, "bad_request", "Enter your name.");
+  if (name.length > 120) throw new HttpError(400, "bad_request", "That name is too long. Use 120 characters or fewer.");
+  const email = requireEmail(body.email);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (password.length < MIN_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of at least ${MIN_PASSWORD} characters.`);
+  if (password.length > MAX_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of ${MAX_PASSWORD} characters or fewer.`);
+
+  const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
+  const join = normaliseJoinCode(body.join_code);
+  if (!invite && !join) throw new HttpError(400, "bad_request", "Enter an invite code to start a clinic, or a join code to join one.");
+  if (invite && join) throw new HttpError(400, "bad_request", "Enter an invite code or a join code, not both.");
+
+  const account: NewAccount = { name, email, password };
+  if (join) {
+    const { data: clinic, error } = await db().from("physio_clinics").select("id").eq("join_code", join).maybeSingle();
+    if (error) throw dbFail("join code lookup", error);
+    if (!clinic) {
+      await sleep(FAIL_DELAY_MS); // slows down guessing
+      throw new HttpError(403, "bad_join_code", "That join code is not correct. Ask your clinic owner for the current one.");
+    }
+    account.joinClinicId = clinic.id;
+  } else {
+    const expected = await getSecret("physio_invite_code");
+    if (!expected) throw new HttpError(500, "not_configured", "New clinics cannot be created yet. No invite code is set for this app.");
+    if (!timingSafeEqual(invite, expected)) {
+      await sleep(FAIL_DELAY_MS);
+      throw new HttpError(403, "bad_invite_code", "That invite code is not correct.");
+    }
+    let clinicName = cleanName(body.clinic_name);
+    if (clinicName.length > 120) throw new HttpError(400, "bad_request", "That clinic name is too long. Use 120 characters or fewer.");
+    if (!clinicName) clinicName = `${name}'s clinic`.slice(0, 120);
+    account.newClinic = { name: clinicName, is_test: false };
+  }
+
+  const made = await createAccount(account);
+  let session: SessionTokens;
+  let practitioner: Practitioner;
+  try {
+    const signedIn = await passwordSignIn(email, password);
+    if (!signedIn.ok) {
+      console.error(`signup: sign-in after create failed: status ${signedIn.status}`);
+      throw authServiceError(signedIn.status) ?? new HttpError(502, "upstream_error", "The account could not be created. Try again in a moment.");
+    }
+    const row = await loadPractitioner(made.userId, true);
+    if (!row) throw new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
+    session = signedIn.session;
+    practitioner = row;
+  } catch (err) {
+    // Do not leave an account behind that its owner was told does not exist.
+    await removeAccount(made.userId, made.createdClinic ? made.clinicId : null);
+    throw err;
+  }
+  await audit({
+    clinic_id: practitioner.clinic_id,
+    practitioner_id: practitioner.id,
+    action: "signup",
+    entity: "practitioner",
+    entity_id: practitioner.id,
+    meta: { role: practitioner.role, new_clinic: made.createdClinic },
+  });
+  return { session, practitioner: practitionerAnswer(practitioner) };
+}
+
+/** POST /auth/login */
+export async function login(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+  const email = cleanEmail(body.email);
+  const password = typeof body.password === "string" ? body.password : "";
+  const wrong = new HttpError(401, "bad_login", "That email address and password do not match an account.");
+  if (!email || email.length > 254 || !password || password.length > 200) {
+    await sleep(FAIL_DELAY_MS);
+    throw wrong;
+  }
+  const signedIn = await passwordSignIn(email, password);
+  if (!signedIn.ok) {
+    const unavailable = authServiceError(signedIn.status);
+    if (unavailable) throw unavailable;
+    await sleep(FAIL_DELAY_MS);
+    throw wrong;
+  }
+  // The auth project is shared with other apps; only practitioners may sign in here.
+  const practitioner = await loadPractitioner(signedIn.userId, true);
+  if (!practitioner) {
+    await sleep(FAIL_DELAY_MS);
+    throw wrong;
+  }
+  await audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id });
+  return { session: signedIn.session, practitioner: practitionerAnswer(practitioner) };
+}
+
+/** POST /auth/refresh */
+export async function refresh(body: Row): Promise<{ session: SessionTokens }> {
+  const token = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
+  if (!token || token.length > 2000) throw new HttpError(400, "bad_request", "A refresh token is needed.");
+  let status = 0;
+  try {
+    const { data, error } = await publicClient().auth.refreshSession({ refresh_token: token });
+    const session = toTokens(data?.session);
+    if (!error && session) return { session };
+    status = Number((error as { status?: number } | null)?.status ?? 400) || 0;
+  } catch (_) {
+    status = 0;
+  }
+  const unavailable = authServiceError(status);
+  if (unavailable) throw unavailable;
+  throw new HttpError(401, "unauthorised", "Your session has ended. Sign in again.");
+}
+
+// ---------------------------------------------------------------- admin routes
+
+const GITHUB_ISSUER = "https://token.actions.githubusercontent.com";
+const GITHUB_AUDIENCE = "physio-admin";
+const GITHUB_REPOSITORY = "ManojPatidar10/ai-scribe";
+const GITHUB_REF = "refs/heads/main";
+
+const githubKeys = createRemoteJWKSet(new URL(`${GITHUB_ISSUER}/.well-known/jwks`), {
+  timeoutDuration: 6000,
+  cooldownDuration: 30_000,
+  cacheMaxAge: 10 * 60_000,
+});
+
+/**
+ * True when `token` is an identity token that GitHub Actions signed for a workflow run
+ * on the main branch of this app's repository, asked for with our audience.
+ */
+export async function verifyGithubOidc(token: string): Promise<boolean> {
+  if (!token || token.length > 8192 || token.split(".").length !== 3) return false;
+  try {
+    // Cheap look first, so a token from anyone else does not cost a key download.
+    if (decodeJwt(token).iss !== GITHUB_ISSUER) return false;
+    const { payload } = await jwtVerify(token, githubKeys, {
+      issuer: GITHUB_ISSUER,
+      audience: GITHUB_AUDIENCE,
+      algorithms: ["RS256"],
+      requiredClaims: ["exp", "iat", "repository", "ref"],
+      clockTolerance: 30,
+    });
+    if (payload.repository !== GITHUB_REPOSITORY || payload.ref !== GITHUB_REF) {
+      console.error("admin token refused: wrong repository or branch");
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`admin token refused: ${(err as { code?: string })?.code ?? "invalid"}`);
+    return false;
+  }
+}
+
+/** Admin routes: a GitHub identity token, or (unless `oidcOnly`) the self-test token header. */
+export async function requireAdmin(req: Request, opts: { oidcOnly?: boolean } = {}): Promise<"oidc" | "selftest"> {
+  const token = bearer(req);
+  if (token && (await verifyGithubOidc(token))) return "oidc";
+  if (!opts.oidcOnly) {
+    const given = (req.headers.get("x-selftest-token") ?? "").trim();
+    if (given && given.length <= 400) {
+      const expected = await getSecret("selftest_token");
+      if (expected && timingSafeEqual(given, expected)) return "selftest";
+    }
+  }
+  await sleep(FAIL_DELAY_MS);
+  throw new HttpError(401, "unauthorised", "This route needs an admin token.");
+}

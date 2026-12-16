@@ -1,0 +1,186 @@
+// Database access for the physio backend: the admin client, Vault secrets, the audit
+// log and the daily usage caps. Nothing in this file knows about HTTP routes.
+//
+// All physio tables have row level security on and no policies, so only the admin
+// client below (secret key) can read or write them. Tenancy is therefore enforced in
+// code: every query in index.ts filters by the caller's clinic_id.
+
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { HttpError } from "../scribe/util.ts";
+
+// deno-lint-ignore no-explicit-any
+export type Row = Record<string, any>;
+
+/** Public by design (it is in the browser bundle of every Supabase app); used only to sign users in. */
+const PUBLISHABLE_FALLBACK = "sb_publishable_Vc7aKhjMFqcucMALu_OGkg_Ul0FZUEj";
+
+export const VIDEO_BUCKET = "physio-videos";
+
+function keyFromEnv(jsonName: string, plainName: string): string {
+  let key = "";
+  try {
+    const keys = JSON.parse(Deno.env.get(jsonName) ?? "{}");
+    if (keys && typeof keys === "object") {
+      const first = keys.default ?? Object.values(keys)[0];
+      if (typeof first === "string") key = first;
+    }
+  } catch (_) {
+    key = "";
+  }
+  return key || Deno.env.get(plainName) || "";
+}
+
+function projectUrl(): string {
+  const url = Deno.env.get("SUPABASE_URL");
+  if (!url) throw new HttpError(500, "not_configured", "The backend is missing its database address.");
+  return url;
+}
+
+let admin: SupabaseClient | null = null;
+
+/** The admin client. Never sign a user in on it: that would swap its key for the user's token. */
+export function db(): SupabaseClient {
+  if (admin) return admin;
+  const key = keyFromEnv("SUPABASE_SECRET_KEYS", "SUPABASE_SERVICE_ROLE_KEY");
+  if (!key) throw new HttpError(500, "not_configured", "The backend is missing its database credentials.");
+  admin = createClient(projectUrl(), key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+  return admin;
+}
+
+/** A throwaway client with the publishable key, for signInWithPassword and refreshSession only. */
+export function publicClient(): SupabaseClient {
+  const key = keyFromEnv("SUPABASE_PUBLISHABLE_KEYS", "SUPABASE_ANON_KEY") || PUBLISHABLE_FALLBACK;
+  return createClient(projectUrl(), key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+}
+
+/** A failed query: log the Postgres code (never row data) and answer with a generic 500. */
+export function dbFail(where: string, error: { code?: string; message?: string } | null): HttpError {
+  console.error(`db ${where} failed: ${error?.code ?? "?"} ${String(error?.message ?? "").slice(0, 160)}`);
+  return new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
+}
+
+// ---------------------------------------------------------------- secrets (Supabase Vault)
+
+/** Keys that the key-sync job can replace at any time are re-read after a minute. */
+const SHORT_LIVED = new Set(["soniox_api_key", "anthropic_api_key"]);
+const SHORT_TTL_MS = 60_000;
+const LONG_TTL_MS = 5 * 60_000;
+
+const secretCache = new Map<string, { value: string | null; at: number }>();
+
+export async function getSecret(name: string): Promise<string | null> {
+  const ttl = SHORT_LIVED.has(name) ? SHORT_TTL_MS : LONG_TTL_MS;
+  const hit = secretCache.get(name);
+  if (hit && Date.now() - hit.at < ttl) return hit.value;
+  const { data, error } = await db().rpc("get_app_secret", { secret_name: name });
+  if (error) {
+    console.error(`get_app_secret failed: ${error.code ?? "?"}`);
+    throw new HttpError(500, "server_error", "The backend could not read its settings. Try again.");
+  }
+  const value = typeof data === "string" && data.trim() ? data.trim() : null;
+  secretCache.set(name, { value, at: Date.now() });
+  return value;
+}
+
+/** Forget one cached secret, or all of them. Called after /admin/keys stores a new key. */
+export function clearSecretCache(name?: string): void {
+  if (name) secretCache.delete(name);
+  else secretCache.clear();
+}
+
+/** Stores a speech or writing key in Vault (the SQL function allows only those two names). */
+export async function setSecret(name: "soniox_api_key" | "anthropic_api_key", value: string): Promise<void> {
+  const { error } = await db().rpc("set_app_secret", { secret_name: name, secret_value: value });
+  clearSecretCache(name);
+  if (error) {
+    console.error(`set_app_secret failed for ${name}: ${error.code ?? "?"}`);
+    throw new HttpError(500, "server_error", "The key could not be stored.");
+  }
+}
+
+// ---------------------------------------------------------------- audit
+
+export interface AuditEntry {
+  clinic_id?: string | null;
+  practitioner_id?: string | null;
+  action: string;
+  entity?: string | null;
+  entity_id?: string | null;
+  /** Counts, ids and codes only. Never names, note text, emails, tokens or keys. */
+  meta?: Row | null;
+}
+
+/** Who did what, when. A failed audit write is logged and never fails the request. */
+export async function audit(entry: AuditEntry): Promise<void> {
+  try {
+    const { error } = await db().from("physio_audit").insert({
+      clinic_id: entry.clinic_id ?? null,
+      practitioner_id: entry.practitioner_id ?? null,
+      action: entry.action,
+      entity: entry.entity ?? null,
+      entity_id: entry.entity_id ?? null,
+      meta: entry.meta ?? null,
+    });
+    if (error) console.error(`audit insert failed: ${entry.action} ${error.code ?? "?"}`);
+  } catch (_) {
+    console.error(`audit insert failed: ${entry.action}`);
+  }
+}
+
+// ---------------------------------------------------------------- daily usage caps
+
+export const DAILY_AUDIO_SECONDS = 8 * 60 * 60;
+export const DAILY_GENERATIONS = 400;
+
+/** Today's date in UTC as YYYY-MM-DD. Usage is counted per UTC day. */
+export function utcDay(at: Date = new Date()): string {
+  return at.toISOString().slice(0, 10);
+}
+
+function dailyLimit(what: string): HttpError {
+  return new HttpError(429, "daily_limit", `You have reached today's limit for ${what}. It resets at midnight UTC.`);
+}
+
+async function addUsage(practitionerId: string, audioSeconds: number, generations: number): Promise<{ audio_seconds: number; generations: number }> {
+  const { data, error } = await db().rpc("physio_add_usage", {
+    p_practitioner: practitionerId,
+    p_day: utcDay(),
+    p_audio: audioSeconds,
+    p_generations: generations,
+  });
+  if (error) throw dbFail("physio_add_usage", error);
+  const row: Row = (Array.isArray(data) ? data[0] : data) ?? {};
+  return { audio_seconds: Number(row.audio_seconds ?? 0), generations: Number(row.generations ?? 0) };
+}
+
+/** Call before sending audio to the speech service. Throws 429 `daily_limit` at the cap. */
+export async function checkAudioCap(practitionerId: string): Promise<void> {
+  const { data, error } = await db()
+    .from("physio_usage")
+    .select("audio_seconds")
+    .eq("practitioner_id", practitionerId)
+    .eq("day", utcDay())
+    .maybeSingle();
+  if (error) throw dbFail("usage read", error);
+  if (Number(data?.audio_seconds ?? 0) >= DAILY_AUDIO_SECONDS) throw dailyLimit("recorded audio (8 hours)");
+}
+
+/** Call after the speech service answered. A failure here is logged; the transcript is already paid for. */
+export async function addAudioUsage(practitionerId: string, seconds: number): Promise<void> {
+  if (!(seconds > 0)) return;
+  try {
+    await addUsage(practitionerId, Math.round(seconds * 1000) / 1000, 0);
+  } catch (_) {
+    // dbFail has already logged the code.
+  }
+}
+
+/**
+ * Counts one model generation and throws 429 `daily_limit` once the day's cap is passed.
+ * The count is taken before the model call, in one atomic statement, so requests that
+ * arrive together cannot slip past the cap.
+ */
+export async function countGeneration(practitionerId: string): Promise<void> {
+  const totals = await addUsage(practitionerId, 0, 1);
+  if (totals.generations > DAILY_GENERATIONS) throw dailyLimit("drafting (400 a day)");
+}

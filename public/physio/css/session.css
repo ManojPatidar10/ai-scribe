@@ -1,0 +1,905 @@
+/* Session screens: start a session, record, the note, documents.
+   Every class in this file starts with se-. Tokens and base parts come from base.css. */
+
+/* ------------------------------------------------------------------ shared */
+
+.se-set {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.se-set > legend {
+  padding: 0;
+  margin-bottom: var(--s3);
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.12;
+  letter-spacing: -0.012em;
+}
+.se-set > legend.se-label,
+.se-label {
+  font-family: var(--text);
+  font-size: var(--t0);
+  font-weight: 650;
+  line-height: 1.5;
+  letter-spacing: 0;
+}
+.se-set > legend.se-label {
+  margin-bottom: var(--s2);
+}
+.se-choice-title {
+  display: block;
+  font-weight: 650;
+}
+.se-choice-title + .small {
+  display: block;
+}
+/* Keyboard focus on a choice rings the whole card, not just the small control. */
+.se-set .choice:has(input:focus-visible) {
+  box-shadow: var(--focus);
+}
+.se-set .choice:has(input:checked:focus-visible) {
+  box-shadow: inset 0 0 0 1px var(--ink), var(--focus);
+}
+.se-set .choice input:focus-visible {
+  box-shadow: none;
+}
+.btn.se-danger-link {
+  color: var(--band-2);
+}
+/* Short choices sit side by side as toggles; the chosen one is inked in. */
+.se-chips {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s2);
+}
+@media (min-width: 560px) {
+  .se-chips {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+.se-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: var(--s2) var(--s3);
+  line-height: 1.25;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--paper);
+  font-size: var(--t0);
+  font-weight: 650;
+  cursor: pointer;
+}
+.se-chip input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.se-chip:hover {
+  border-color: var(--ink);
+}
+.se-chip:has(input:checked) {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+.se-chip:has(input:focus-visible) {
+  box-shadow: var(--focus);
+}
+@media (min-width: 560px) {
+  .se-chip {
+    padding: var(--s2) var(--s4);
+  }
+}
+.se-head-meta {
+  gap: var(--s1) var(--s3);
+  font-size: var(--t0);
+}
+.se-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  width: 100%;
+}
+.se-actions .btn {
+  flex: 1 1 auto;
+}
+.se-unsaved {
+  font-weight: 650;
+}
+.se-unsaved::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink);
+  margin-right: var(--s2);
+}
+
+/* Save and sign stay within reach at the foot of the screen. */
+.se-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  margin: var(--s5) calc(-1 * var(--s4)) calc(-1 * var(--s7));
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+}
+.se-dock-in {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4) calc(var(--s3) + env(safe-area-inset-bottom, 0px));
+}
+.se-dock-state {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--t0);
+  line-height: 1.3;
+}
+.se-dock-bad {
+  color: var(--band-2);
+}
+/* Confirmations appear above the dock rather than on top of its buttons. */
+body:has(.se-dock) .toast-host {
+  bottom: calc(var(--s5) + 70px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 900px) {
+  .se-dock {
+    margin-left: 0;
+    margin-right: 0;
+    border: 1px solid var(--line);
+    border-bottom: 0;
+    border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+  }
+  .se-dock-in {
+    padding-left: var(--s5);
+    padding-right: var(--s5);
+  }
+}
+
+/* ------------------------------------------------------------------ start a session */
+
+.se-new {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s5);
+}
+.se-step + .se-step {
+  border-top: 1px solid var(--line-2);
+  margin-top: var(--s5);
+  padding-top: var(--s5);
+}
+.se-step > h2 {
+  margin-bottom: var(--s3);
+}
+.se-new-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+}
+.se-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3) var(--s4);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--ink);
+  border-radius: var(--r-control);
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.se-chosen-name {
+  font-weight: 650;
+}
+.se-pick {
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  overflow: hidden;
+  background: var(--paper);
+}
+.se-pick:empty {
+  display: none;
+}
+.se-pick-row {
+  padding: var(--s2) var(--s4);
+  min-height: 56px;
+  font: inherit;
+  color: inherit;
+}
+.se-pick-row .row-main,
+.se-pick-row .row-title,
+.se-pick-row .row-sub {
+  display: block;
+}
+.se-pick-row .row-sub,
+.se-pick-add .row-title {
+  white-space: normal;
+}
+.se-pick-row:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--band-4);
+  border-radius: 0;
+}
+.se-pick-add {
+  border-top: 1px solid var(--line-2);
+}
+.se-pick-add:first-child {
+  border-top: 0;
+}
+.se-plus {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.se-pick-add[disabled] {
+  opacity: 0.55;
+  cursor: progress;
+}
+.se-pick-note {
+  padding: var(--s3) var(--s4);
+  max-width: none;
+}
+.se-pick .rows + .se-pick-note {
+  border-top: 1px solid var(--line-2);
+}
+.se-choices {
+  display: grid;
+  gap: var(--s2);
+}
+.se-format-note {
+  margin-top: var(--s3);
+}
+.se-consent {
+  font-weight: 650;
+}
+@media (min-width: 560px) {
+  .se-choices {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (min-width: 900px) {
+  .se-new {
+    grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+    align-items: start;
+  }
+  .se-new-side {
+    position: sticky;
+    top: 76px;
+  }
+}
+
+/* ------------------------------------------------------------------ record */
+
+.se-rec-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s5);
+}
+.se-rec-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+  min-width: 0;
+}
+.se-deck {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.se-deck-read {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1) var(--s4);
+}
+.se-clock {
+  font-size: var(--t4);
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+.se-state {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.12;
+  color: var(--ink-2);
+}
+.se-deck[data-phase="recording"] .se-state {
+  color: var(--ink);
+}
+/* The level meter. The canvas reads its ink from `color` and its ruler from --se-rule. */
+.se-meter {
+  display: block;
+  width: 100%;
+  height: 76px;
+  color: var(--ink-2);
+  --se-rule: var(--line);
+  --se-tick: var(--ink-2);
+}
+.se-deck[data-phase="recording"] .se-meter {
+  color: var(--ink);
+}
+.se-deck-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+}
+.se-deck-controls .btn {
+  flex: 1 1 auto;
+  padding: 0 var(--s4);
+}
+.se-deck-controls .busy {
+  padding: var(--s3) 0;
+}
+.se-deck .notice .btn {
+  white-space: normal;
+  text-align: left;
+  padding-top: var(--s2);
+  padding-bottom: var(--s2);
+}
+
+.se-tr-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--s2) 0 0;
+  display: grid;
+  gap: var(--s3);
+  max-height: 46dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.se-tr-lines > li {
+  display: grid;
+  grid-template-columns: 2.6em minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: baseline;
+}
+.se-tr-time {
+  color: var(--ink-2);
+  font-size: var(--t0);
+  font-weight: 500;
+}
+.se-tr-wait {
+  color: var(--ink-2);
+}
+.se-tr-static {
+  max-height: none;
+  overflow: visible;
+  padding-right: 0;
+}
+
+.se-assist-quiet {
+  color: var(--ink-2);
+  margin-bottom: var(--s3);
+}
+.se-assist-groups {
+  display: grid;
+  gap: var(--s5);
+}
+.se-assist-list,
+.se-cover {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.se-assist-list {
+  margin-top: var(--s2);
+}
+.se-assist-list > li,
+.se-cover > li {
+  padding: var(--s2) 0;
+  border-top: 1px solid var(--line-2);
+}
+.se-assist-list > li:first-child,
+.se-cover > li:first-child {
+  border-top: 0;
+}
+.se-cover > li:first-child {
+  padding-top: 0;
+}
+.se-cover > li {
+  display: grid;
+  gap: 2px;
+  padding: var(--s3) 0;
+}
+.se-cover-head {
+  font-weight: 650;
+}
+@media (min-width: 560px) {
+  .se-deck-controls .btn {
+    flex: 0 1 auto;
+    padding: 0 var(--s5);
+  }
+}
+@media (min-width: 900px) {
+  .se-rec-grid {
+    grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+    align-items: start;
+  }
+  .se-rec-side {
+    position: sticky;
+    top: 76px;
+    max-height: calc(100dvh - 76px - var(--s5));
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .se-meter {
+    height: 96px;
+  }
+}
+
+/* ------------------------------------------------------------------ the note */
+
+.se-note-head {
+  margin-bottom: var(--s5);
+}
+.se-title-link {
+  text-decoration: none;
+}
+.se-title-link:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+/* One column on a phone: what to check, the note, what to do with it, the transcript. */
+.se-note-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+}
+.se-note-side {
+  display: contents;
+}
+.se-check,
+.se-signed {
+  order: 1;
+}
+.se-note-main {
+  order: 2;
+  min-width: 0;
+}
+.se-more {
+  order: 3;
+}
+.se-transcript {
+  order: 4;
+}
+@media (min-width: 900px) {
+  .se-note-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr);
+    align-items: start;
+  }
+  .se-note-main {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .se-note-side {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s5);
+    grid-column: 2;
+    grid-row: 1;
+    position: sticky;
+    top: 76px;
+    max-height: calc(100dvh - 76px - 78px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+}
+
+/* Check these: the heading wears the same highlighter as every [?] in the note. */
+.se-check .sheet-head {
+  margin-bottom: var(--s2);
+}
+.se-check h2 > span {
+  background: var(--mark);
+  padding: 0.06em 0.3em;
+  margin-left: -0.3em;
+  border-radius: 3px;
+}
+.se-check-list {
+  list-style: none;
+  margin: var(--s3) 0 0;
+  padding: 0;
+}
+.se-check-list > li + li {
+  border-top: 1px solid var(--line-2);
+}
+.se-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  min-height: 44px;
+  padding: 10px 0;
+  cursor: pointer;
+}
+.se-check-item input {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 2px 0 0;
+  accent-color: var(--ink);
+}
+.se-check-done > span {
+  color: var(--ink-2);
+  text-decoration: line-through;
+}
+
+.se-more {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+
+/* The note itself: ruled lines on paper, every line editable where it sits. */
+.se-sec + .se-sec {
+  border-top: 1px solid var(--line);
+  margin-top: var(--s5);
+  padding-top: var(--s5);
+}
+.se-sec-head {
+  margin-bottom: var(--s1);
+}
+.se-lines,
+.se-read {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+/* The remove control is a full 44 px target that reaches into the sheet's margin,
+   so the text keeps as much of the width as possible. */
+.se-line-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30px;
+  align-items: start;
+}
+.se-line-row + .se-line-row,
+.se-read > li + li {
+  border-top: 1px solid var(--line-2);
+}
+.se-read > li {
+  padding: 10px 0;
+}
+.se-line {
+  display: block;
+  width: calc(100% + var(--s2));
+  margin: 0 0 0 calc(-1 * var(--s2));
+  padding: 10px var(--s2);
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  line-height: 1.5;
+}
+.se-line:hover {
+  background: #f5f8f9;
+}
+.se-line:focus-visible {
+  background: var(--paper);
+  border-radius: 6px;
+  position: relative;
+  z-index: 1;
+}
+/* A line the scribe was unsure of: highlighter down the margin. */
+.se-line-flagged::before {
+  content: "";
+  position: absolute;
+  left: calc(-1 * var(--s4));
+  top: 9px;
+  bottom: 9px;
+  width: 5px;
+  border-radius: 2px;
+  background: var(--mark);
+}
+.se-line-flag {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: -4px;
+}
+.se-line-flag .btn {
+  font-size: var(--t0);
+  font-weight: 500;
+}
+.se-x {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--r-control);
+  background: none;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.se-x svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+.se-x:hover {
+  color: var(--band-2);
+  background: #f5f8f9;
+}
+.btn.se-add {
+  margin-left: calc(-1 * var(--s2));
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.se-last {
+  margin-top: calc(-1 * var(--s2));
+}
+.se-none {
+  padding: 10px 0 0;
+}
+.se-h2-label {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.12;
+  letter-spacing: -0.012em;
+}
+.se-summary {
+  min-height: 76px;
+  resize: none;
+  overflow: hidden;
+}
+@media (hover: hover) and (min-width: 900px) {
+  /* With a mouse, the remove control appears on the line you are working on. */
+  .se-x {
+    opacity: 0;
+  }
+  .se-line-row:hover .se-x,
+  .se-line-row:focus-within .se-x {
+    opacity: 1;
+  }
+}
+@media (min-width: 900px) {
+  .se-paper {
+    padding: var(--s6);
+  }
+  .se-sec {
+    display: grid;
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+    column-gap: var(--s5);
+    align-items: start;
+  }
+  .se-sec-head {
+    margin: 0;
+    padding-top: 9px;
+  }
+  .se-line-row {
+    grid-template-columns: minmax(0, 1fr) 22px;
+  }
+  .se-line-flagged::before {
+    left: calc(-1 * var(--s4) - 2px);
+  }
+}
+
+/* Transcript: closed until wanted. */
+.se-transcript {
+  padding: 0;
+}
+.se-transcript > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 60px;
+  padding: var(--s3) var(--s5);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--r-sheet);
+}
+.se-transcript > summary::-webkit-details-marker {
+  display: none;
+}
+.se-transcript > summary::after {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-left: auto;
+  border-right: 2px solid var(--ink-2);
+  border-bottom: 2px solid var(--ink-2);
+  transform: translateY(-2px) rotate(45deg);
+}
+.se-transcript[open] > summary::after {
+  transform: translateY(2px) rotate(-135deg);
+}
+.se-transcript-title {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t2);
+  line-height: 1.12;
+  letter-spacing: -0.012em;
+}
+.se-transcript-body {
+  display: grid;
+  gap: var(--s4);
+  padding: 0 var(--s5) var(--s5);
+}
+
+/* ------------------------------------------------------------------ documents */
+
+.se-doc-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s5);
+}
+.se-doc-paper {
+  min-height: 56dvh;
+}
+.se-doc-title,
+.se-doc-body {
+  display: block;
+  width: calc(100% + 2 * var(--s2));
+  margin: 0 calc(-1 * var(--s2));
+  padding: var(--s2);
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+}
+.se-doc-title {
+  font-family: var(--display);
+  font-weight: 620;
+  font-size: var(--t3);
+  line-height: 1.12;
+  letter-spacing: -0.012em;
+  margin-bottom: var(--s3);
+}
+.se-doc-body {
+  max-width: calc(68ch + 2 * var(--s2));
+  line-height: 1.6;
+}
+.se-doc-title:hover,
+.se-doc-body:hover {
+  background: #f5f8f9;
+}
+.se-doc-title:focus-visible,
+.se-doc-body:focus-visible {
+  background: var(--paper);
+  border-radius: 6px;
+}
+.se-doc-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s4);
+}
+@media (min-width: 900px) {
+  .se-doc-layout {
+    grid-template-columns: minmax(0, 46rem) minmax(240px, 1fr);
+    align-items: start;
+  }
+  .se-doc-paper {
+    padding: var(--s7) var(--s7) var(--s6);
+  }
+  .se-doc-side {
+    position: sticky;
+    top: 76px;
+  }
+}
+
+/* ------------------------------------------------------------------ print (A4) */
+
+.se-print {
+  display: none;
+}
+@page se-a4 {
+  size: A4;
+  margin: 18mm 18mm 20mm;
+}
+@media print {
+  .se-print {
+    display: block;
+    page: se-a4;
+    color: #000;
+    font-size: 11pt;
+    line-height: 1.45;
+  }
+  .se-dock {
+    display: none !important;
+  }
+  .se-print-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8mm;
+    padding-bottom: 3mm;
+    border-bottom: 0.75pt solid #000;
+    font-size: 10pt;
+  }
+  .se-print-clinic {
+    font-family: var(--display);
+    font-weight: 700;
+    font-size: 12pt;
+  }
+  .se-print h1 {
+    font-size: 20pt;
+    margin: 7mm 0 4mm;
+  }
+  .se-print-facts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6mm;
+    margin: 0 0 7mm;
+    padding-bottom: 4mm;
+    border-bottom: 0.5pt solid #999;
+  }
+  .se-print-facts dt {
+    font-size: 9pt;
+    color: #444;
+  }
+  .se-print-facts dd {
+    margin: 0;
+    font-weight: 650;
+  }
+  .se-print-section {
+    margin-bottom: 6mm;
+  }
+  .se-print-section h2 {
+    font-size: 13pt;
+    margin-bottom: 2mm;
+    break-after: avoid;
+  }
+  .se-print-section ul {
+    margin: 0;
+    padding-left: 5mm;
+  }
+  .se-print-section li {
+    margin-bottom: 1.2mm;
+    break-inside: avoid;
+  }
+  .se-print-sign {
+    display: grid;
+    grid-template-columns: 2fr 2fr 1.2fr;
+    gap: 8mm;
+    margin-top: 20mm;
+    break-inside: avoid;
+  }
+  .se-print-sign > p {
+    grid-column: 1 / -1;
+    max-width: none;
+    padding-top: 3mm;
+    border-top: 0.5pt solid #999;
+  }
+  .se-print-line {
+    border-top: 0.75pt solid #000;
+    padding-top: 1.5mm;
+    font-size: 9pt;
+    color: #444;
+  }
+  .se-print-letter h1 {
+    font-size: 15pt;
+    margin: 10mm 0 6mm;
+  }
+  .se-print-body {
+    white-space: pre-wrap;
+    max-width: 165mm;
+    line-height: 1.5;
+  }
+}
