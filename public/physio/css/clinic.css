@@ -887,3 +887,8 @@
     color: var(--ink);
   }
 }
+
+/* Opened from #/patients/<id>?show=link: keep the section clear of the sticky frame bar. */
+section[aria-label="Patient link"] {
+  scroll-margin-top: 72px;
+}

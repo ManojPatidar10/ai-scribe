@@ -55,7 +55,7 @@ export function publicClient(): SupabaseClient {
 
 /** A failed query: log the Postgres code (never row data) and answer with a generic 500. */
 export function dbFail(where: string, error: { code?: string; message?: string } | null): HttpError {
-  console.error(`db ${where} failed: ${error?.code ?? "?"} ${String(error?.message ?? "").slice(0, 160)}`);
+  console.error(`db ${where} failed: ${error?.code ?? "?"}`);
   return new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
 }
 

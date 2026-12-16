@@ -273,6 +273,8 @@ function planAnswer(row: Row | null) {
     plan: row && !isEmptyPlan(row.plan) ? row.plan : null,
     published: row?.published === true,
     published_at: row?.published === true ? (row.published_at ?? null) : null,
+    // When the saved plan last changed; compared with published_at to spot an unpublished edit.
+    plan_updated_at: row && !isEmptyPlan(row.plan) ? (row.updated_at ?? null) : null,
   };
 }
 

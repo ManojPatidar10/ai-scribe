@@ -565,7 +565,7 @@ function ShareLink({ patient, published, onToken }) {
 
   return html`<section class="sheet stack" aria-label="Patient link">
     <div class="sheet-head cl-head-flat">
-      <h2>Patient link</h2>
+      <h2 id="cl-link-heading" tabindex="-1">Patient link</h2>
       <span class=${"tag" + (token ? " solid" : "")}>${token ? "On" : "Off"}</span>
     </div>
     <p class="small muted">
@@ -748,12 +748,26 @@ function ExerciseProgress({ patient, plan, progress, published }) {
 
 // ---------------------------------------------------------------- the screen
 
-export default function Screen({ params }) {
+export default function Screen({ params, query = {} }) {
   const id = params.id;
   const { data, error, reload, setData } = useAsync(() => api.patient(id).then((detail) => ({ ...detail, loadedFor: id })), [id]);
   const [dialog, setDialog] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
+
+  // Another screen can link straight to the patient link: #/patients/<id>?show=link
+  const ready = Boolean(data && data.loadedFor === id);
+  useEffect(() => {
+    if (!ready || query.show !== "link") return;
+    const frame = requestAnimationFrame(() => {
+      const section = document.querySelector('section[aria-label="Patient link"]');
+      if (!section) return;
+      const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      section.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
+      document.getElementById("cl-link-heading")?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [ready, id, query.show]);
 
   useEffect(() => {
     setDialog("");

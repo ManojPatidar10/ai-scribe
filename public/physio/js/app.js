@@ -112,7 +112,7 @@ function App() {
 
   if (!found || (!found.route.open && !signedIn) || (found.route.open && signedIn)) return html`<${ToastHost} />`;
 
-  const body = html`<${Lazy} route=${found.route} params=${found.params} query=${query} />`;
+  const body = html`<${Lazy} key=${path} route=${found.route} params=${found.params} query=${query} />`;
   return html`${found.route.open ? html`<main>${body}</main>` : html`<${Frame} nav=${found.route.nav}>${body}<//>`}<${ToastHost} />`;
 }
 

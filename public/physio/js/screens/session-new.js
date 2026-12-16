@@ -118,6 +118,11 @@ function PatientPicker({ onPick }) {
 }
 
 export default function Screen({ query }) {
+  if (location.hash.split("?")[0] !== "#/sessions/new") return null;
+  return html`<${NewSession} query=${query} />`;
+}
+
+function NewSession({ query }) {
   const wanted = query?.patient || "";
   const [patient, setPatient] = useState(null);
   const [patientError, setPatientError] = useState(null);

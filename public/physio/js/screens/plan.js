@@ -989,7 +989,7 @@ function Editor({ id, detail }) {
   const [restored, setRestored] = useState(first.restored);
   const [pub, setPub] = useState({ published: Boolean(detail.published), published_at: detail.published_at || null });
   const [videos, setVideos] = useState(arr(detail.videos));
-  const [savedAt, setSavedAt] = useState(() => readSavedAt(id));
+  const [savedAt, setSavedAt] = useState(() => (detail.plan_updated_at ? new Date(detail.plan_updated_at).getTime() : readSavedAt(id)));
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [ask, setAsk] = useState(null);
@@ -1057,6 +1057,7 @@ function Editor({ id, detail }) {
     setPlan(server);
     setBaseline(JSON.stringify(server));
     setPub({ published: Boolean(answer?.published), published_at: answer?.published_at || null });
+    if (answer?.plan_updated_at) setSavedAt(new Date(answer.plan_updated_at).getTime());
     setRestored(false);
   };
 

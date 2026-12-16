@@ -66,6 +66,9 @@ function consentLine(session) {
 }
 
 export default function Screen({ params }) {
+  // The app frame can briefly render the previous screen with the next route's params while
+  // the next screen loads. Render nothing (and load nothing) unless the address is ours.
+  if (!/^#\/sessions\/[^/?]+$/.test(location.hash.split("?")[0]) || !params?.id) return null;
   return html`<${SessionScreen} key=${params.id} id=${params.id} />`;
 }
 

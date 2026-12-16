@@ -202,7 +202,7 @@ function canned<T>(value: T): Generated<T> {
 
 /** For an answer that needed no model call: the provider that would have been used. */
 function withoutCall<T>(ctx: AiContext, value: T): Generated<T> {
-  return { value, provider: ctx.anthropicKey ? "anthropic" : "sarvam", model: "" };
+  return { value, provider: ctx.anthropicKey ? "anthropic" : "sarvam", model: "none" };
 }
 
 function wrote<T>(reply: ModelReply, value: T): Generated<T> {
