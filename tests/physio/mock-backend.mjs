@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // An in-memory stand-in for the physio backend (docs/physio/SPEC.md, section 4).
 //
-// It answers every route of the contract with the same shapes, status codes and rules
-// as the real edge function: bearer tokens, clinic tenancy (another clinic's record is
-// a 404), consent for live sessions, signed sessions that cannot change, publish
-// semantics, share links, video limits and the two-step upload. Speech and writing are
-// always canned, taken from the real fake mode (supabase/functions/physio/fake.ts and
-// formats.ts) when those files can be imported, so the mock shows what a test clinic
-// sees on the deployed backend.
+// It answers every route of the contract with the shapes, status codes and rules of the
+// real edge function (supabase/functions/physio/index.ts): bearer tokens, clinic tenancy
+// (another clinic's record is a 404), consent for live sessions, signed notes that
+// cannot change, publish semantics, share links, video limits and the two-step upload.
+// Speech and writing are always canned. The canned text, the built-in note formats and
+// the normalisers come from the real backend files (fake.ts, formats.ts, prompts.ts)
+// when Node can import them, so the mock shows what a test clinic sees in fake mode.
 //
 //   node tests/physio/mock-backend.mjs --port 4720
 //   API:  http://localhost:4720/functions/v1/physio
@@ -20,33 +20,33 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
+import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64 } from "./lib.mjs";
 
-export const API_PREFIX = "/functions/v1/physio";
-export const DEFAULT_PORT = 4720;
-export const MOCK_INVITE_CODE = "TEST-INVITE-0001";
-export const MOCK_SELFTEST_TOKEN = "mock-selftest-token";
+export { API_PREFIX, MOCK_INVITE_CODE, MOCK_SELFTEST_TOKEN };
+export const DEFAULT_PORT = MOCK_PORT;
 
-/** Deliberate bugs that can be switched on to prove a test suite catches them. */
+/** Deliberate bugs that can be switched on to prove that a test suite catches them. */
 export const FAULTS = ["tenancy", "consent", "portal-leak", "publish", "share-rotation", "signed"];
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const DEFAULT_STATIC = join(REPO, "public");
 
-const MAX_JSON_BYTES = 1024 * 1024;
+// The same limits as index.ts.
+const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
-const MAX_CHUNK_SECONDS = 31; // the contract says 30; one second of slack for rounding in the recorder
+const MAX_CHUNK_SECONDS = 31; // 30 seconds, plus a little for the recorder cutting at a pause
 const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
 const MAX_VIDEOS_PER_PATIENT = 12;
 const MAX_PORTAL_VIDEOS = 6;
+const MAX_CLINIC_FORMATS = 50;
+const MAX_DOCUMENT_CHARS = 40_000;
 const KEEP_VIDEO_BYTES = 8 * 1024 * 1024; // larger uploads are counted but not held in memory
-const VIDEO_TYPES = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" };
+const VIDEO_EXTENSIONS = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" };
 const DOCUMENT_TYPES = ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter", "custom"];
-const SESSION_STATUSES = ["open", "recording", "recorded", "drafted", "signed"];
-const PORTAL_PROGRESS_DAYS = 14;
-const DETAIL_PROGRESS_DAYS = 28;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const CORS = {
@@ -63,12 +63,9 @@ const STATIC_TYPES = {
   ".txt": "text/plain; charset=utf-8", ".webm": "video/webm", ".mp4": "video/mp4", ".wav": "audio/wav",
 };
 
-// One second of a dark 32 x 32 frame as WebM (VP8), 571 bytes. Served as the playback
-// file for uploads that are not real video, so a <video> element in a browser test plays.
-const PLACEHOLDER_VIDEO = Buffer.from(
-  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAILEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggH17AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiECPQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYhDsq8UHzo8iZyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhB3NZQDgibCBILqBIJqBAhJUw2f8c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2MC4xNi4xMDBzc9ZjwItjxYhDsq8UHzo8iWfIoUWjh0VOQ09ERVJEh5RMYXZjNjAuMzEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnXR54EAo7WBAACAkAIAnQEqIAAgAABHCIWFiIWEiAICAnWqAgf5AYvA/v8VD30fXCLIy//IMeSnoazXAKOVgQH0ALEBAAEQEAAYABhYL/QACHAAHFO7a5G7j7OBALeK94EB8YIBn/CBAw==",
-  "base64",
-);
+// Served as the playback file for uploads that are not real video, so a <video> element
+// in a browser test has something it can play.
+const PLACEHOLDER_VIDEO = Buffer.from(TINY_WEBM_BASE64, "base64");
 
 class HttpError extends Error {
   constructor(status, code, message, headers = null) {
@@ -80,37 +77,37 @@ class HttpError extends Error {
 }
 
 const bad = (message) => new HttpError(400, "bad_request", message);
+const notFound = (what) => new HttpError(404, "not_found", `That ${what} does not exist. It may have been deleted.`);
+const noRoute = () => new HttpError(404, "not_found", "There is nothing at this address.");
+const alreadySigned = () => new HttpError(409, "already_signed", "This note is signed and can no longer be changed.");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowIso = () => new Date().toISOString();
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const clone = (v) => (v === undefined ? undefined : structuredClone(v));
-const token = (bytes = 24) => randomBytes(bytes).toString("base64url");
+const isUuid = (v) => typeof v === "string" && UUID_RE.test(v);
+const clone = (v) => (v === undefined || v === null ? v : structuredClone(v));
+const randomToken = (bytes = 24) => randomBytes(bytes).toString("base64url");
+const utcDay = (at = new Date()) => at.toISOString().slice(0, 10);
+const dayOffset = (days) => utcDay(new Date(Date.now() + days * 86_400_000));
 
-function text(v, max = 600) {
-  if (typeof v === "number" && Number.isFinite(v)) return String(v);
-  return typeof v === "string" ? v.replace(/[ \t]+/g, " ").trim().slice(0, max) : "";
-}
-function textList(v, maxItems = 40, max = 600) {
-  const items = Array.isArray(v) ? v : typeof v === "string" ? v.split(/\n+/) : [];
-  return items.map((x) => text(x, max)).filter(Boolean).slice(0, maxItems);
-}
-function optional(v, max, what) {
-  if (v === undefined || v === null || v === "") return null;
-  if (typeof v !== "string") throw bad(`${what} must be text.`);
-  const s = v.trim();
-  if (s.length > max) throw bad(`${what} is too long. Use ${max} characters or fewer.`);
-  return s || null;
-}
 function isDate(v) {
   if (typeof v !== "string" || !DATE_RE.test(v)) return false;
-  const d = new Date(v + "T00:00:00Z");
+  const d = new Date(`${v}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
 }
-const utcDay = (at = new Date()) => at.toISOString().slice(0, 10);
-function addDays(day, n) {
-  const d = new Date(day + "T00:00:00Z");
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
+/** An optional text field: undefined when not sent, null when sent empty, otherwise trimmed. Over `max` is refused, not cut. */
+function optText(body, key, max, label, multiline = false) {
+  const v = body[key];
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== "string") throw bad(`${label} must be text.`);
+  const s = multiline ? v.replace(/\r\n?/g, "\n").trim() : v.replace(/\s+/g, " ").trim();
+  if (s.length > max) throw bad(`${label} is too long. Keep it to ${max} characters or fewer.`);
+  return s || null;
+}
+function reqText(body, key, max, label) {
+  const v = optText(body, key, max, label);
+  if (!v) throw bad(`${label} is needed.`);
+  return v;
 }
 function joinCode() {
   let out = "";
@@ -126,10 +123,13 @@ function sameText(a, b) {
   return diff === 0;
 }
 
-/** Check an audio chunk the way the backend does. Returns what was found or throws a readable Error. */
+/**
+ * Check an audio chunk the way the backend does: a WAV file holding 16 kHz mono 16-bit
+ * audio. Returns what was found, or throws an Error whose message a user can read.
+ */
 export function inspectWav(buf) {
-  if (buf.length < 1000) throw new Error("The audio chunk is empty.");
-  if (buf.toString("latin1", 0, 4) !== "RIFF" || buf.toString("latin1", 8, 12) !== "WAVE") throw new Error("The audio must be a WAV file.");
+  const unreadable = "That is not audio this app can read. Send 16 kHz mono 16-bit WAV.";
+  if (buf.length < 44 || buf.toString("latin1", 0, 4) !== "RIFF" || buf.toString("latin1", 8, 12) !== "WAVE") throw new Error(unreadable);
   let offset = 12;
   let fmt = null;
   while (offset + 8 <= buf.length) {
@@ -139,28 +139,40 @@ export function inspectWav(buf) {
     if (id === "fmt " && body + 16 <= buf.length) {
       fmt = { encoding: buf.readUInt16LE(body), channels: buf.readUInt16LE(body + 2), sampleRate: buf.readUInt32LE(body + 4), bits: buf.readUInt16LE(body + 14) };
     } else if (id === "data") {
-      if (!fmt) throw new Error("The WAV file does not say what format its audio is in.");
+      if (!fmt || fmt.sampleRate !== 16000 || fmt.channels !== 1 || fmt.bits !== 16) throw new Error(unreadable);
       const dataBytes = Math.min(size, buf.length - body);
-      if (fmt.encoding !== 1 || fmt.bits !== 16) throw new Error("The audio must be 16-bit PCM.");
-      if (fmt.channels !== 1) throw new Error("The audio must be mono (one channel).");
-      if (fmt.sampleRate !== 16000) throw new Error(`The audio must be sampled at 16 kHz. This chunk is ${fmt.sampleRate} Hz.`);
-      const seconds = dataBytes / 32000;
+      const seconds = dataBytes / 32000; // 16,000 samples a second, two bytes each
       if (!(seconds > 0)) throw new Error("The audio chunk is empty.");
-      if (seconds > MAX_CHUNK_SECONDS) throw new Error(`The audio chunk is ${seconds.toFixed(1)} seconds long. Chunks must be 30 seconds or shorter.`);
       return { ...fmt, dataBytes, seconds, bytes: buf.length };
     }
     offset = body + size + (size % 2);
   }
-  throw new Error("The WAV file has no audio in it.");
+  throw new Error(unreadable);
 }
 
-// ---------------------------------------------------------------- canned speech and writing
+// ---------------------------------------------------------------- canned output and normalisers
 //
-// The real fake mode is the source of truth. Each function below is replaced by the
-// export of fake.ts with the same job when that file can be imported; the versions here
-// are the stand-in for a checkout where it cannot.
+// Taken from the real backend files when they can be imported (Node 22.18+ runs .ts
+// files directly). The stand-ins below are only used in a checkout or a Node version
+// where that fails; /__state says which were used.
 
-const FALLBACK_FORMATS = [
+const SOURCES = { formats: "stand-in", fake: "stand-in", prompts: "stand-in", problems: [] };
+
+async function tryImport(file) {
+  try {
+    return await import(new URL(`../../supabase/functions/physio/${file}`, import.meta.url).href);
+  } catch (err) {
+    // A missing file is expected in a partial checkout; anything else deserves a mention.
+    if (!["ERR_MODULE_NOT_FOUND", "ERR_UNKNOWN_FILE_EXTENSION"].includes(err?.code)) SOURCES.problems.push(`${file}: ${String(err?.message ?? err).slice(0, 200)}`);
+    return null;
+  }
+}
+
+const realFormats = await tryImport("formats.ts");
+const realPrompts = await tryImport("prompts.ts");
+const realFake = await tryImport("fake.ts");
+
+const STANDIN_FORMATS = [
   { id: "initial", name: "Initial assessment", builtin: true, sections: [
     { key: "presenting_complaint", heading: "Presenting complaint and history", guidance: "Main problem in the patient's words, how it started and how it has changed." },
     { key: "objective", heading: "Objective findings", guidance: "Findings the practitioner stated, one per line with side and value." },
@@ -189,287 +201,145 @@ const FALLBACK_FORMATS = [
   ] },
 ];
 
-const FALLBACK_TRANSCRIPT = [
-  "How has the right knee been since the last session? It is better on the stairs, but it still aches after a long walk.",
-  "Where do you feel it most? On the inside of the knee, and it is stiff first thing in the morning for about ten minutes.",
-  "Any swelling, locking or giving way? A little swelling after work, no locking, and it has not given way.",
-  "Have you kept up the home exercises? Most days. The bridges are fine, the step-downs are hard to control.",
-  "Let me measure the bend. Knee flexion is 120 degrees today, up from 110. Extension is full.",
-  "Quadriceps strength is four out of five on the right. On the single leg squat the knee drifts inwards.",
-  "I am going to do some soft tissue work on the outer thigh and then tape the kneecap.",
-  "We will keep the bridges, and change the step-down to a lower step until you can control it.",
-  "Add a wall sit, three holds of twenty seconds, once a day.",
-  "Use ice for ten minutes after longer walks if it swells.",
-  "Your goal is still to walk five kilometres without pain by the end of next month.",
-  "Come back in a week. Call the clinic sooner if the knee locks or the swelling does not settle overnight.",
-];
+const BUILTIN_FORMATS = Array.isArray(realFormats?.BUILTIN_FORMATS) && realFormats.BUILTIN_FORMATS.length ? realFormats.BUILTIN_FORMATS : STANDIN_FORMATS;
+if (BUILTIN_FORMATS !== STANDIN_FORMATS) SOURCES.formats = "supabase/functions/physio/formats.ts";
+if (realPrompts) SOURCES.prompts = "supabase/functions/physio/prompts.ts";
+if (realFake) SOURCES.fake = "supabase/functions/physio/fake.ts";
 
-const FALLBACK_LINES = {
-  subjective: ["Right knee better on stairs; still aches after a long walk.", "Morning stiffness for about 10 minutes.", "Mild swelling after work. No locking or giving way.", "Home programme done most days; step-downs hard to control."],
-  presenting_complaint: ["Right knee pain, inside of the knee, worse after long walks.", "Morning stiffness for about 10 minutes."],
-  progress: ["Right knee better on stairs; still aches after a long walk.", "Home programme done most days."],
-  objective: ["Right knee flexion 120 degrees (110 at the last session). Extension full.", "Right quadriceps strength 4/5.", "Single leg squat: knee drifts inwards."],
-  outcome_measures: ["Right knee flexion 120 degrees (110 at the last session).", "Right quadriceps strength 4/5."],
-  status_at_discharge: ["Right knee flexion 120 degrees. Extension full.", "Aches after a long walk; stairs comfortable."],
-  treatment: ["Soft tissue release, right outer thigh.", "Patellar taping, right knee."],
-  treatment_provided: ["Soft tissue release, right outer thigh.", "Patellar taping, right knee.", "Home exercise programme."],
-  assessment: ["Not stated by the practitioner. [?]"],
-  goals: ["Goal: walk 5 km without pain by the end of next month. On track."],
-  plan: ["Continue bridges. Step-downs from a lower step until controlled.", "Add wall sit, 3 holds of 20 seconds, once a day.", "Ice for 10 minutes after longer walks if swollen.", "Review in 1 week."],
-  self_management: ["Continue bridges and wall sits.", "Ice for 10 minutes after longer walks if swollen."],
-  recommendations: ["Review in 1 week. Call the clinic sooner if the knee locks or swelling does not settle overnight."],
-};
+const line = (v, max = 600) => (typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "string" ? v.trim().slice(0, max) : "");
+const lines = (v, maxItems = 30, max = 600) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(/\r?\n/) : []).map((x) => line(x, max)).filter(Boolean).slice(0, maxItems);
+const wholeOrNull = (v) => (typeof v === "number" && Number.isFinite(v) && Math.round(v) >= 1 ? Math.round(v) : null);
 
-const fallback = {
-  transcript: (seq) => FALLBACK_TRANSCRIPT[Math.abs(Math.trunc(Number(seq) || 0)) % FALLBACK_TRANSCRIPT.length],
-  note({ format }) {
-    return {
-      note: { format_id: format.id, sections: format.sections.map((s) => ({ key: s.key, heading: s.heading, lines: [...(FALLBACK_LINES[s.key] ?? [`Canned line for "${s.heading}".`])] })) },
-      needs_review: ["The practitioner did not state an assessment. Check the assessment section."],
-      visit_summary: "We checked your knee, which is bending further than last time, and adjusted your exercises.",
-    };
-  },
-  plan({ current_plan }) {
-    const kept = new Map((current_plan?.exercises ?? []).map((e) => [String(e.name).toLowerCase(), e]));
-    const exercise = (n, name, rest) => ({ id: kept.get(name.toLowerCase())?.id ?? `e${n}`, name, ...rest, video_id: kept.get(name.toLowerCase())?.video_id ?? null });
-    return {
-      diagnosis: "",
-      goals: [
-        { id: "g1", text: "Walk 5 km without knee pain", measure: "Distance walked without pain", target_weeks: 6, status: "active" },
-        { id: "g2", text: "Go down stairs without holding the rail", measure: "Controlled step-down from a 20 cm step", target_weeks: 4, status: "active" },
-      ],
-      phases: [
-        { id: "p1", name: "Settle and restore movement", weeks: "1-2", focus: "Reduce swelling, regain full bend", treatments: ["Soft tissue release", "Patellar taping"], progress_when: ["Swelling settles overnight", "Flexion 130 degrees"] },
-        { id: "p2", name: "Build strength and control", weeks: "3-6", focus: "Quadriceps and hip strength, knee alignment", treatments: ["Progressive loading", "Movement retraining"], progress_when: ["Single leg squat with knee in line", "Quadriceps 5/5"] },
-        { id: "p3", name: "Return to full walking", weeks: "7-8", focus: "Longer walks and hills", treatments: ["Graded walking programme"], progress_when: ["5 km without pain"] },
-      ],
-      current_phase: "p1",
-      frequency: "Once a week for 4 weeks, then every 2 weeks",
-      exit_criteria: ["Walks 5 km without pain", "Full, pain-free knee movement", "Manages the home programme without help"],
-      exercises: [
-        exercise(1, "Glute bridge", { sets: 3, reps: "10", hold_seconds: 5, frequency: "Twice a day", instructions: ["Lie on your back with your knees bent.", "Lift your hips until your body is in a straight line.", "Hold, then lower slowly."], cautions: "Stop if you feel pain in your lower back." }),
-        exercise(2, "Step-down from a low step", { sets: 3, reps: "8", hold_seconds: null, frequency: "Once a day", instructions: ["Stand on a low step on your right leg.", "Lower your left heel to the floor slowly, keeping your knee over your second toe.", "Push back up."], cautions: "Use a lower step if your knee drifts inwards." }),
-        exercise(3, "Wall sit", { sets: 3, reps: "1", hold_seconds: 20, frequency: "Once a day", instructions: ["Lean your back against a wall.", "Slide down until your knees are bent to about 60 degrees.", "Hold, then slide back up."], cautions: "" }),
-      ],
-      patient_view: {
-        headline: "Your knee is improving. The next step is building strength.",
-        what_is_going_on: "The front of your right knee is irritated when it takes load, which is why long walks and stairs bring the ache on.",
-        what_we_are_doing: ["Hands-on treatment to ease the tight muscles on the outside of your thigh", "Taping to help the kneecap move comfortably", "Exercises that build strength step by step"],
-        what_you_do: ["Do your exercises as listed below", "Use ice for 10 minutes after a longer walk if the knee swells", "Keep walking on the flat within comfort"],
-        contact_us_if: ["Your knee locks or gives way", "Swelling does not settle overnight", "Pain wakes you at night"],
-      },
-      needs_review: ["No diagnosis was stated by the practitioner."],
-    };
-  },
-  exercise({ name }) {
-    return {
-      id: "", name, sets: 3, reps: "10", hold_seconds: null, frequency: "Once a day",
-      instructions: ["Start in a comfortable position.", `Do the ${String(name).toLowerCase()} slowly and with control.`, "Rest for 30 seconds between sets."],
-      cautions: "Stop if the pain is sharp or lasts more than an hour afterwards.", video_id: null,
-    };
-  },
-  document({ type, instructions, patient, practitioner_name, clinic_name, date }) {
-    const titles = { referral_letter: "Referral letter", imaging_request: "Imaging request", surgeon_letter: "Letter to surgeon", gp_letter: "Letter to GP", custom: "Letter" };
-    const opening = {
-      referral_letter: "Thank you for seeing this patient for your opinion and further management.",
-      imaging_request: "I would be grateful for imaging of the right knee to help guide management.",
-      surgeon_letter: "I am writing to update you on this patient's progress with physiotherapy.",
-      gp_letter: "I am writing to let you know about this patient's physiotherapy.",
-      custom: instructions ? `As requested: ${instructions}` : "Please see the details below.",
-    };
-    return {
-      title: `${titles[type] ?? "Letter"}: ${patient.name}`,
-      body: [`${date}`, "", "Dear colleague,", "", `Re: ${patient.name}`, "", opening[type] ?? opening.custom, "",
-        "Right knee pain, worse after long walks. Flexion 120 degrees, quadriceps strength 4/5. A home exercise programme is in place and the patient is improving.", "",
-        "Yours sincerely,", practitioner_name, "Physiotherapist", clinic_name].join("\n"),
-    };
-  },
-  assist() {
-    return {
-      questions: ["Does the knee pain wake the patient at night?", "What does the patient want to get back to doing first?"],
-      gaps: ["No pain score out of 10 has been recorded yet.", "No assessment or impression has been stated."],
-      goals: ["Walk 5 km without pain by the end of next month"],
-    };
-  },
-  daySummary({ sessions }) {
-    const unsigned = sessions.filter((s) => s.status !== "signed");
-    return {
-      headline: `${sessions.length} ${sessions.length === 1 ? "session" : "sessions"} today, ${unsigned.length} still to sign.`,
-      sessions: sessions.map((s) => ({ patient_name: s.patient_name, one_line: s.note ? "Note drafted; knee improving, programme adjusted." : "No note written yet." })),
-      outstanding: unsigned.map((s) => `Sign the note for ${s.patient_name}.`),
-    };
-  },
-  memory({ memory, date }) {
-    const m = memory ?? {};
-    return {
-      summary: m.summary || "Right knee pain, improving with a strengthening programme.",
-      history: m.history?.length ? m.history : ["Right knee pain, worse after long walks"],
-      social: m.social ?? [],
-      goals: m.goals?.length ? m.goals : ["Walk 5 km without pain"],
-      precautions: m.precautions ?? [],
-      progress: [...(m.progress ?? []), { date, note: "Knee flexion 120 degrees; step-downs moved to a lower step; wall sit added." }],
-    };
-  },
-};
-
-const CANNED_SOURCES = { formats: "built-in stand-in", fake: "built-in stand-in", prompts: "built-in stand-in", problems: [] };
-
-async function tryImport(file) {
-  try {
-    return await import(new URL(`../../supabase/functions/physio/${file}`, import.meta.url).href);
-  } catch (err) {
-    // A missing file is expected in a partial checkout; anything else deserves a mention.
-    if (!["ERR_MODULE_NOT_FOUND", "ERR_UNKNOWN_FILE_EXTENSION"].includes(err?.code)) CANNED_SOURCES.problems.push(`${file}: ${String(err?.message ?? err).slice(0, 200)}`);
-    return null;
-  }
-}
-
-const realFormats = await tryImport("formats.ts");
-const realFake = await tryImport("fake.ts");
-const realPrompts = await tryImport("prompts.ts");
-
-const BUILTIN_FORMATS = Array.isArray(realFormats?.BUILTIN_FORMATS) && realFormats.BUILTIN_FORMATS.length ? realFormats.BUILTIN_FORMATS : FALLBACK_FORMATS;
-if (BUILTIN_FORMATS !== FALLBACK_FORMATS) CANNED_SOURCES.formats = "supabase/functions/physio/formats.ts";
-if (realFake) CANNED_SOURCES.fake = "supabase/functions/physio/fake.ts";
-if (realPrompts) CANNED_SOURCES.prompts = "supabase/functions/physio/prompts.ts";
-
-/** Which canned outputs come from fake.ts and which from the stand-in. Reported by /__state. */
-const CANNED_FROM = {};
-
-/** Call the first export of fake.ts that exists under one of `names`; fall back to the stand-in. */
-function canned(kind, names, args, check) {
-  for (const name of names) {
-    const fn = realFake?.[name];
-    if (typeof fn !== "function") continue;
-    try {
-      const out = fn(...args);
-      const value = isObject(out) && "value" in out && "provider" in out ? out.value : out;
-      if (check(value)) {
-        CANNED_FROM[kind] = `fake.ts ${name}()`;
-        return clone(value);
-      }
-      CANNED_SOURCES.problems.push(`fake.ts ${name}() returned an unexpected shape; the stand-in was used.`);
-    } catch (err) {
-      CANNED_SOURCES.problems.push(`fake.ts ${name}() threw: ${String(err?.message ?? err).slice(0, 160)}`);
-    }
-    if (CANNED_SOURCES.problems.length > 20) CANNED_SOURCES.problems.splice(0, CANNED_SOURCES.problems.length - 20);
-  }
-  CANNED_FROM[kind] ??= "stand-in";
-  return null;
-}
-
-const cannedOutput = {
-  transcript: (seq) => canned("transcript", ["fakeTranscript"], [seq], (v) => typeof v === "string") ?? fallback.transcript(seq),
-  note: (input) => canned("note", ["fakeNote", "fakeGenerateNote"], [input], (v) => isObject(v) && isObject(v.note) && Array.isArray(v.note.sections)) ?? fallback.note(input),
-  plan: (input) => canned("plan", ["fakePlan", "fakeGeneratePlan"], [input], (v) => isObject(v) && Array.isArray(v.goals) && Array.isArray(v.exercises)) ?? fallback.plan(input),
-  exercise: (input) => canned("exercise", ["fakeExercise", "fakeDescribeExercise"], [input], (v) => isObject(v) && typeof v.name === "string") ?? fallback.exercise(input),
-  document: (input) => canned("document", ["fakeDocument", "fakeGenerateDocument"], [input], (v) => isObject(v) && typeof v.title === "string" && typeof v.body === "string") ?? fallback.document(input),
-  assist: (input) => canned("assist", ["fakeAssist", "fakeAssistant"], [input], (v) => isObject(v) && Array.isArray(v.questions)) ?? fallback.assist(input),
-  daySummary: (input) => canned("day summary", ["fakeDaySummary", "fakeSummariseDay", "fakeDay"], [input], (v) => isObject(v) && typeof v.headline === "string") ?? fallback.daySummary(input),
-  memory: (input) => canned("memory", ["fakeMemory", "fakeUpdateMemory"], [input], (v) => isObject(v) && Array.isArray(v.progress)) ?? fallback.memory(input),
-};
-
-// ---------------------------------------------------------------- normalisers
-
-function validateSections(input) {
-  if (typeof realFormats?.validateSections === "function") {
-    try {
-      return realFormats.validateSections(input);
-    } catch (err) {
-      if (err?.status) throw new HttpError(err.status, err.code ?? "bad_request", err.message);
-      throw err;
-    }
-  }
-  if (!Array.isArray(input) || input.length < 1) throw bad("A note format needs at least one section.");
-  if (input.length > 14) throw bad("A note format can have at most 14 sections.");
-  const used = new Set();
-  return input.map((item, i) => {
-    const heading = text(typeof item === "string" ? item : isObject(item) ? item.heading : "", 200);
-    if (!heading) throw bad(`Section ${i + 1} needs a heading.`);
-    if (heading.length > 60) throw bad(`The heading of section ${i + 1} is too long. Keep it to 60 characters or fewer.`);
-    const guidance = isObject(item) && typeof item.guidance === "string" ? item.guidance.trim() : "";
-    if (guidance.length > 400) throw bad(`The guidance for "${heading}" is too long. Keep it to 400 characters or fewer.`);
-    const base = heading.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "section";
-    let key = base;
-    for (let k = 2; used.has(key); k++) key = `${base}_${k}`;
-    used.add(key);
-    return { key, heading, guidance };
-  });
-}
-
-function normaliseMemory(raw) {
-  const m = isObject(raw) ? raw : {};
-  return {
-    summary: text(m.summary, 2000),
-    history: textList(m.history),
-    social: textList(m.social),
-    goals: textList(m.goals),
-    precautions: textList(m.precautions),
-    progress: (Array.isArray(m.progress) ? m.progress : [])
-      .filter((p) => isObject(p) && text(p.note, 1000))
-      .map((p) => ({ date: isDate(p.date) ? p.date : utcDay(), note: text(p.note, 1000) }))
-      .slice(-60),
-  };
-}
-
-/** A note in stored form: one entry per section of the session's format, in the format's order. */
-function normaliseNote(raw, format) {
-  const given = new Map();
-  for (const s of Array.isArray(raw?.sections) ? raw.sections : []) {
-    if (isObject(s) && typeof s.key === "string") given.set(s.key, s);
-  }
-  return {
-    format_id: format.id,
-    sections: format.sections.map((s) => ({ key: s.key, heading: s.heading, lines: textList(given.get(s.key)?.lines, 80, 2000) })),
-  };
-}
-
-function nextId(prefix, used) {
-  let n = 1;
-  while (used.has(`${prefix}${n}`)) n++;
-  used.add(`${prefix}${n}`);
-  return `${prefix}${n}`;
-}
-
-/** A plan in stored form: every key present, ids on every goal, phase and exercise, nothing extra. */
-function normalisePlan(raw, isOwnVideo = () => true) {
-  const p = isObject(raw) ? raw : {};
-  const view = isObject(p.patient_view) ? p.patient_view : {};
-  const withIds = (items, prefix, keep, build) => {
-    const rows = (Array.isArray(items) ? items : []).filter((x) => isObject(x) && keep(x)).slice(0, 40);
+const standin = {
+  validateSections(input) {
+    if (!Array.isArray(input) || input.length < 1) throw bad("A note format needs at least one section.");
+    if (input.length > 14) throw bad("A note format can have at most 14 sections.");
     const used = new Set();
-    // Ids that came with the plan are kept (progress and videos hang off them); a missing or repeated id gets a new one.
-    const ids = rows.map((r) => {
-      const id = text(r.id, 40);
-      if (!id || used.has(id)) return "";
-      used.add(id);
-      return id;
+    return input.map((item, i) => {
+      const heading = line(typeof item === "string" ? item : isObject(item) ? item.heading : "", 200).replace(/\s+/g, " ");
+      if (!heading) throw bad(`Section ${i + 1} needs a heading.`);
+      if (heading.length > 60) throw bad(`The heading of section ${i + 1} is too long. Keep it to 60 characters or fewer.`);
+      const guidance = isObject(item) && typeof item.guidance === "string" ? item.guidance.trim() : "";
+      if (guidance.length > 400) throw bad(`The guidance for "${heading}" is too long. Keep it to 400 characters or fewer.`);
+      const base = heading.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "section";
+      let key = base;
+      for (let k = 2; used.has(key); k++) key = `${base}_${k}`;
+      used.add(key);
+      return { key, heading, guidance };
     });
-    return rows.map((r, i) => build(r, ids[i] || nextId(prefix, used)));
+  },
+  normaliseNote(raw, format) {
+    const given = new Map((Array.isArray(raw?.sections) ? raw.sections : []).filter((s) => isObject(s) && typeof s.key === "string").map((s) => [s.key, s]));
+    return { format_id: format?.id ?? "", sections: (format?.sections ?? []).map((s) => ({ key: s.key, heading: s.heading, lines: lines(given.get(s.key)?.lines, 80, 2000) })) };
+  },
+  isEmptyNote: (note) => !note || !Array.isArray(note.sections) || note.sections.every((s) => !s.lines?.length),
+  normaliseMemory(raw, previous) {
+    const m = isObject(raw) ? raw : {};
+    const out = {
+      summary: line(m.summary), history: lines(m.history, 8, 240), social: lines(m.social, 8, 240), goals: lines(m.goals, 8, 240), precautions: lines(m.precautions, 24, 240),
+      progress: (Array.isArray(m.progress) ? m.progress : []).filter((p) => isObject(p) && line(p.note, 300)).map((p) => ({ date: isDate(p.date) ? p.date : "", note: line(p.note, 300) })),
+    };
+    if (previous) out.progress = [...(previous.progress ?? []), ...out.progress];
+    out.progress = out.progress.slice(-10);
+    return out;
+  },
+  normalisePlan(raw, previous = null) {
+    const p = isObject(raw) ? raw : {};
+    const view = isObject(p.patient_view) ? p.patient_view : {};
+    const reserved = (list) => new Set((Array.isArray(list) ? list : []).map((x) => x?.id).filter(Boolean));
+    const withIds = (items, prefix, keep, build, taken) => {
+      const rows = (Array.isArray(items) ? items : []).filter((x) => isObject(x) && keep(x)).slice(0, 30);
+      const used = new Set();
+      const ids = rows.map((r) => {
+        const id = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(r.id ?? "") && !used.has(r.id) ? r.id : "";
+        if (id) used.add(id);
+        return id;
+      });
+      const all = new Set([...used, ...taken]);
+      const next = () => {
+        let n = 1;
+        while (all.has(`${prefix}${n}`)) n++;
+        all.add(`${prefix}${n}`);
+        return `${prefix}${n}`;
+      };
+      return rows.map((r, i) => build(r, ids[i] || next()));
+    };
+    const phases = withIds(p.phases, "p", (x) => line(x.name), (x, id) => ({ id, name: line(x.name, 100), weeks: line(x.weeks, 30), focus: line(x.focus, 400), treatments: lines(x.treatments, 12, 400), progress_when: lines(x.progress_when, 12, 400) }), reserved(previous?.phases));
+    return {
+      diagnosis: line(p.diagnosis, 300),
+      goals: withIds(p.goals, "g", (x) => line(x.text), (x, id) => ({ id, text: line(x.text, 300), measure: line(x.measure, 240), target_weeks: wholeOrNull(x.target_weeks), status: ["active", "met", "dropped"].includes(x.status) ? x.status : "active" }), reserved(previous?.goals)),
+      phases,
+      current_phase: phases.some((ph) => ph.id === p.current_phase) ? p.current_phase : (phases[0]?.id ?? ""),
+      frequency: line(p.frequency, 200),
+      exit_criteria: lines(p.exit_criteria, 12, 400),
+      exercises: withIds(p.exercises, "e", (x) => line(x.name), (x, id) => ({
+        id, name: line(x.name, 120), sets: wholeOrNull(x.sets), reps: line(x.reps, 40), hold_seconds: wholeOrNull(x.hold_seconds), frequency: line(x.frequency, 120),
+        instructions: lines(x.instructions, 12, 400), cautions: line(x.cautions, 400), video_id: typeof x.video_id === "string" && x.video_id ? x.video_id : null,
+      }), reserved(previous?.exercises)),
+      patient_view: { headline: line(view.headline, 240), what_is_going_on: line(view.what_is_going_on, 1200), what_we_are_doing: lines(view.what_we_are_doing, 12, 400), what_you_do: lines(view.what_you_do, 12, 400), contact_us_if: lines(view.contact_us_if, 12, 400) },
+      needs_review: lines(p.needs_review, 30, 400),
+    };
+  },
+  fakeTranscript: (seq) => ["How has the knee been since the last session? Better on the stairs, but it still aches after a long walk.", "Knee flexion is 120 degrees today, up from 110. Extension is full.", "Keep the sit to stands going, three sets of ten, twice a day, and come back in two weeks."][Math.abs(Math.trunc(Number(seq) || 0)) % 3],
+  fakeNote: ({ format }) => ({
+    note: { format_id: format.id, sections: format.sections.map((s) => ({ key: s.key, heading: s.heading, lines: [`Canned line for "${s.heading}". [?]`] })) },
+    needs_review: ["This is canned text from the mock's stand-in. Check everything."],
+    visit_summary: "We checked your knee, which is bending further than last time, and adjusted your exercises.",
+  }),
+  fakePlan: () => ({
+    diagnosis: "", goals: [{ id: "g1", text: "Walk for 30 minutes without stopping", measure: "", target_weeks: null, status: "active" }],
+    phases: [{ id: "p1", name: "Settle pain and swelling", weeks: "", focus: "Get the knee bending freely.", treatments: [], progress_when: [] }, { id: "p2", name: "Build strength", weeks: "", focus: "Strengthen the thigh.", treatments: [], progress_when: [] }],
+    current_phase: "p1", frequency: "Every 2 weeks", exit_criteria: [],
+    exercises: [{ id: "e1", name: "Sit to stand", sets: 3, reps: "10", hold_seconds: null, frequency: "Twice a day", instructions: ["Sit towards the front of a firm chair.", "Stand up without using your hands.", "Sit back down slowly."], cautions: "Stop if you feel sharp pain in the knee.", video_id: null }],
+    patient_view: { headline: "Your knee is moving better and getting stronger.", what_is_going_on: "Your knee is sore on stairs because the thigh muscles are weak.", what_we_are_doing: ["Hands-on treatment", "Building up your exercises"], what_you_do: ["Sit to stand: 3 sets of 10, twice a day"], contact_us_if: ["Your knee becomes hot or very swollen"] },
+    needs_review: [],
+  }),
+  fakeExercise: ({ name }) => ({ id: "e1", name, sets: 3, reps: "10", hold_seconds: null, frequency: "Twice a day", instructions: ["Move slowly and with control through the movement.", "Return slowly to the start, then repeat."], cautions: "Stop if you feel sharp pain or pins and needles.", video_id: null }),
+  fakeDocument: ({ type, instructions, patient, practitioner_name, clinic_name, date }) => ({
+    title: { referral_letter: "Referral letter", imaging_request: "Imaging request", surgeon_letter: "Letter to surgeon", gp_letter: "Letter to GP" }[type] ?? "Letter",
+    body: [date, "Dear colleague,", `Re: ${patient.name}`, `I am writing about ${patient.name}, who is attending ${clinic_name} for physiotherapy.`, instructions ? `As requested: ${instructions}` : "", `Yours sincerely,\n${practitioner_name}\nPhysiotherapist\n${clinic_name}`].filter(Boolean).join("\n\n"),
+  }),
+  fakeAssist: () => ({ questions: ["Any pins and needles or numbness?", "Does the knee give way or lock?"], gaps: ["Plan not covered yet"], goals: [] }),
+  fakeDaySummary: ({ sessions }) => ({
+    headline: `${sessions.length} ${sessions.length === 1 ? "session" : "sessions"} today, ${sessions.filter((s) => s.status !== "signed").length} still to sign.`,
+    sessions: sessions.map((s) => ({ patient_name: s.patient_name, one_line: s.note ? "Note written." : "No note written yet." })),
+    outstanding: sessions.filter((s) => s.status !== "signed").map((s) => `${s.patient_name}: sign the note`),
+  }),
+  fakeMemory: ({ memory, date }) => ({ ...(memory ?? {}), summary: memory?.summary || "Knee pain easing on a home strengthening programme.", progress: [{ date, note: "Pain easing, knee bend improving. Home programme progressed." }] }),
+};
+
+/** The real export when there is one and it works, otherwise the stand-in. Which one answered is kept for /__state. */
+const USED = {};
+function real(module, name) {
+  const fn = module?.[name];
+  return (...args) => {
+    if (typeof fn === "function") {
+      try {
+        USED[name] = "real";
+        return fn(...args);
+      } catch (err) {
+        if (err?.status) throw new HttpError(err.status, err.code ?? "bad_request", err.message); // a validation answer, not a failure
+        if (SOURCES.problems.length < 20) SOURCES.problems.push(`${name}() threw: ${String(err?.message ?? err).slice(0, 160)}`);
+      }
+    }
+    USED[name] = "stand-in";
+    return standin[name](...args);
   };
-  const whole = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.max(0, Math.round(Number(v))) : null);
-  const phases = withIds(p.phases, "p", (x) => text(x.name), (x, id) => ({
-    id, name: text(x.name, 120), weeks: text(x.weeks, 40), focus: text(x.focus), treatments: textList(x.treatments), progress_when: textList(x.progress_when),
-  }));
-  return {
-    diagnosis: text(p.diagnosis),
-    goals: withIds(p.goals, "g", (x) => text(x.text), (x, id) => ({
-      id, text: text(x.text), measure: text(x.measure), target_weeks: whole(x.target_weeks), status: ["active", "met", "dropped"].includes(x.status) ? x.status : "active",
-    })),
-    phases,
-    current_phase: phases.some((ph) => ph.id === p.current_phase) ? p.current_phase : (phases[0]?.id ?? ""),
-    frequency: text(p.frequency),
-    exit_criteria: textList(p.exit_criteria),
-    exercises: withIds(p.exercises, "e", (x) => text(x.name), (x, id) => ({
-      id, name: text(x.name, 120), sets: whole(x.sets), reps: text(x.reps, 40), hold_seconds: whole(x.hold_seconds), frequency: text(x.frequency, 120),
-      instructions: textList(x.instructions), cautions: text(x.cautions), video_id: typeof x.video_id === "string" && isOwnVideo(x.video_id) ? x.video_id : null,
-    })),
-    patient_view: {
-      headline: text(view.headline), what_is_going_on: text(view.what_is_going_on, 2000), what_we_are_doing: textList(view.what_we_are_doing),
-      what_you_do: textList(view.what_you_do), contact_us_if: textList(view.contact_us_if),
-    },
-    needs_review: textList(p.needs_review),
-  };
+}
+
+const validateSections = real(realFormats, "validateSections");
+const normaliseNote = real(realPrompts, "normaliseNote");
+const isEmptyNote = real(realPrompts, "isEmptyNote");
+const normaliseMemory = real(realPrompts, "normaliseMemory");
+const normalisePlan = real(realPrompts, "normalisePlan");
+const fake = Object.fromEntries(["fakeTranscript", "fakeNote", "fakePlan", "fakeExercise", "fakeDocument", "fakeAssist", "fakeDaySummary", "fakeMemory"].map((n) => [n, real(realFake, n)]));
+const FAKE_MODEL = typeof realFake?.FAKE_MODEL === "string" ? realFake.FAKE_MODEL : "fake";
+
+const isEmptyPlan = (plan) => !isObject(plan) || Object.keys(plan).length === 0;
+function exerciseIds(plan) {
+  const ids = new Set();
+  for (const e of Array.isArray(plan?.exercises) ? plan.exercises : []) if (e && typeof e.id === "string" && e.id) ids.add(e.id);
+  return ids;
 }
 
 // ---------------------------------------------------------------- the server
@@ -482,7 +352,7 @@ function newState() {
     calls: [],                 // the last 500 requests: { at, method, path, route, status, ms }
     callCounts: new Map(),     // "METHOD /pattern" -> how many times it was called
     chunks: [],                // the last 200 transcribe uploads, as inspected
-    authAttempts: [],          // timestamps of sign-ups and sign-ins, for the optional auth rate limit
+    authAttempts: [],          // times of sign-ups and sign-ins, for the optional auth rate limit
     hooks: { latency: [], fail: [] },
   };
 }
@@ -490,13 +360,13 @@ function newState() {
 /**
  * Start the mock.
  * @param {object} [options]
- * @param {number} [options.port] 0 picks a free port
- * @param {string|false} [options.staticDir] folder served for every non-API GET; false serves none
- * @param {string[]} [options.faults] deliberate bugs to switch on (see FAULTS)
- * @param {number} [options.failDelayMs] pause before a wrong code or password is refused (400, as the backend)
+ * @param {number} [options.port] 0 (the default) picks a free port
+ * @param {string|false} [options.staticDir] folder served for every non-API GET (default: the repository's public/); false serves none
+ * @param {string[]} [options.faults] deliberate bugs to switch on (see FAULTS); default from PHYSIO_MOCK_FAULTS
+ * @param {number} [options.failDelayMs] pause before a wrong code, password or admin token is refused (400, as the backend)
  * @param {number} [options.tokenTtlSeconds] lifetime of an access token (3600)
- * @param {{ audioSeconds: number, generations: number }} [options.caps] daily caps per practitioner
- * @param {{ max: number, windowSeconds: number }|null} [options.authLimit] refuse sign-ups and sign-ins beyond this rate with 429
+ * @param {{ audioSeconds?: number, generations?: number }|null} [options.caps] count usage and answer 429 `daily_limit` past these (off by default, as in fake mode)
+ * @param {{ max: number, windowSeconds: number }|null} [options.authLimit] answer 429 to sign-ups and sign-ins beyond this rate (off by default)
  * @returns {Promise<{ url: string, apiBase: string, port: number, state: object, close: () => Promise<void> }>}
  */
 export async function startMock(options = {}) {
@@ -508,7 +378,7 @@ export async function startMock(options = {}) {
     selftestToken: options.selftestToken ?? MOCK_SELFTEST_TOKEN,
     failDelayMs: options.failDelayMs ?? 400,
     tokenTtlSeconds: options.tokenTtlSeconds ?? 3600,
-    caps: { audioSeconds: 8 * 3600, generations: 400, ...(options.caps ?? {}) },
+    caps: options.caps ?? null,
     authLimit: options.authLimit ?? null,
     faults: new Set(options.faults ?? (process.env.PHYSIO_MOCK_FAULTS ?? "").split(",").map((s) => s.trim()).filter(Boolean)),
     inject: options.inject !== false,
@@ -518,37 +388,51 @@ export async function startMock(options = {}) {
   const state = newState();
   const securityHeaders = await readSecurityHeaders();
 
-  // ---- small helpers over the state
+  // ---- helpers over the state
 
   const audit = (who, action, entity, entityId) => {
     state.audit.push({ at: nowIso(), clinic_id: who?.clinic_id ?? null, practitioner_id: who?.id ?? null, action, entity, entity_id: entityId ?? null });
     if (state.audit.length > 2000) state.audit.splice(0, 1000);
   };
 
-  /** A row of this clinic, or 404. A row of another clinic is also a 404: never confirm it exists. */
-  const need = (map, id, who, what) => {
-    const row = typeof id === "string" && UUID_RE.test(id) ? map.get(id.toLowerCase()) : null;
-    if (!row || (row.clinic_id !== who.clinic_id && !fault("tenancy"))) throw new HttpError(404, "not_found", `That ${what} does not exist. It may have been deleted.`);
+  /** A row of the caller's clinic, or 404. A row of another clinic looks exactly like one that does not exist. */
+  const load = (map, what, clinicId, id) => {
+    const row = isUuid(id) ? map.get(id.toLowerCase()) : null;
+    if (!row || (row.clinic_id !== clinicId && !fault("tenancy"))) throw notFound(what);
     return row;
   };
-  const notSigned = (session) => {
-    if (session.status === "signed" && !fault("signed")) throw new HttpError(409, "already_signed", "This note is signed and can no longer be changed.");
+  const loadPatient = (who, id) => load(state.patients, "patient", who.clinic_id, id);
+  const loadSession = (who, id) => load(state.sessions, "session", who.clinic_id, id);
+  const loadDocument = (who, id) => load(state.documents, "document", who.clinic_id, id);
+  const loadVideo = (who, id) => load(state.videos, "video", who.clinic_id, id);
+  const loadFormat = (who, id) => load(state.formats, "note format", who.clinic_id, id);
+  const unsigned = (session) => {
+    if (session.status === "signed" && !fault("signed")) throw alreadySigned();
+    return session;
+  };
+  const touchPatient = (id) => {
+    const p = state.patients.get(id);
+    if (p) p.updated_at = nowIso();
   };
 
-  function useGeneration(who) {
+  // Usage is not counted in fake mode, and the mock is always in fake mode. `caps` turns
+  // counting on, to stage what a practitioner of a paying clinic meets at the daily cap.
+  const usageOf = (who) => {
     const key = `${who.id}|${utcDay()}`;
-    const row = state.usage.get(key) ?? { audio_seconds: 0, generations: 0 };
-    row.generations += 1;
-    state.usage.set(key, row);
-    if (row.generations > config.caps.generations) throw new HttpError(429, "daily_limit", "You have reached today's limit for drafting (400 a day). It resets at midnight UTC.");
+    if (!state.usage.has(key)) state.usage.set(key, { audio_seconds: 0, generations: 0 });
+    return state.usage.get(key);
+  };
+  function countGeneration(who) {
+    if (!config.caps) return;
+    if (++usageOf(who).generations > (config.caps.generations ?? 400)) throw new HttpError(429, "daily_limit", "You have reached today's limit for drafting (400 a day). It resets at midnight UTC.");
   }
-  function useAudio(who, seconds) {
-    const key = `${who.id}|${utcDay()}`;
-    const row = state.usage.get(key) ?? { audio_seconds: 0, generations: 0 };
-    if (row.audio_seconds >= config.caps.audioSeconds) throw new HttpError(429, "daily_limit", "You have reached today's limit for recorded audio (8 hours). It resets at midnight UTC.");
+  function countAudio(who, seconds) {
+    if (!config.caps) return;
+    const row = usageOf(who);
+    if (row.audio_seconds >= (config.caps.audioSeconds ?? 8 * 3600)) throw new HttpError(429, "daily_limit", "You have reached today's limit for recorded audio (8 hours). It resets at midnight UTC.");
     row.audio_seconds += seconds;
-    state.usage.set(key, row);
   }
+  /** Supabase Auth allows about 30 sign-ups plus sign-ins per five minutes from the backend's address. */
   function authAttempt() {
     if (!config.authLimit) return;
     const since = Date.now() - config.authLimit.windowSeconds * 1000;
@@ -560,167 +444,209 @@ export async function startMock(options = {}) {
     state.authAttempts.push(Date.now());
   }
 
-  const formatOf = (who, id) => {
+  const formatShape = (row) => ({ id: row.id, name: row.name, builtin: false, sections: clone(row.sections) });
+  /** A built-in id, or the id of one of this clinic's formats. Returns the snapshot stored on the session. */
+  function resolveFormat(who, formatId) {
+    const id = typeof formatId === "string" ? formatId.trim() : "";
+    if (!id) throw bad("Choose a note format.");
     const builtin = BUILTIN_FORMATS.find((f) => f.id === id);
     if (builtin) return clone({ id: builtin.id, name: builtin.name, builtin: true, sections: builtin.sections });
-    const row = typeof id === "string" && UUID_RE.test(id) ? state.formats.get(id.toLowerCase()) : null;
-    if (!row || (row.clinic_id !== who.clinic_id && !fault("tenancy"))) throw bad("Choose a note format from the list.");
-    return formatAnswer(row);
-  };
-  const formatAnswer = (row) => ({ id: row.id, name: row.name, builtin: false, sections: clone(row.sections) });
+    const row = isUuid(id) ? state.formats.get(id.toLowerCase()) : null;
+    if (!row || (row.clinic_id !== who.clinic_id && !fault("tenancy"))) throw bad("That note format does not exist. Choose another.");
+    return formatShape(row);
+  }
 
   const practitionerAnswer = (p) => {
     const clinic = state.clinics.get(p.clinic_id);
     return { id: p.id, name: p.name, email: p.email, role: p.role, clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null } };
   };
-  function newSession(practitioner) {
-    const access = `mock-at-${token()}`;
-    const refresh = `mock-rt-${token()}`;
+  function newTokens(practitioner) {
+    const access = `mock-at-${randomToken()}`;
+    const refresh = `mock-rt-${randomToken()}`;
     const expires_at = Math.floor(Date.now() / 1000) + config.tokenTtlSeconds;
     state.tokens.set(access, { practitioner_id: practitioner.id, expires_at });
     state.refreshTokens.set(refresh, practitioner.id);
     return { access_token: access, refresh_token: refresh, expires_at };
-  }
-  function createAccount({ name, email, password, clinic, role }) {
-    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso() };
-    state.practitioners.set(p.id, p);
-    return p;
   }
   function createClinic(name, isTest) {
     const clinic = { id: randomUUID(), name, join_code: joinCode(), is_test: isTest, created_at: nowIso() };
     state.clinics.set(clinic.id, clinic);
     return clinic;
   }
-  function deleteSession(id) {
+  function createAccount({ name, email, password, clinic, role }) {
+    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso() };
+    state.practitioners.set(p.id, p);
+    return p;
+  }
+  function removeSession(id) {
     state.sessions.delete(id);
     for (const d of state.documents.values()) if (d.session_id === id) d.session_id = null;
   }
-  function deletePatient(id) {
+  function removePatient(id) {
     state.patients.delete(id);
     state.plans.delete(id);
-    for (const s of [...state.sessions.values()]) if (s.patient_id === id) deleteSession(s.id);
+    for (const s of [...state.sessions.values()]) if (s.patient_id === id) removeSession(s.id);
     for (const d of [...state.documents.values()]) if (d.patient_id === id) state.documents.delete(d.id);
     for (const v of [...state.videos.values()]) if (v.patient_id === id) state.videos.delete(v.id);
     for (const [k, p] of [...state.progress]) if (p.patient_id === id) state.progress.delete(k);
   }
-  function deleteClinic(id) {
-    for (const p of [...state.patients.values()]) if (p.clinic_id === id) deletePatient(p.id);
+  function removeClinic(id) {
+    for (const p of [...state.patients.values()]) if (p.clinic_id === id) removePatient(p.id);
     for (const f of [...state.formats.values()]) if (f.clinic_id === id) state.formats.delete(f.id);
     for (const p of [...state.practitioners.values()]) {
       if (p.clinic_id !== id) continue;
       state.practitioners.delete(p.id);
       for (const [t, v] of [...state.tokens]) if (v.practitioner_id === p.id) state.tokens.delete(t);
       for (const [t, v] of [...state.refreshTokens]) if (v === p.id) state.refreshTokens.delete(t);
+      for (const k of [...state.usage.keys()]) if (k.startsWith(p.id)) state.usage.delete(k);
+      for (const k of [...state.daySummaries.keys()]) if (k.startsWith(p.id)) state.daySummaries.delete(k);
     }
     state.clinics.delete(id);
   }
 
-  // ---- answer shapes
+  // ---- answer shapes (the same keys as index.ts)
 
-  const patientAnswer = (p) => ({
+  const patientShape = (p) => ({
     id: p.id, name: p.name, dob: p.dob, sex: p.sex, phone: p.phone, email: p.email, condition: p.condition,
     memory: normaliseMemory(p.memory), share_token: p.share_token, archived: Boolean(p.archived_at), created_at: p.created_at,
   });
+  function ageOf(dob) {
+    if (!isDate(dob)) return null;
+    const born = new Date(`${dob}T00:00:00Z`);
+    const now = new Date();
+    let years = now.getUTCFullYear() - born.getUTCFullYear();
+    if (now.getUTCMonth() < born.getUTCMonth() || (now.getUTCMonth() === born.getUTCMonth() && now.getUTCDate() < born.getUTCDate())) years--;
+    return years >= 0 && years < 130 ? String(years) : null;
+  }
+  const briefOf = (p) => ({ name: p.name, age: ageOf(p.dob), sex: p.sex, condition: p.condition, memory: normaliseMemory(p.memory) });
   const sessionsOf = (patientId) => [...state.sessions.values()].filter((s) => s.patient_id === patientId);
   const newestFirst = (a, b) => b.session_date.localeCompare(a.session_date) || b.created_at.localeCompare(a.created_at);
+  const oldestCreated = (a, b) => a.created_at.localeCompare(b.created_at);
 
-  const sessionSummary = (s) => ({
+  const summaryShape = (s) => ({
     id: s.id, patient: { id: s.patient_id, name: state.patients.get(s.patient_id)?.name ?? "" }, mode: s.mode, format_id: s.format_id,
-    format_name: s.format.name, status: s.status, session_date: s.session_date, duration_seconds: s.duration_seconds,
-    needs_review_count: s.needs_review.length, visit_summary: s.visit_summary ?? "", created_at: s.created_at,
+    format_name: typeof s.format?.name === "string" ? s.format.name : "", status: s.status, session_date: s.session_date,
+    duration_seconds: Number(s.duration_seconds ?? 0), needs_review_count: s.needs_review.length, visit_summary: s.visit_summary ?? "", created_at: s.created_at,
   });
   const segmentsOf = (s) => [...s.segments.values()].sort((a, b) => a.seq - b.seq);
-  const sessionDetail = (s) => ({
-    ...sessionSummary(s),
+  const transcriptOf = (s) => segmentsOf(s).map((g) => String(g.text ?? "").trim()).filter(Boolean).join("\n");
+  const sessionAnswer = (s) => ({
+    ...summaryShape(s),
     practitioner: { id: s.practitioner_id, name: state.practitioners.get(s.practitioner_id)?.name ?? "" },
     format: clone(s.format), consent: clone(s.consent),
-    segments: segmentsOf(s).map((g) => ({ seq: g.seq, start_ms: g.start_ms, dur_ms: g.dur_ms, text: g.text })),
+    segments: segmentsOf(s).map((g) => ({ seq: g.seq, start_ms: g.start_ms, dur_ms: g.dur_ms, text: g.text ?? "" })),
     note: clone(s.note), needs_review: [...s.needs_review], assistant: clone(s.assistant),
-    llm_provider: s.llm_provider ?? "", stt_provider: s.stt_provider ?? "", signed_at: s.signed_at,
+    llm_provider: s.llm_provider ?? "", llm_model: s.llm_model ?? "", stt_provider: s.stt_provider ?? "", signed_at: s.signed_at,
   });
-  const transcriptOf = (s) => segmentsOf(s).map((g) => g.text).filter(Boolean).join("\n");
+  const notedSessions = (patientId, limit) => sessionsOf(patientId).filter((s) => isObject(s.note)).sort(newestFirst).slice(0, limit).reverse();
 
-  const planAnswer = (patientId) => {
-    const row = state.plans.get(patientId);
-    return { plan: row ? clone(row.plan) : null, published: Boolean(row?.published), published_at: row?.published_at ?? null };
-  };
+  const planRow = (patient) => state.plans.get(patient.id) ?? null;
+  const planAnswer = (row) => ({
+    plan: row && !isEmptyPlan(row.plan) ? clone(row.plan) : null,
+    published: row?.published === true,
+    published_at: row?.published === true ? (row.published_at ?? null) : null,
+    // Not in SPEC section 4; the backend adds it so the plan screen can spot an unpublished edit.
+    plan_updated_at: row && !isEmptyPlan(row.plan) ? (row.updated_at ?? null) : null,
+  });
+  function savePlan(patient, plan, who) {
+    // Only the draft is written, so what is published stays exactly as it was.
+    for (const e of plan.exercises ?? []) if (e.video_id && state.videos.get(e.video_id)?.patient_id !== patient.id) e.video_id = null;
+    const row = planRow(patient) ?? { patient_id: patient.id, clinic_id: patient.clinic_id, plan: {}, published: false, published_plan: null, published_at: null };
+    Object.assign(row, { plan, updated_by: who.id, updated_at: nowIso() });
+    state.plans.set(patient.id, row);
+    return row;
+  }
+  /** The plan the practitioner published, or null. Nothing else about the patient may reach the portal. */
+  function publishedPlan(patient) {
+    const row = planRow(patient);
+    if (!row || row.published !== true) return null;
+    const plan = fault("publish") ? row.plan : row.published_plan; // the fault shows the working draft
+    return isEmptyPlan(plan) ? null : plan;
+  }
+
   const videoUrl = (v, origin) => `${origin}/__storage/video/${v.id}?token=${v.play_token}`;
-  const videoAnswer = (v, origin) => ({ id: v.id, exercise_id: v.exercise_id, title: v.title, uploaded_by: v.uploaded_by, url: videoUrl(v, origin), created_at: v.created_at });
-  const readyVideos = (patientId) => [...state.videos.values()].filter((v) => v.patient_id === patientId && v.status === "ready").sort((a, b) => a.created_at.localeCompare(b.created_at));
-  const progressOf = (patientId, days) => {
-    const from = addDays(utcDay(), -(days - 1));
-    return [...state.progress.values()].filter((p) => p.patient_id === patientId && p.day >= from).sort((a, b) => b.day.localeCompare(a.day) || a.exercise_id.localeCompare(b.exercise_id));
-  };
-  const documentAnswer = (d) => ({ id: d.id, patient_id: d.patient_id, session_id: d.session_id, type: d.type, title: d.title, body: d.body, created_at: d.created_at, updated_at: d.updated_at });
-  const briefOf = (p) => ({ name: p.name, age: p.dob ? String(Math.max(0, Math.floor((Date.now() - Date.parse(p.dob)) / 31557600000))) : null, sex: p.sex, condition: p.condition, memory: normaliseMemory(p.memory) });
+  const videoShape = (v, origin) => ({ id: v.id, exercise_id: v.exercise_id, title: v.title ?? "", uploaded_by: v.uploaded_by, url: videoUrl(v, origin), created_at: v.created_at });
+  const readyVideos = (patientId) => [...state.videos.values()].filter((v) => v.patient_id === patientId && v.status === "ready").sort(oldestCreated);
+  const progressSince = (patientId, from) => [...state.progress.values()].filter((g) => g.patient_id === patientId && g.day >= from).sort((a, b) => b.day.localeCompare(a.day) || a.exercise_id.localeCompare(b.exercise_id));
+  const documentShape = (d) => ({
+    id: d.id, patient_id: d.patient_id, patient: { id: d.patient_id, name: state.patients.get(d.patient_id)?.name ?? "" }, session_id: d.session_id ?? null,
+    type: d.type, title: d.title ?? "", body: d.body ?? "", created_at: d.created_at, updated_at: d.updated_at,
+  });
 
-  function patientFields(body, { creating }) {
+  function patientFields(body, creating) {
     const out = {};
-    if (creating || "name" in body) {
-      const name = typeof body.name === "string" ? body.name.replace(/\s+/g, " ").trim() : "";
-      if (!name) throw bad("Enter the patient's name.");
-      if (name.length > 120) throw bad("That name is too long. Use 120 characters or fewer.");
-      out.name = name;
-    }
-    if ("dob" in body) {
+    if (creating || body.name !== undefined) out.name = reqText(body, "name", 120, "The patient's name");
+    if (body.dob !== undefined) {
       if (body.dob === null || body.dob === "") out.dob = null;
-      else if (!isDate(body.dob) || body.dob > addDays(utcDay(), 1) || body.dob < "1900-01-01") throw bad("Enter the date of birth as YYYY-MM-DD.");
+      else if (!isDate(body.dob) || body.dob < "1900-01-01" || body.dob > dayOffset(1)) throw bad("Enter the date of birth as YYYY-MM-DD.");
       else out.dob = body.dob;
     }
-    if ("sex" in body) out.sex = optional(body.sex, 40, "Sex");
-    if ("phone" in body) out.phone = optional(body.phone, 40, "The phone number");
-    if ("email" in body) {
-      out.email = optional(body.email, 254, "The email address");
-      if (out.email && !EMAIL_RE.test(out.email)) throw bad("Enter a valid email address for the patient, or leave it empty.");
+    const sex = optText(body, "sex", 30, "Sex");
+    if (sex !== undefined) out.sex = sex;
+    const phone = optText(body, "phone", 40, "The phone number");
+    if (phone !== undefined) out.phone = phone;
+    const email = optText(body, "email", 254, "The email address");
+    if (email !== undefined) {
+      if (email !== null && !EMAIL_RE.test(email)) throw bad("Enter a valid email address for the patient, or leave it empty.");
+      out.email = email === null ? null : email.toLowerCase();
     }
-    if ("condition" in body) out.condition = optional(body.condition, 300, "The condition");
+    const condition = optText(body, "condition", 300, "The condition");
+    if (condition !== undefined) out.condition = condition;
     return out;
   }
 
-  function videoRequest(body, patient, uploadedBy, origin) {
-    const exerciseId = text(body.exercise_id, 80);
-    if (!exerciseId) throw bad("Say which exercise this video is for.");
-    const type = typeof body.content_type === "string" ? body.content_type.split(";")[0].trim().toLowerCase() : "";
-    if (!VIDEO_TYPES[type]) throw bad("Videos must be MP4, MOV or WebM files.");
+  /** Shared by the practitioner route and the portal route. `allowed` is the set of exercise ids a video may attach to. */
+  function createVideoSlot(patient, body, by, allowed, origin) {
+    const exerciseId = reqText(body, "exercise_id", 80, "The exercise");
+    if (!allowed.has(exerciseId)) throw bad(by === "patient" ? "That exercise is not in your programme." : "That exercise is not in the saved plan. Save the plan, then add the video.");
+    const title = optText(body, "title", 120, "The title") ?? "";
+    const contentType = typeof body.content_type === "string" ? body.content_type.trim().toLowerCase().split(";")[0].trim() : "";
+    const ext = VIDEO_EXTENSIONS[contentType];
+    if (!ext) throw bad("Videos must be MP4, MOV or WebM files.");
     const size = Number(body.size_bytes);
-    if (!Number.isFinite(size) || size <= 0) throw bad("The video file is empty.");
-    if (size > MAX_VIDEO_BYTES) throw new HttpError(413, "too_large", "That video is larger than 40 MB. Record a shorter one or lower the quality.");
+    if (!Number.isInteger(size) || size < 1) throw bad("size_bytes must be the size of the file in bytes.");
+    if (size > MAX_VIDEO_BYTES) throw new HttpError(413, "too_large", "That video is larger than 40 MB. Film a shorter clip, or lower the camera quality, and try again.");
     const existing = [...state.videos.values()].filter((v) => v.patient_id === patient.id);
-    if (existing.length >= MAX_VIDEOS_PER_PATIENT) throw new HttpError(409, "video_limit", "This patient already has 12 videos. Delete one before adding another.");
-    if (uploadedBy === "patient" && existing.filter((v) => v.uploaded_by === "patient").length >= MAX_PORTAL_VIDEOS) {
-      throw new HttpError(409, "video_limit", "You have already sent 6 videos. Ask your physiotherapist to remove one before adding another.");
+    if (existing.length >= MAX_VIDEOS_PER_PATIENT) throw new HttpError(409, "video_limit", `There are already ${MAX_VIDEOS_PER_PATIENT} videos for this programme. Delete one to add another.`);
+    if (by === "patient" && existing.filter((v) => v.uploaded_by === "patient").length >= MAX_PORTAL_VIDEOS) {
+      throw new HttpError(409, "video_limit", `You have already sent ${MAX_PORTAL_VIDEOS} videos. Ask your physiotherapist to remove one first.`);
     }
     const id = randomUUID();
     const v = {
-      id, clinic_id: patient.clinic_id, patient_id: patient.id, exercise_id: exerciseId, title: text(body.title, 120), content_type: type, size_bytes: size,
-      storage_path: `${patient.clinic_id}/${patient.id}/${id}.${VIDEO_TYPES[type]}`, uploaded_by: uploadedBy, status: "pending", created_at: nowIso(),
-      upload_token: token(), play_token: token(), uploaded: false, bytes: null,
+      id, clinic_id: patient.clinic_id, patient_id: patient.id, exercise_id: exerciseId, title, content_type: contentType, size_bytes: size,
+      storage_path: `${patient.clinic_id}/${patient.id}/${id}.${ext}`, uploaded_by: by, status: "pending", created_at: nowIso(),
+      upload_token: randomToken(), play_token: randomToken(), uploaded: false, bytes: null,
     };
     state.videos.set(id, v);
     return { video: { id }, upload: { url: `${origin}/__storage/upload/${id}?token=${v.upload_token}` } };
   }
-  function markReady(v) {
+  /** Marks a video `ready` once its file has arrived. Safe to call twice. */
+  function markVideoReady(v) {
+    if (v.status === "ready") return v;
     if (!v.uploaded) throw bad("The video file has not arrived yet. Send the file to the upload address first.");
     v.status = "ready";
+    return v;
   }
 
-  function portalPatient(shareToken) {
-    const patient = typeof shareToken === "string" && shareToken.length >= 8 ? [...state.patients.values()].find((p) => p.share_token && sameText(p.share_token, shareToken)) : null;
-    if (!patient) throw new HttpError(404, "link_not_found", "This link no longer works. Ask your physiotherapist for a new one.");
+  async function portalPatient(token) {
+    const missing = () => new HttpError(404, "link_not_found", "This link is no longer active. Ask your physiotherapist for a new one.");
+    if (typeof token !== "string" || !SHARE_TOKEN_RE.test(token)) throw missing();
+    const patient = [...state.patients.values()].find((p) => p.share_token && sameText(p.share_token, token));
+    if (!patient) {
+      await sleep(Math.min(250, config.failDelayMs));
+      throw missing();
+    }
     return patient;
-  }
-  function publishedPlan(patient) {
-    const row = state.plans.get(patient.id);
-    if (!row?.published) return null;
-    return fault("publish") ? row.plan : row.published_plan;
   }
 
   // ---- routes
 
   const routes = [];
-  const route = (method, pattern, auth, handler, opts = {}) => routes.push({ method, pattern, parts: pattern.split("/").filter(Boolean), auth, handler, key: `${method} ${pattern}`, ...opts });
+  const route = (method, pattern, auth, handler, extra = {}) => routes.push({ method, pattern, parts: pattern.split("/").filter(Boolean), auth, handler, key: `${method} ${pattern}`, ...extra });
 
   route("GET", "/health", "public", () => ({ ok: true, version: "mock", speech_provider: "soniox", writing_provider: "anthropic", mock: true }));
+
+  // -- accounts (the same checks, in the same order, as auth.ts)
 
   route("POST", "/auth/signup", "public", async (c) => {
     const body = c.json();
@@ -732,31 +658,32 @@ export async function startMock(options = {}) {
     const password = typeof body.password === "string" ? body.password : "";
     if (password.length < 10) throw bad("Use a password of at least 10 characters.");
     if (password.length > 72) throw bad("Use a password of 72 characters or fewer.");
-    const invite = typeof body.invite_code === "string" ? body.invite_code.trim() : "";
+    const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
     const join = normaliseJoinCode(body.join_code);
     if (!invite && !join) throw bad("Enter an invite code to start a clinic, or a join code to join one.");
     if (invite && join) throw bad("Enter an invite code or a join code, not both.");
     let clinic = null;
+    let clinicName = "";
     if (join) {
       clinic = [...state.clinics.values()].find((cl) => sameText(cl.join_code, join)) ?? null;
       if (!clinic) {
-        await sleep(config.failDelayMs);
+        await sleep(config.failDelayMs); // slows down guessing
         throw new HttpError(403, "bad_join_code", "That join code is not correct. Ask your clinic owner for the current one.");
       }
-    } else if (!sameText(invite, config.inviteCode)) {
-      await sleep(config.failDelayMs);
-      throw new HttpError(403, "bad_invite_code", "That invite code is not correct.");
+    } else {
+      if (!sameText(invite, config.inviteCode)) {
+        await sleep(config.failDelayMs);
+        throw new HttpError(403, "bad_invite_code", "That invite code is not correct.");
+      }
+      clinicName = typeof body.clinic_name === "string" ? body.clinic_name.replace(/\s+/g, " ").trim() : "";
+      if (clinicName.length > 120) throw bad("That clinic name is too long. Use 120 characters or fewer.");
+      if (!clinicName) clinicName = `${name}'s clinic`.slice(0, 120);
     }
-    let clinicName = typeof body.clinic_name === "string" ? body.clinic_name.replace(/\s+/g, " ").trim() : "";
-    if (clinicName.length > 120) throw bad("That clinic name is too long. Use 120 characters or fewer.");
-    authAttempt();
     if ([...state.practitioners.values()].some((p) => p.email === email)) throw new HttpError(409, "email_taken", "An account with this email address already exists. Sign in instead.");
-    if (!clinicName) clinicName = `${name}'s clinic`.slice(0, 120);
-    const owner = !clinic;
-    clinic ??= createClinic(clinicName, false);
-    const p = createAccount({ name, email, password, clinic, role: owner ? "owner" : "member" });
+    authAttempt();
+    const p = createAccount({ name, email, password, clinic: clinic ?? createClinic(clinicName, false), role: clinic ? "member" : "owner" });
     audit(p, "signup", "practitioner", p.id);
-    return { session: newSession(p), practitioner: practitionerAnswer(p) };
+    return { session: newTokens(p), practitioner: practitionerAnswer(p) };
   });
 
   route("POST", "/auth/login", "public", async (c) => {
@@ -764,7 +691,7 @@ export async function startMock(options = {}) {
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
     const wrong = new HttpError(401, "bad_login", "That email address and password do not match an account.");
-    if (!email || !password) {
+    if (!email || email.length > 254 || !password || password.length > 200) {
       await sleep(config.failDelayMs);
       throw wrong;
     }
@@ -775,508 +702,550 @@ export async function startMock(options = {}) {
       throw wrong;
     }
     audit(p, "login", "practitioner", p.id);
-    return { session: newSession(p), practitioner: practitionerAnswer(p) };
+    return { session: newTokens(p), practitioner: practitionerAnswer(p) };
   });
 
   route("POST", "/auth/refresh", "public", (c) => {
-    const given = typeof c.json().refresh_token === "string" ? c.json().refresh_token.trim() : "";
-    if (!given) throw bad("A refresh token is needed.");
+    const body = c.json();
+    const given = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
+    if (!given || given.length > 2000) throw bad("A refresh token is needed.");
     const p = state.practitioners.get(state.refreshTokens.get(given));
     if (!p) throw new HttpError(401, "unauthorised", "Your session has ended. Sign in again.");
-    state.refreshTokens.delete(given); // refresh tokens are single use
-    return { session: newSession(p) };
+    state.refreshTokens.delete(given); // a refresh token works once
+    return { session: newTokens(p) };
   });
 
   route("GET", "/me", "user", (c) => ({ practitioner: practitionerAnswer(c.who) }));
   route("PATCH", "/me", "user", (c) => {
-    const name = typeof c.json().name === "string" ? c.json().name.replace(/\s+/g, " ").trim() : "";
-    if (!name) throw bad("Enter your name.");
-    if (name.length > 120) throw bad("That name is too long. Use 120 characters or fewer.");
-    c.who.name = name;
+    c.who.name = reqText(c.json(), "name", 120, "Your name");
     return { practitioner: practitionerAnswer(c.who) };
   });
 
-  const clinicAnswer = (c) => ({ id: c.clinic.id, name: c.clinic.name, join_code: c.who.role === "owner" ? c.clinic.join_code : null });
   route("GET", "/clinic", "user", (c) => ({
-    clinic: clinicAnswer(c),
-    members: [...state.practitioners.values()].filter((p) => p.clinic_id === c.clinic.id).sort((a, b) => a.created_at.localeCompare(b.created_at))
-      .map((p) => ({ id: p.id, name: p.name, email: p.email, role: p.role })),
+    clinic: practitionerAnswer(c.who).clinic,
+    members: [...state.practitioners.values()].filter((p) => p.clinic_id === c.who.clinic_id).sort(oldestCreated).map((p) => ({ id: p.id, name: p.name, email: p.email, role: p.role })),
   }));
   route("PATCH", "/clinic", "owner", (c) => {
-    const name = typeof c.json().name === "string" ? c.json().name.replace(/\s+/g, " ").trim() : "";
-    if (!name) throw bad("Enter a name for the clinic.");
-    if (name.length > 120) throw bad("That clinic name is too long. Use 120 characters or fewer.");
-    c.clinic.name = name;
-    audit(c.who, "clinic_renamed", "clinic", c.clinic.id);
-    return { clinic: clinicAnswer(c) };
+    c.clinic.name = reqText(c.json(), "name", 120, "The clinic name");
+    return { clinic: practitionerAnswer(c.who).clinic };
   });
   route("POST", "/clinic/join-code", "owner", (c) => {
     c.clinic.join_code = joinCode();
-    audit(c.who, "join_code_rotated", "clinic", c.clinic.id);
+    audit(c.who, "clinic.join_code", "clinic", c.clinic.id);
     return { join_code: c.clinic.join_code };
   });
 
-  // Note formats
-  const formatName = (v) => {
-    const name = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
-    if (!name) throw bad("Give the note format a name.");
-    if (name.length > 80) throw bad("That name is too long. Use 80 characters or fewer.");
-    return name;
+  // -- note formats
+
+  const refuseBuiltin = (id) => {
+    if (BUILTIN_FORMATS.some((f) => f.id === id)) throw new HttpError(404, "not_found", "Built-in note formats cannot be changed or deleted. Make your own format instead.");
   };
+  const clinicFormats = (who) => [...state.formats.values()].filter((f) => f.clinic_id === who.clinic_id).sort(oldestCreated);
   route("GET", "/formats", "user", (c) => ({
-    formats: [
-      ...BUILTIN_FORMATS.map((f) => clone({ id: f.id, name: f.name, builtin: true, sections: f.sections })),
-      ...[...state.formats.values()].filter((f) => f.clinic_id === c.clinic.id).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(formatAnswer),
-    ],
+    formats: [...BUILTIN_FORMATS.map((f) => clone({ id: f.id, name: f.name, builtin: true, sections: f.sections })), ...clinicFormats(c.who).slice(0, MAX_CLINIC_FORMATS).map(formatShape)],
   }));
   route("POST", "/formats", "user", (c) => {
     const body = c.json();
-    const row = { id: randomUUID(), clinic_id: c.clinic.id, name: formatName(body.name), sections: validateSections(body.sections), created_by: c.who.id, created_at: nowIso() };
+    const name = reqText(body, "name", 80, "The format name");
+    const sections = validateSections(body.sections);
+    if (clinicFormats(c.who).length >= MAX_CLINIC_FORMATS) throw bad(`A clinic can keep ${MAX_CLINIC_FORMATS} note formats of its own. Delete one to add another.`);
+    const row = { id: randomUUID(), clinic_id: c.who.clinic_id, name, sections, created_by: c.who.id, created_at: nowIso() };
     state.formats.set(row.id, row);
-    audit(c.who, "format_created", "format", row.id);
-    return { format: formatAnswer(row) };
+    return { format: formatShape(row) };
   });
   route("PATCH", "/formats/:id", "user", (c) => {
-    const row = need(state.formats, c.params.id, c.who, "note format");
+    refuseBuiltin(c.params.id);
+    const row = loadFormat(c.who, c.params.id);
     const body = c.json();
-    const name = "name" in body ? formatName(body.name) : row.name;
-    const sections = "sections" in body ? validateSections(body.sections) : row.sections;
-    Object.assign(row, { name, sections });
-    return { format: formatAnswer(row) };
+    const patch = {};
+    if (body.name !== undefined) patch.name = reqText(body, "name", 80, "The format name");
+    if (body.sections !== undefined) patch.sections = validateSections(body.sections);
+    Object.assign(row, patch);
+    return { format: formatShape(row) };
   });
   route("DELETE", "/formats/:id", "user", (c) => {
-    const row = need(state.formats, c.params.id, c.who, "note format");
-    state.formats.delete(row.id);
-    audit(c.who, "format_deleted", "format", row.id);
+    refuseBuiltin(c.params.id);
+    // Sessions keep their own snapshot of the format, so past notes are unaffected.
+    state.formats.delete(loadFormat(c.who, c.params.id).id);
     return { ok: true };
   });
 
-  // Patients
+  // -- patients
+
   route("GET", "/patients", "user", (c) => {
-    const q = (c.query.get("q") ?? "").trim().toLowerCase();
+    const q = (c.query.get("q") ?? "").replace(/[%_*\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase();
+    const withArchived = c.query.get("archived") === "1";
     const rows = [...state.patients.values()]
-      .filter((p) => (p.clinic_id === c.clinic.id || fault("tenancy")) && !p.archived_at)
-      .filter((p) => !q || p.name.toLowerCase().includes(q) || (p.condition ?? "").toLowerCase().includes(q))
-      .map((p) => {
+      .filter((p) => p.clinic_id === c.who.clinic_id || fault("tenancy"))
+      .filter((p) => withArchived || !p.archived_at)
+      .filter((p) => !q || p.name.toLowerCase().includes(q))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+      .slice(0, 200);
+    return {
+      patients: rows.map((p) => {
         const sessions = sessionsOf(p.id);
         const last = sessions.reduce((max, s) => (s.session_date > max ? s.session_date : max), "");
-        const activity = sessions.reduce((max, s) => (s.updated_at > max ? s.updated_at : max), p.updated_at);
-        return { activity, row: { id: p.id, name: p.name, dob: p.dob, condition: p.condition, sessions_count: sessions.length, last_session_date: last || null } };
-      })
-      .sort((a, b) => b.activity.localeCompare(a.activity))
-      .slice(0, 200);
-    return { patients: rows.map((r) => r.row) };
+        return { id: p.id, name: p.name, dob: p.dob, condition: p.condition, sessions_count: sessions.length, last_session_date: last || null, archived: Boolean(p.archived_at) };
+      }),
+    };
   });
   route("POST", "/patients", "user", (c) => {
-    const fields = patientFields(c.json(), { creating: true });
+    const fields = patientFields(c.json(), true);
     const p = {
-      id: randomUUID(), clinic_id: c.clinic.id, name: fields.name, dob: fields.dob ?? null, sex: fields.sex ?? null, phone: fields.phone ?? null,
-      email: fields.email ?? null, condition: fields.condition ?? null, memory: {}, share_token: null, archived_at: null, created_by: c.who.id,
-      created_at: nowIso(), updated_at: nowIso(),
+      id: randomUUID(), clinic_id: c.who.clinic_id, name: fields.name, dob: fields.dob ?? null, sex: fields.sex ?? null, phone: fields.phone ?? null,
+      email: fields.email ?? null, condition: fields.condition ?? null, memory: normaliseMemory(null), share_token: null, archived_at: null,
+      created_by: c.who.id, created_at: nowIso(), updated_at: nowIso(),
     };
     state.patients.set(p.id, p);
-    audit(c.who, "patient_created", "patient", p.id);
-    return { patient: patientAnswer(p) };
+    audit(c.who, "patient.create", "patient", p.id);
+    return { patient: patientShape(p) };
   });
   route("GET", "/patients/:id", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
+    const p = loadPatient(c.who, c.params.id);
     return {
-      patient: patientAnswer(p),
-      sessions: sessionsOf(p.id).sort(newestFirst).map(sessionSummary),
-      ...planAnswer(p.id),
-      documents: [...state.documents.values()].filter((d) => d.patient_id === p.id).sort((a, b) => b.created_at.localeCompare(a.created_at))
-        .map((d) => ({ id: d.id, type: d.type, title: d.title, created_at: d.created_at })),
-      videos: readyVideos(p.id).map((v) => videoAnswer(v, c.origin)),
-      progress: progressOf(p.id, DETAIL_PROGRESS_DAYS).map((r) => ({ exercise_id: r.exercise_id, day: r.day, done: r.done, pain: r.pain, comment: r.comment ?? "" })),
+      patient: patientShape(p),
+      sessions: sessionsOf(p.id).sort(newestFirst).slice(0, 200).map(summaryShape),
+      ...planAnswer(planRow(p)),
+      documents: [...state.documents.values()].filter((d) => d.patient_id === p.id).sort((a, b) => b.created_at.localeCompare(a.created_at)).map((d) => ({ id: d.id, type: d.type, title: d.title ?? "", created_at: d.created_at })),
+      videos: readyVideos(p.id).map((v) => videoShape(v, c.origin)),
+      progress: progressSince(p.id, dayOffset(-27)).map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null, comment: g.comment ?? "" })),
     };
   });
   route("PATCH", "/patients/:id", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
+    const p = loadPatient(c.who, c.params.id);
     const body = c.json();
-    const fields = patientFields(body, { creating: false });
-    if ("memory" in body) {
-      if (!isObject(body.memory)) throw bad("The patient memory must be an object.");
-      fields.memory = normaliseMemory(body.memory);
+    const patch = patientFields(body, false);
+    if (body.memory !== undefined) {
+      if (!isObject(body.memory)) throw bad("memory must be an object.");
+      patch.memory = normaliseMemory(body.memory);
     }
-    if ("archived" in body) {
+    if (body.archived !== undefined) {
       if (typeof body.archived !== "boolean") throw bad("archived must be true or false.");
-      fields.archived_at = body.archived ? (p.archived_at ?? nowIso()) : null;
+      if (body.archived !== Boolean(p.archived_at)) patch.archived_at = body.archived ? nowIso() : null;
     }
-    Object.assign(p, fields, { updated_at: nowIso() });
-    return { patient: patientAnswer(p) };
+    if (Object.keys(patch).length) Object.assign(p, patch, { updated_at: nowIso() });
+    return { patient: patientShape(p) };
   });
   route("DELETE", "/patients/:id", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
-    deletePatient(p.id);
-    audit(c.who, "patient_deleted", "patient", p.id);
+    const p = loadPatient(c.who, c.params.id);
+    removePatient(p.id); // sessions, plan, documents, videos and progress go with the patient
+    audit(c.who, "patient.delete", "patient", p.id);
     return { ok: true };
   });
 
-  // Sessions
+  // -- patient link
+
+  route("POST", "/patients/:id/share", "user", (c) => {
+    const p = loadPatient(c.who, c.params.id);
+    if (!(fault("share-rotation") && p.share_token)) p.share_token = randomToken(24); // 32 URL-safe characters
+    audit(c.who, "share.create", "patient", p.id);
+    return { share_token: p.share_token };
+  });
+  route("DELETE", "/patients/:id/share", "user", (c) => {
+    const p = loadPatient(c.who, c.params.id);
+    p.share_token = null;
+    audit(c.who, "share.revoke", "patient", p.id);
+    return { ok: true };
+  });
+
+  // -- sessions
+
   route("GET", "/sessions", "user", (c) => {
-    const date = c.query.get("date") ?? utcDay();
-    if (!isDate(date)) throw bad("Give the date as YYYY-MM-DD.");
-    return {
-      sessions: [...state.sessions.values()].filter((s) => (s.practitioner_id === c.who.id || fault("tenancy")) && s.session_date === date)
-        .sort((a, b) => a.created_at.localeCompare(b.created_at)).map(sessionSummary),
-    };
+    const date = c.query.get("date") || utcDay();
+    if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
+    const mine = (s) => (s.clinic_id === c.who.clinic_id && s.practitioner_id === c.who.id) || fault("tenancy");
+    return { sessions: [...state.sessions.values()].filter((s) => mine(s) && s.session_date === date).sort(oldestCreated).slice(0, 200).map(summaryShape) };
   });
   route("POST", "/sessions", "user", (c) => {
     const body = c.json();
-    const patient = need(state.patients, body.patient_id, c.who, "patient");
-    if (body.mode !== "live" && body.mode !== "dictation") throw bad("Choose live recording or dictation.");
-    const format = formatOf(c.who, body.format_id);
-    const date = body.session_date === undefined || body.session_date === null ? utcDay() : body.session_date;
-    if (!isDate(date)) throw bad("Give the session date as YYYY-MM-DD.");
-    const given = isObject(body.consent) && body.consent.given === true;
-    if (body.mode === "live" && !given && !fault("consent")) {
+    const mode = body.mode;
+    if (mode !== "live" && mode !== "dictation") throw bad("mode must be live or dictation.");
+    let sessionDate = utcDay();
+    if (body.session_date !== undefined && body.session_date !== null && body.session_date !== "") {
+      if (!isDate(body.session_date)) throw bad("Enter the session date as YYYY-MM-DD.");
+      sessionDate = body.session_date;
+    }
+    const given = isObject(body.consent) ? body.consent : null;
+    // A live session records the patient, so it cannot exist without their recorded consent.
+    if (mode === "live" && given?.given !== true && !fault("consent")) {
       throw new HttpError(403, "consent_required", "A live session can only be recorded after the patient has agreed. Record their consent first.");
     }
+    if (!isUuid(body.patient_id)) throw notFound("patient");
+    const patient = loadPatient(c.who, body.patient_id);
+    const format = resolveFormat(c.who, body.format_id);
+    let consent = null;
+    if (given?.given === true) {
+      const method = typeof given.method === "string" ? given.method.replace(/\s+/g, " ").trim().slice(0, 40) : "";
+      consent = { given: true, method: method || "verbal", at: nowIso() };
+    }
     const s = {
-      id: randomUUID(), clinic_id: c.clinic.id, patient_id: patient.id, practitioner_id: c.who.id, mode: body.mode, format_id: format.id, format,
-      status: "open", consent: given ? { given: true, method: text(body.consent.method, 60) || "verbal", at: nowIso() } : null,
-      session_date: date, duration_seconds: 0, note: null, needs_review: [], visit_summary: "", assistant: null,
+      id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: patient.id, practitioner_id: c.who.id, mode, format_id: format.id, format,
+      status: "open", consent, session_date: sessionDate, duration_seconds: 0, note: null, needs_review: [], visit_summary: "", assistant: null,
       llm_provider: null, llm_model: null, stt_provider: null, signed_at: null, created_at: nowIso(), updated_at: nowIso(), segments: new Map(),
     };
     state.sessions.set(s.id, s);
-    audit(c.who, "session_created", "session", s.id);
-    return { session: sessionDetail(s) };
+    touchPatient(patient.id);
+    audit(c.who, "session.create", "session", s.id);
+    return { session: sessionAnswer(s) };
   });
-  route("GET", "/sessions/:id", "user", (c) => ({ session: sessionDetail(need(state.sessions, c.params.id, c.who, "session")) }));
+  route("GET", "/sessions/:id", "user", (c) => ({ session: sessionAnswer(loadSession(c.who, c.params.id)) }));
   route("PATCH", "/sessions/:id", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    notSigned(s);
+    const s = unsigned(loadSession(c.who, c.params.id));
     const body = c.json();
-    const next = {};
-    if ("format_id" in body) {
-      next.format = formatOf(c.who, body.format_id);
-      next.format_id = next.format.id;
+    const patch = {};
+    let format = s.format;
+    if (body.format_id !== undefined && body.format_id !== null && body.format_id !== s.format_id) {
+      format = resolveFormat(c.who, body.format_id);
+      Object.assign(patch, { format_id: format.id, format });
     }
-    if ("status" in body) {
-      if (!SESSION_STATUSES.includes(body.status)) throw bad("That is not a session status.");
-      if (body.status === "signed") throw bad("Sign the note with the sign action, not by changing its status.");
-      if (body.status === "drafted" && !s.note && !body.note) throw bad("A session is drafted once its note has been written.");
-      next.status = body.status;
+    if (body.note !== undefined) {
+      if (!isObject(body.note)) throw bad("note must be an object with sections.");
+      patch.note = normaliseNote(body.note, format);
     }
-    if ("duration_seconds" in body) {
-      const d = Number(body.duration_seconds);
-      if (typeof body.duration_seconds !== "number" || !Number.isFinite(d) || d < 0 || d > 12 * 3600) throw bad("duration_seconds must be a number of seconds.");
-      next.duration_seconds = d;
-    }
-    if ("note" in body) {
-      if (body.note !== null && !isObject(body.note)) throw bad("The note must be an object with sections.");
-      next.note = body.note === null ? null : normaliseNote(body.note, next.format ?? s.format);
-    }
-    if ("needs_review" in body) {
+    if (body.needs_review !== undefined) {
       if (!Array.isArray(body.needs_review)) throw bad("needs_review must be a list.");
-      next.needs_review = textList(body.needs_review, 40, 600);
+      patch.needs_review = body.needs_review.map((x) => (typeof x === "string" ? x.replace(/\s+/g, " ").trim().slice(0, 600) : "")).filter(Boolean).slice(0, 40);
     }
-    if ("visit_summary" in body) {
-      if (typeof body.visit_summary !== "string") throw bad("The visit summary must be text.");
-      next.visit_summary = body.visit_summary.trim().slice(0, 1200);
+    if (body.visit_summary !== undefined) {
+      if (body.visit_summary !== null && typeof body.visit_summary !== "string") throw bad("The visit summary must be text.");
+      patch.visit_summary = String(body.visit_summary ?? "").replace(/\s+/g, " ").trim().slice(0, 1200);
     }
-    Object.assign(s, next, { updated_at: nowIso() });
-    return { session: sessionDetail(s) };
+    if (body.status !== undefined) {
+      // `drafted` is set by /note and `signed` by /sign, never from here.
+      if (body.status !== "recording" && body.status !== "recorded") throw bad("status can only be set to recording or recorded.");
+      patch.status = body.status;
+    }
+    if (body.duration_seconds !== undefined) {
+      const seconds = Number(body.duration_seconds);
+      if (typeof body.duration_seconds !== "number" || !Number.isFinite(seconds) || seconds < 0 || seconds > 24 * 3600) throw bad("duration_seconds must be a number of seconds.");
+      patch.duration_seconds = Math.round(seconds * 10) / 10;
+    }
+    if (Object.keys(patch).length) Object.assign(s, patch, { updated_at: nowIso() });
+    return { session: sessionAnswer(s) };
   });
   route("DELETE", "/sessions/:id", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    deleteSession(s.id);
-    audit(c.who, "session_deleted", "session", s.id);
+    const s = loadSession(c.who, c.params.id);
+    removeSession(s.id);
+    audit(c.who, "session.delete", "session", s.id);
     return { ok: true };
   });
 
   route("POST", "/sessions/:id/transcribe", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    notSigned(s);
-    const seq = Number(c.query.get("seq") ?? "");
-    if (c.query.get("seq") === null || c.query.get("seq") === "" || !Number.isInteger(seq) || seq < 0 || seq > 100000) throw bad("seq must be a whole number, starting at 0.");
-    const start = c.query.has("start") ? Number(c.query.get("start")) : 0;
-    if (!Number.isFinite(start) || start < 0 || start > 24 * 3600) throw bad("start must be the chunk's start time in seconds.");
-    const record = { session: s.id, seq, start, dur: c.query.get("dur"), content_type: c.headers["content-type"] ?? "", bytes: c.rawSize, ok: false };
+    const s = unsigned(loadSession(c.who, c.params.id));
+    const number = (name) => {
+      const raw = c.query.get(name);
+      if (raw === null || raw.trim() === "") return null;
+      if (!Number.isFinite(Number(raw))) throw bad(`${name} must be a number.`);
+      return Number(raw);
+    };
+    const seq = number("seq");
+    if (seq === null || !Number.isInteger(seq) || seq < 0 || seq > 100_000) throw bad("seq must be a whole number, starting at 0.");
+    const start = number("start") ?? 0;
+    if (start < 0 || start > 24 * 3600) throw bad("start must be the number of seconds into the session.");
+    const tooLong = () => bad("An audio chunk can be at most 30 seconds long.");
+    const stated = number("dur");
+    if (stated !== null && stated > MAX_CHUNK_SECONDS) throw tooLong();
+    if (stated !== null && !(stated > 0)) throw bad("dur must be the length of the chunk in seconds.");
+
+    const record = { session: s.id, seq, start, dur: stated, content_type: c.headers["content-type"] ?? "", bytes: c.rawSize, ok: false };
     state.chunks.push(record);
     if (state.chunks.length > 200) state.chunks.shift();
     let wav;
     try {
-      if (c.tooLarge) throw new HttpError(413, "too_large", "The audio chunk is too large. Chunks must be 30 seconds or shorter.");
-      wav = inspectWav(c.raw);
+      if (c.tooLarge) throw new HttpError(413, "too_large", "This audio chunk is too large. Send at most 30 seconds at a time.");
+      try {
+        wav = inspectWav(c.raw);
+      } catch (err) {
+        throw new HttpError(400, "bad_audio", err.message);
+      }
+      if (wav.seconds > MAX_CHUNK_SECONDS) throw tooLong();
     } catch (err) {
       record.error = err.message;
-      throw err instanceof HttpError ? err : bad(err.message);
-    }
-    const dur = c.query.has("dur") ? Number(c.query.get("dur")) : wav.seconds;
-    if (!Number.isFinite(dur) || dur <= 0 || dur > MAX_CHUNK_SECONDS) {
-      record.error = "dur out of range";
-      throw bad("dur must be the chunk's length in seconds, 30 at most.");
+      throw err;
     }
     Object.assign(record, { ok: true, seconds: wav.seconds });
-    useAudio(c.who, wav.seconds);
-    const said = cannedOutput.transcript(seq);
-    s.segments.set(seq, { seq, start_ms: Math.round(start * 1000), dur_ms: Math.round(dur * 1000), text: said, provider: "fake" });
+    countAudio(c.who, wav.seconds);
+    const text = fake.fakeTranscript(seq);
+    const duration = stated ?? wav.seconds;
+    s.segments.set(seq, { seq, start_ms: Math.round(start * 1000), dur_ms: Math.round(duration * 1000), text, provider: "fake" });
     if (s.status === "open") s.status = "recording";
-    s.duration_seconds = Math.max(s.duration_seconds, Math.round((start + dur) * 1000) / 1000);
-    s.stt_provider = "fake";
-    s.updated_at = nowIso();
-    return { seq, text: said, provider: "fake" };
+    const end = Math.round((start + duration) * 10) / 10;
+    if (end > Number(s.duration_seconds ?? 0)) s.duration_seconds = end;
+    Object.assign(s, { stt_provider: "fake", updated_at: nowIso() });
+    return { seq, text, provider: "fake" };
   }, { raw: true, limit: MAX_AUDIO_BYTES });
 
   route("POST", "/sessions/:id/assist", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    notSigned(s);
-    if (!transcriptOf(s)) throw new HttpError(422, "nothing_recorded", "Nothing has been recorded in this session yet.");
-    useGeneration(c.who);
-    const out = cannedOutput.assist({ transcript: transcriptOf(s), patient: briefOf(state.patients.get(s.patient_id)), format: s.format });
-    s.assistant = { questions: textList(out.questions, 8), gaps: textList(out.gaps, 8), goals: textList(out.goals, 8), at_seq: Math.max(...s.segments.keys()) };
+    const s = unsigned(loadSession(c.who, c.params.id));
+    const segments = segmentsOf(s);
+    const transcript = transcriptOf(s);
+    if (!transcript) throw new HttpError(400, "nothing_recorded", "Nothing has been transcribed for this session yet, so there is nothing to suggest.");
+    const atSeq = segments[segments.length - 1].seq;
+    // Nothing new since the last look: the stored answer still stands.
+    if (isObject(s.assistant) && s.assistant.at_seq === atSeq) return { assistant: clone(s.assistant) };
+    countGeneration(c.who);
+    const out = fake.fakeAssist({ transcript, patient: briefOf(state.patients.get(s.patient_id)), format: s.format });
+    s.assistant = { questions: Array.isArray(out?.questions) ? out.questions : [], gaps: Array.isArray(out?.gaps) ? out.gaps : [], goals: Array.isArray(out?.goals) ? out.goals : [], at_seq: atSeq };
     return { assistant: clone(s.assistant) };
   });
 
   route("POST", "/sessions/:id/note", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    notSigned(s);
+    const s = unsigned(loadSession(c.who, c.params.id));
     const body = c.json();
-    const format = body.format_id !== undefined && body.format_id !== null ? formatOf(c.who, body.format_id) : s.format;
-    if (!transcriptOf(s)) throw new HttpError(422, "nothing_recorded", "Nothing has been recorded in this session yet. Record or dictate the session, then write the note.");
-    useGeneration(c.who);
-    const out = cannedOutput.note({ format, transcript: transcriptOf(s), patient: briefOf(state.patients.get(s.patient_id)), mode: s.mode });
+    if (body.format_id !== undefined && body.format_id !== null && body.format_id !== "" && body.format_id !== s.format_id) {
+      const format = resolveFormat(c.who, body.format_id);
+      Object.assign(s, { format_id: format.id, format });
+    }
+    const transcript = transcriptOf(s);
+    if (!transcript) throw new HttpError(400, "nothing_recorded", "Nothing has been transcribed for this session yet, so there is no note to write. Record or dictate first.");
+    const patient = state.patients.get(s.patient_id);
+    countGeneration(c.who);
+    const out = fake.fakeNote({ format: s.format, transcript, patient: briefOf(patient), mode: s.mode });
     Object.assign(s, {
-      format, format_id: format.id, note: normaliseNote(out.note, format), needs_review: textList(out.needs_review, 40, 600),
-      visit_summary: text(out.visit_summary, 1200), status: "drafted", llm_provider: "fake", llm_model: "fake", updated_at: nowIso(),
+      note: normaliseNote(out.note, s.format), needs_review: Array.isArray(out.needs_review) ? out.needs_review : [],
+      visit_summary: typeof out.visit_summary === "string" ? out.visit_summary : "", status: "drafted", llm_provider: "fake", llm_model: FAKE_MODEL, updated_at: nowIso(),
     });
-    audit(c.who, "note_written", "session", s.id);
-    return { session: sessionDetail(s) };
+    touchPatient(patient.id);
+    return { session: sessionAnswer(s) };
   });
 
   route("POST", "/sessions/:id/sign", "user", (c) => {
-    const s = need(state.sessions, c.params.id, c.who, "session");
-    notSigned(s);
-    if (!s.note || !s.note.sections.some((x) => x.lines.length)) throw new HttpError(409, "no_note", "Write the note before signing it.");
-    useGeneration(c.who);
-    const patient = state.patients.get(s.patient_id);
-    patient.memory = normaliseMemory(cannedOutput.memory({ memory: normaliseMemory(patient.memory), note: clone(s.note), date: s.session_date, patient: briefOf(patient) }));
-    patient.updated_at = nowIso();
+    const s = unsigned(loadSession(c.who, c.params.id));
+    if (!isObject(s.note) || isEmptyNote(s.note)) throw new HttpError(400, "no_note", "There is no note to sign yet. Write the note first.");
     Object.assign(s, { status: "signed", signed_at: nowIso(), updated_at: nowIso() });
-    audit(c.who, "note_signed", "session", s.id);
-    return { session: sessionDetail(s) };
+    // The signed note feeds the patient's running memory.
+    const patient = state.patients.get(s.patient_id);
+    const before = normaliseMemory(patient.memory);
+    patient.memory = normaliseMemory(fake.fakeMemory({ memory: before, note: clone(s.note), date: s.session_date, patient: briefOf(patient) }), before);
+    audit(c.who, "session.sign", "session", s.id);
+    return { session: sessionAnswer(s) };
   });
 
-  // Plan and exercises
-  const ownVideo = (patient) => (id) => state.videos.get(id)?.patient_id === patient.id;
+  // -- plan and exercises
+
   route("POST", "/patients/:id/plan/generate", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
-    useGeneration(c.who);
-    const row = state.plans.get(p.id) ?? { patient_id: p.id, clinic_id: p.clinic_id, plan: null, published: false, published_plan: null, published_at: null };
-    const sessions = sessionsOf(p.id).filter((s) => s.note).sort((a, b) => -newestFirst(a, b)).map((s) => ({ date: s.session_date, note: clone(s.note) }));
-    row.plan = normalisePlan(cannedOutput.plan({ patient: briefOf(p), sessions, current_plan: clone(row.plan) }), ownVideo(p));
-    Object.assign(row, { updated_by: c.who.id, updated_at: nowIso() });
-    state.plans.set(p.id, row);
-    audit(c.who, "plan_generated", "patient", p.id);
-    return planAnswer(p.id);
+    const patient = loadPatient(c.who, c.params.id);
+    const noted = notedSessions(patient.id, 12);
+    if (!noted.length) throw new HttpError(400, "no_notes", "Write at least one session note for this patient first. The plan is drafted from the notes.");
+    const current = planRow(patient);
+    countGeneration(c.who);
+    const out = fake.fakePlan({ patient: briefOf(patient), sessions: noted.map((s) => ({ date: s.session_date, note: clone(s.note) })), current_plan: current && !isEmptyPlan(current.plan) ? clone(current.plan) : null });
+    return planAnswer(savePlan(patient, normalisePlan(out), c.who));
   });
   route("PUT", "/patients/:id/plan", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
+    const patient = loadPatient(c.who, c.params.id);
     const body = c.json();
-    if (!isObject(body.plan)) throw bad("Send the plan to save.");
-    const row = state.plans.get(p.id) ?? { patient_id: p.id, clinic_id: p.clinic_id, plan: null, published: false, published_plan: null, published_at: null };
-    Object.assign(row, { plan: normalisePlan(body.plan, ownVideo(p)), updated_by: c.who.id, updated_at: nowIso() });
-    state.plans.set(p.id, row);
-    return planAnswer(p.id);
+    if (!isObject(body.plan)) throw bad("plan must be an object.");
+    // The stored plan is passed as "previous" so that an item sent without an id never takes
+    // an id the plan already used: videos and the patient's progress hang off those ids.
+    const current = planRow(patient);
+    return planAnswer(savePlan(patient, normalisePlan(body.plan, current && !isEmptyPlan(current.plan) ? clone(current.plan) : null), c.who));
   });
   route("POST", "/patients/:id/plan/publish", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
+    const patient = loadPatient(c.who, c.params.id);
     const body = c.json();
-    if (typeof body.published !== "boolean") throw bad("published must be true or false.");
-    const row = state.plans.get(p.id);
-    if (!row?.plan) throw bad("Write the plan before sharing it with the patient.");
-    if (body.published) Object.assign(row, { published: true, published_plan: clone(row.plan), published_at: nowIso() });
+    const publish = body.published !== undefined ? body.published : body.publish;
+    if (typeof publish !== "boolean") throw bad("published must be true or false.");
+    const row = planRow(patient);
+    if (!publish && !row) return planAnswer(null);
+    if (publish && (!row || isEmptyPlan(row.plan))) throw bad("There is no plan to publish yet. Write or generate the plan first.");
+    if (publish) Object.assign(row, { published: true, published_plan: clone(row.plan), published_at: nowIso() });
     else Object.assign(row, { published: false, published_plan: null, published_at: null });
-    audit(c.who, body.published ? "plan_published" : "plan_unpublished", "patient", p.id);
-    return planAnswer(p.id);
+    audit(c.who, publish ? "plan.publish" : "plan.unpublish", "patient", patient.id);
+    return planAnswer(row);
   });
   route("POST", "/patients/:id/exercises/describe", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
-    const name = text(c.json().name, 200);
-    if (!name) throw bad("Enter the name of the exercise.");
-    if (name.length > 120) throw bad("That exercise name is too long. Use 120 characters or fewer.");
-    useGeneration(c.who);
-    const used = new Set((state.plans.get(p.id)?.plan?.exercises ?? []).map((e) => e.id));
-    const out = normalisePlan({ exercises: [{ ...cannedOutput.exercise({ name, patient: briefOf(p) }), name, id: "", video_id: null }] }).exercises[0];
-    return { exercise: { ...out, id: nextId("e", used) } };
+    const patient = loadPatient(c.who, c.params.id);
+    const name = reqText(c.json(), "name", 120, "The exercise name");
+    countGeneration(c.who);
+    const out = fake.fakeExercise({ name, patient: briefOf(patient) });
+    // Not saved: the client adds it to the plan and saves the plan. It gets an id this
+    // patient has never used, so no earlier video or progress can attach to it.
+    const row = planRow(patient);
+    const used = new Set([...exerciseIds(row?.plan), ...exerciseIds(row?.published_plan)]);
+    for (const v of state.videos.values()) if (v.patient_id === patient.id) used.add(v.exercise_id);
+    for (const g of state.progress.values()) if (g.patient_id === patient.id) used.add(g.exercise_id);
+    let exerciseId = typeof out?.id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(out.id) ? out.id : "";
+    while (!exerciseId || used.has(exerciseId)) exerciseId = `e${randomBytes(4).toString("hex")}`;
+    return { exercise: { ...out, name: out?.name || name, id: exerciseId, video_id: null } };
   });
 
-  // Documents
+  // -- documents
+
   route("POST", "/patients/:id/documents", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
+    const patient = loadPatient(c.who, c.params.id);
     const body = c.json();
-    if (!DOCUMENT_TYPES.includes(body.type)) throw bad("Choose what kind of document to write.");
-    const instructions = typeof body.instructions === "string" ? body.instructions.trim().slice(0, 2000) : "";
-    if (body.type === "custom" && !instructions) throw bad("Say what the document should cover.");
+    const type = body.type;
+    if (typeof type !== "string" || !DOCUMENT_TYPES.includes(type)) throw bad(`type must be one of: ${DOCUMENT_TYPES.join(", ")}.`);
+    const instructions = optText(body, "instructions", 2000, "The instructions", true) ?? "";
+    if (type === "custom" && !instructions) throw bad("Say what the document should be. A custom document needs instructions.");
     let session = null;
-    if (body.session_id !== undefined && body.session_id !== null) {
-      session = need(state.sessions, body.session_id, c.who, "session");
-      if (session.patient_id !== p.id) throw bad("That session belongs to a different patient.");
+    if (body.session_id !== undefined && body.session_id !== null && body.session_id !== "") {
+      if (!isUuid(body.session_id)) throw notFound("session");
+      session = loadSession(c.who, body.session_id);
+      if (session.patient_id !== patient.id) throw bad("That session belongs to a different patient.");
     }
-    useGeneration(c.who);
-    const sessions = (session ? [session] : sessionsOf(p.id).filter((s) => s.note).sort((a, b) => -newestFirst(a, b))).map((s) => ({ date: s.session_date, note: clone(s.note) }));
-    const out = cannedOutput.document({
-      type: body.type, instructions, patient: briefOf(p), sessions, plan: clone(state.plans.get(p.id)?.plan ?? null),
-      practitioner_name: c.who.name, clinic_name: c.clinic.name, date: utcDay(),
+    // Written from that session's note when one is named, otherwise from the latest notes.
+    const noted = session ? (session.note ? [session] : []) : notedSessions(patient.id, 6);
+    const row = planRow(patient);
+    countGeneration(c.who);
+    const out = fake.fakeDocument({
+      type, instructions, patient: briefOf(patient), sessions: noted.map((s) => ({ date: s.session_date, note: clone(s.note) })),
+      plan: row && !isEmptyPlan(row.plan) ? clone(row.plan) : null, practitioner_name: c.who.name, clinic_name: c.clinic.name, date: utcDay(),
     });
     const d = {
-      id: randomUUID(), clinic_id: c.clinic.id, patient_id: p.id, session_id: session?.id ?? null, type: body.type,
-      title: text(out.title, 200) || "Document", body: String(out.body ?? "").slice(0, 40000), created_by: c.who.id, created_at: nowIso(), updated_at: nowIso(),
+      id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: patient.id, session_id: session?.id ?? null, type,
+      title: String(out?.title ?? "").trim().slice(0, 200), body: String(out?.body ?? ""), created_by: c.who.id, created_at: nowIso(), updated_at: nowIso(),
     };
     state.documents.set(d.id, d);
-    audit(c.who, "document_created", "document", d.id);
-    return { document: documentAnswer(d) };
+    audit(c.who, "document.create", "document", d.id);
+    return { document: documentShape(d) };
   });
-  route("GET", "/documents/:id", "user", (c) => ({ document: documentAnswer(need(state.documents, c.params.id, c.who, "document")) }));
+  route("GET", "/documents/:id", "user", (c) => ({ document: documentShape(loadDocument(c.who, c.params.id)) }));
   route("PATCH", "/documents/:id", "user", (c) => {
-    const d = need(state.documents, c.params.id, c.who, "document");
+    const d = loadDocument(c.who, c.params.id);
     const body = c.json();
-    if ("title" in body) {
-      if (typeof body.title !== "string" || !body.title.trim()) throw bad("Give the document a title.");
-      if (body.title.trim().length > 200) throw bad("That title is too long. Use 200 characters or fewer.");
-      d.title = body.title.trim();
+    const patch = {};
+    if (body.title !== undefined) patch.title = reqText(body, "title", 200, "The title");
+    if (body.body !== undefined) {
+      // Kept exactly as typed: the layout of a letter is part of it.
+      if (typeof body.body !== "string") throw bad("The document must be text.");
+      if (body.body.length > MAX_DOCUMENT_CHARS) throw bad("That document is too long to save. Shorten it and try again.");
+      patch.body = body.body;
     }
-    if ("body" in body) {
-      if (typeof body.body !== "string") throw bad("The document text must be text.");
-      if (body.body.length > 40000) throw bad("That document is too long to save.");
-      d.body = body.body;
-    }
-    d.updated_at = nowIso();
-    return { document: documentAnswer(d) };
+    if (Object.keys(patch).length) Object.assign(d, patch, { updated_at: nowIso() });
+    return { document: documentShape(d) };
   });
   route("DELETE", "/documents/:id", "user", (c) => {
-    const d = need(state.documents, c.params.id, c.who, "document");
+    const d = loadDocument(c.who, c.params.id);
     state.documents.delete(d.id);
+    audit(c.who, "document.delete", "document", d.id);
     return { ok: true };
   });
 
-  // Patient link
-  route("POST", "/patients/:id/share", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
-    if (fault("share-rotation") && p.share_token) return { share_token: p.share_token };
-    p.share_token = token(24);
-    audit(c.who, "link_created", "patient", p.id);
-    return { share_token: p.share_token };
-  });
-  route("DELETE", "/patients/:id/share", "user", (c) => {
-    const p = need(state.patients, c.params.id, c.who, "patient");
-    p.share_token = null;
-    audit(c.who, "link_removed", "patient", p.id);
-    return { ok: true };
-  });
+  // -- videos
 
-  // Videos
-  route("POST", "/patients/:id/videos", "user", (c) => videoRequest(c.json(), need(state.patients, c.params.id, c.who, "patient"), "practitioner", c.origin));
-  route("POST", "/videos/:id/ready", "user", (c) => {
-    const v = need(state.videos, c.params.id, c.who, "video");
-    markReady(v);
-    return { video: videoAnswer(v, c.origin) };
+  route("POST", "/patients/:id/videos", "user", (c) => {
+    const patient = loadPatient(c.who, c.params.id);
+    return createVideoSlot(patient, c.json(), "practitioner", exerciseIds(planRow(patient)?.plan), c.origin);
   });
+  route("POST", "/videos/:id/ready", "user", (c) => ({ video: videoShape(markVideoReady(loadVideo(c.who, c.params.id)), c.origin) }));
   route("DELETE", "/videos/:id", "user", (c) => {
-    const v = need(state.videos, c.params.id, c.who, "video");
+    const v = loadVideo(c.who, c.params.id);
     state.videos.delete(v.id);
+    // Clear `video_id` wherever a plan (saved or published) still points at the deleted video.
+    const row = state.plans.get(v.patient_id);
+    for (const plan of [row?.plan, row?.published_plan]) for (const e of plan?.exercises ?? []) if (e.video_id === v.id) e.video_id = null;
+    audit(c.who, "video.delete", "video", v.id);
     return { ok: true };
   });
+
+  // -- end-of-day summary
 
   route("POST", "/day-summary", "user", (c) => {
-    const date = c.json().date;
-    if (!isDate(date)) throw bad("Give the date as YYYY-MM-DD.");
-    const sessions = [...state.sessions.values()].filter((s) => s.practitioner_id === c.who.id && s.session_date === date).sort((a, b) => a.created_at.localeCompare(b.created_at));
-    let summary = { headline: "No sessions on this day.", sessions: [], outstanding: [] };
-    if (sessions.length) {
-      useGeneration(c.who);
-      const out = cannedOutput.daySummary({
-        date, sessions: sessions.map((s) => ({ patient_name: state.patients.get(s.patient_id)?.name ?? "", status: s.status, note: clone(s.note), needs_review: [...s.needs_review] })),
-      });
-      summary = {
-        headline: text(out.headline),
-        sessions: (Array.isArray(out.sessions) ? out.sessions : []).filter(isObject).map((x) => ({ patient_name: text(x.patient_name, 120), one_line: text(x.one_line) })),
-        outstanding: textList(out.outstanding),
-      };
-    }
+    const body = c.json();
+    const date = body.date === undefined || body.date === null || body.date === "" ? utcDay() : body.date;
+    if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
+    const rows = [...state.sessions.values()].filter((s) => s.clinic_id === c.who.clinic_id && s.practitioner_id === c.who.id && s.session_date === date).sort(oldestCreated).slice(0, 100);
+    if (!rows.length) return { date, summary: { headline: "No sessions on this day.", sessions: [], outstanding: [] }, sessions_count: 0 };
+    countGeneration(c.who);
+    const summary = fake.fakeDaySummary({
+      date, sessions: rows.map((s) => ({ patient_name: state.patients.get(s.patient_id)?.name ?? "", status: s.status, note: clone(s.note), needs_review: [...s.needs_review] })),
+    });
     state.daySummaries.set(`${c.who.id}|${date}`, summary);
-    return { date, summary: clone(summary), sessions_count: sessions.length };
+    return { date, summary: clone(summary), sessions_count: rows.length };
   });
 
-  // The patient's page: only what was published, never the clinical record.
-  route("GET", "/portal/:token", "public", (c) => {
-    const patient = portalPatient(c.params.token);
-    const plan = publishedPlan(patient);
-    const row = state.plans.get(patient.id);
-    const author = state.practitioners.get(row?.updated_by) ?? state.practitioners.get(patient.created_by);
-    const videos = readyVideos(patient.id);
-    const out = {
-      patient_first_name: patient.name.split(/\s+/)[0],
+  // -- portal: the patient's link, no sign-in. Only what was published, never the clinical record.
+
+  const str = (v) => (typeof v === "string" ? v : "");
+  const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim() !== "") : []);
+  const objects = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === "object") : []);
+
+  route("GET", "/portal/:token", "public", async (c) => {
+    const patient = await portalPatient(c.params.token);
+    const lastSession = sessionsOf(patient.id).sort(newestFirst)[0];
+    const owner = [...state.practitioners.values()].filter((p) => p.clinic_id === patient.clinic_id && p.role === "owner").sort(oldestCreated)[0];
+    const answer = {
+      patient_first_name: String(patient.name ?? "").trim().split(/\s+/)[0] ?? "",
       clinic_name: state.clinics.get(patient.clinic_id)?.name ?? "",
-      practitioner_name: author?.name ?? "",
-      plan: plan ? {
-        headline: plan.patient_view.headline, what_is_going_on: plan.patient_view.what_is_going_on, what_we_are_doing: [...plan.patient_view.what_we_are_doing],
-        what_you_do: [...plan.patient_view.what_you_do], contact_us_if: [...plan.patient_view.contact_us_if],
-        goals: plan.goals.map((g) => ({ text: g.text, status: g.status })),
-        phases: plan.phases.map((ph) => ({ id: ph.id, name: ph.name, weeks: ph.weeks })), current_phase: plan.current_phase,
-      } : null,
-      exercises: plan ? plan.exercises.map((e) => ({
-        id: e.id, name: e.name, sets: e.sets, reps: e.reps, hold_seconds: e.hold_seconds, frequency: e.frequency, instructions: [...e.instructions], cautions: e.cautions,
-        videos: videos.filter((v) => v.exercise_id === e.id).map((v) => ({ id: v.id, url: videoUrl(v, c.origin), uploaded_by: v.uploaded_by })),
-      })) : [],
-      timeline: plan ? sessionsOf(patient.id).filter((s) => s.status === "signed" && s.visit_summary).sort(newestFirst).map((s) => ({ date: s.session_date, summary: s.visit_summary })) : [],
-      progress: plan ? progressOf(patient.id, PORTAL_PROGRESS_DAYS).map((r) => ({ exercise_id: r.exercise_id, day: r.day, done: r.done, pain: r.pain })) : [],
+      practitioner_name: state.practitioners.get(lastSession?.practitioner_id)?.name ?? owner?.name ?? "",
+      plan: null, exercises: [], timeline: [], progress: [],
     };
-    if (fault("portal-leak")) {
-      const last = sessionsOf(patient.id).sort(newestFirst)[0];
-      out.timeline = sessionsOf(patient.id).sort(newestFirst).map((s) => ({ date: s.session_date, summary: s.visit_summary, note: clone(s.note) }));
-      out.needs_review = last?.needs_review ?? [];
-    }
-    return out;
-  });
-  route("POST", "/portal/:token/progress", "public", (c) => {
-    const patient = portalPatient(c.params.token);
-    const body = c.json();
     const plan = publishedPlan(patient);
-    if (!plan || !plan.exercises.some((e) => e.id === body.exercise_id)) throw bad("That exercise is not in your programme.");
-    const today = utcDay();
-    if (!isDate(body.day)) throw bad("Give the day as YYYY-MM-DD.");
-    if (body.day > addDays(today, 1)) throw bad("That day is in the future.");
-    if (body.day < addDays(today, -(PORTAL_PROGRESS_DAYS - 1))) throw bad("That day is too long ago to record.");
-    if (typeof body.done !== "boolean") throw bad("Say whether the exercise was done.");
+    if (fault("portal-leak")) {
+      // The bug this fault stages: the clinical record reaching the patient's page.
+      const all = sessionsOf(patient.id).sort(newestFirst);
+      answer.timeline = all.map((s) => ({ date: s.session_date, summary: s.visit_summary, note: clone(s.note) }));
+      answer.needs_review = all[0]?.needs_review ?? [];
+      answer.memory = normaliseMemory(patient.memory);
+      if (!plan) return answer;
+    }
+    // Nothing reaches the patient until the practitioner publishes.
+    if (!plan) return answer;
+    const exercises = objects(plan.exercises).filter((e) => typeof e.id === "string" && e.id);
+    const shown = new Set(exercises.map((e) => e.id));
+    const videos = readyVideos(patient.id).filter((v) => shown.has(v.exercise_id));
+    const view = isObject(plan.patient_view) ? plan.patient_view : {};
+    answer.plan = {
+      headline: str(view.headline), what_is_going_on: str(view.what_is_going_on), what_we_are_doing: strList(view.what_we_are_doing),
+      what_you_do: strList(view.what_you_do), contact_us_if: strList(view.contact_us_if),
+      goals: objects(plan.goals).filter((g) => str(g.text).trim()).map((g) => ({ text: str(g.text), status: str(g.status) || "active" })),
+      phases: objects(plan.phases).map((ph) => ({ id: str(ph.id), name: str(ph.name), weeks: str(ph.weeks) })),
+      current_phase: str(plan.current_phase),
+    };
+    answer.exercises = exercises.map((e) => ({
+      id: e.id, name: str(e.name), sets: typeof e.sets === "number" ? e.sets : null, reps: typeof e.reps === "number" ? String(e.reps) : str(e.reps),
+      hold_seconds: typeof e.hold_seconds === "number" ? e.hold_seconds : null, frequency: str(e.frequency), instructions: strList(e.instructions), cautions: str(e.cautions),
+      videos: videos.filter((v) => v.exercise_id === e.id).map((v) => ({ id: v.id, url: videoUrl(v, c.origin), uploaded_by: v.uploaded_by })),
+    }));
+    if (!fault("portal-leak")) {
+      answer.timeline = sessionsOf(patient.id).filter((s) => s.status === "signed" && str(s.visit_summary).trim()).sort(newestFirst).slice(0, 60)
+        .map((s) => ({ date: s.session_date, summary: str(s.visit_summary).trim() }));
+    }
+    answer.progress = progressSince(patient.id, dayOffset(-13)).filter((g) => shown.has(g.exercise_id)).map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null }));
+    return answer;
+  });
+  route("POST", "/portal/:token/progress", "public", async (c) => {
+    const patient = await portalPatient(c.params.token);
+    const body = c.json();
+    const exerciseId = reqText(body, "exercise_id", 80, "The exercise");
+    if (!exerciseIds(publishedPlan(patient)).has(exerciseId)) throw bad("That exercise is not in your programme.");
+    // The patient's own "today" can be a day ahead of UTC, so one day of slack is allowed.
+    if (!isDate(body.day) || body.day > dayOffset(1) || body.day < dayOffset(-7)) throw bad("day must be a date in the last 7 days, as YYYY-MM-DD.");
+    if (typeof body.done !== "boolean") throw bad("done must be true or false.");
     let pain = null;
-    if (body.pain !== undefined && body.pain !== null) {
-      if (typeof body.pain !== "number" || !Number.isInteger(body.pain) || body.pain < 0 || body.pain > 10) throw bad("Pain is a whole number from 0 to 10.");
+    if (body.pain !== undefined && body.pain !== null && body.pain !== "") {
+      if (typeof body.pain !== "number" || !Number.isInteger(body.pain) || body.pain < 0 || body.pain > 10) throw bad("pain must be a whole number from 0 to 10.");
       pain = body.pain;
     }
-    if (body.comment !== undefined && body.comment !== null && typeof body.comment !== "string") throw bad("The comment must be text.");
-    const comment = typeof body.comment === "string" ? body.comment.trim().slice(0, 500) : "";
-    state.progress.set(`${patient.id}|${body.exercise_id}|${body.day}`, {
-      patient_id: patient.id, clinic_id: patient.clinic_id, exercise_id: body.exercise_id, day: body.day, done: body.done, pain, comment, created_at: nowIso(),
-    });
+    const comment = optText(body, "comment", 500, "The comment", true) ?? null;
+    state.progress.set(`${patient.id}|${exerciseId}|${body.day}`, { patient_id: patient.id, clinic_id: patient.clinic_id, exercise_id: exerciseId, day: body.day, done: body.done, pain, comment, created_at: nowIso() });
     return { ok: true };
   });
-  route("POST", "/portal/:token/videos", "public", (c) => {
-    const patient = portalPatient(c.params.token);
-    const body = c.json();
-    const plan = publishedPlan(patient);
-    if (!plan || !plan.exercises.some((e) => e.id === body.exercise_id)) throw bad("That exercise is not in your programme.");
-    return videoRequest(body, patient, "patient", c.origin);
+  route("POST", "/portal/:token/videos", "public", async (c) => {
+    const patient = await portalPatient(c.params.token);
+    return createVideoSlot(patient, c.json(), "patient", exerciseIds(publishedPlan(patient)), c.origin);
   });
-  route("POST", "/portal/:token/videos/:id/ready", "public", (c) => {
-    const patient = portalPatient(c.params.token);
-    const v = UUID_RE.test(c.params.id) ? state.videos.get(c.params.id.toLowerCase()) : null;
-    if (!v || v.patient_id !== patient.id || v.uploaded_by !== "patient") throw new HttpError(404, "not_found", "That video does not exist. It may have been deleted.");
-    markReady(v);
+  route("POST", "/portal/:token/videos/:id/ready", "public", async (c) => {
+    const patient = await portalPatient(c.params.token);
+    // The patient can only confirm a video that they sent themselves, for their own record.
+    const v = isUuid(c.params.id) ? state.videos.get(c.params.id.toLowerCase()) : null;
+    if (!v || v.patient_id !== patient.id || v.uploaded_by !== "patient") throw notFound("video");
+    markVideoReady(v);
     return { ok: true };
   });
 
-  // Admin. The mock has no way to check a GitHub identity token, so it never accepts one.
+  // -- admin. The mock cannot check a GitHub identity token, so it never accepts one.
+
   route("POST", "/admin/keys/check", "oidc", () => ({}));
   route("POST", "/admin/keys", "oidc", () => ({}));
   route("POST", "/admin/test-account", "admin", () => {
     authAttempt();
-    const tag = randomBytes(5).toString("hex");
-    const clinic = createClinic(`Test clinic ${tag}`, true);
-    const password = `Mock-${token(12)}`;
-    const p = createAccount({ name: `Test practitioner ${tag}`, email: `test-${tag}@physio-test.example`, password, clinic, role: "owner" });
-    audit(p, "test_account_created", "clinic", clinic.id);
+    const password = randomToken(18); // 24 characters
+    const clinic = createClinic(`Test clinic ${randomBytes(3).toString("hex")}`, true);
+    const p = createAccount({ name: "Test practitioner", email: `physio-test-${randomBytes(8).toString("hex")}@example.test`, password, clinic, role: "owner" });
+    audit(p, "test_account.create", "clinic", clinic.id);
     return { email: p.email, password, clinic_id: clinic.id };
   });
   route("POST", "/admin/test-cleanup", "admin", (c) => {
@@ -1286,11 +1255,11 @@ export async function startMock(options = {}) {
       minutes = Number(body.older_than_minutes);
       if (typeof body.older_than_minutes !== "number" || !Number.isFinite(minutes) || minutes < 0) throw bad("older_than_minutes must be a number, 0 or more.");
     }
-    const before = Date.now() - minutes * 60000;
+    const before = Date.now() - minutes * 60_000;
     let deleted = 0;
     for (const clinic of [...state.clinics.values()]) {
-      if (!clinic.is_test || Date.parse(clinic.created_at) > before) continue;
-      deleteClinic(clinic.id);
+      if (!clinic.is_test || (minutes > 0 && Date.parse(clinic.created_at) >= before)) continue;
+      removeClinic(clinic.id);
       deleted++;
     }
     return { deleted_clinics: deleted };
@@ -1303,13 +1272,14 @@ export async function startMock(options = {}) {
       const params = {};
       let ok = true;
       for (let i = 0; i < parts.length && ok; i++) {
-        if (r.parts[i].startsWith(":")) {
+        if (!r.parts[i].startsWith(":")) ok = r.parts[i] === parts[i];
+        else {
           try {
             params[r.parts[i].slice(1)] = decodeURIComponent(parts[i]);
           } catch (_) {
-            ok = false;
+            params[r.parts[i].slice(1)] = parts[i];
           }
-        } else ok = r.parts[i] === parts[i];
+        }
       }
       if (ok) return { route: r, params };
     }
@@ -1318,14 +1288,13 @@ export async function startMock(options = {}) {
 
   async function authenticate(req, kind) {
     if (kind === "public") return null;
-    const header = String(req.headers.authorization ?? "");
-    const bearer = /^Bearer\s+(\S+)\s*$/i.exec(header)?.[1] ?? "";
     if (kind === "oidc" || kind === "admin") {
       const given = String(req.headers["x-selftest-token"] ?? "").trim();
       if (kind === "admin" && given && sameText(given, config.selftestToken)) return null;
-      await sleep(config.failDelayMs); // as the backend: slows down guessing
+      await sleep(config.failDelayMs);
       throw new HttpError(401, "unauthorised", "This route needs an admin token.");
     }
+    const bearer = /^Bearer\s+(\S+)\s*$/i.exec(String(req.headers.authorization ?? ""))?.[1] ?? "";
     const entry = bearer ? state.tokens.get(bearer) : null;
     const who = entry && entry.expires_at > Date.now() / 1000 ? state.practitioners.get(entry.practitioner_id) : null;
     if (!who) throw new HttpError(401, "unauthorised", "Sign in to continue.");
@@ -1338,11 +1307,10 @@ export async function startMock(options = {}) {
   /** Does a hook written as "POST /sessions/:id/note", "/sessions/:id/note" or "*" cover this request? */
   function hookCovers(spec, method, pattern, path) {
     const m = /^(?:(GET|POST|PUT|PATCH|DELETE)\s+)?(\S+)$/i.exec(String(spec).trim());
-    if (!m) return false;
-    if (m[1] && m[1].toUpperCase() !== method) return false;
+    if (!m || (m[1] && m[1].toUpperCase() !== method)) return false;
     return m[2] === "*" || m[2] === pattern || m[2] === path;
   }
-  const DEFAULT_CODES = { 400: "bad_request", 401: "unauthorised", 402: "credits_exhausted", 403: "forbidden", 404: "not_found", 409: "conflict", 413: "too_large", 422: "nothing_recorded", 429: "daily_limit", 500: "server_error", 502: "upstream_error", 503: "upstream_error" };
+  const DEFAULT_CODES = { 400: "bad_request", 401: "unauthorised", 402: "credits_exhausted", 403: "forbidden", 404: "not_found", 409: "already_signed", 413: "too_large", 429: "daily_limit", 500: "server_error", 502: "upstream_error", 503: "upstream_error", 504: "upstream_timeout" };
   function forcedError(status, code, message, retryAfter) {
     const s = Number(status);
     if (!Number.isInteger(s) || s < 400 || s > 599) return null;
@@ -1350,20 +1318,20 @@ export async function startMock(options = {}) {
   }
 
   function stateReport() {
-    const segments = [...state.sessions.values()].reduce((n, s) => n + s.segments.size, 0);
     return {
       mock: true,
-      canned: { ...CANNED_SOURCES, used: { ...CANNED_FROM } },
+      canned: { ...SOURCES, used: { ...USED } },
       faults: [...config.faults],
       counts: {
         clinics: state.clinics.size, test_clinics: [...state.clinics.values()].filter((c) => c.is_test).length, practitioners: state.practitioners.size,
-        tokens: state.tokens.size, formats: state.formats.size, patients: state.patients.size, sessions: state.sessions.size, segments,
+        tokens: state.tokens.size, formats: state.formats.size, patients: state.patients.size, sessions: state.sessions.size,
+        segments: [...state.sessions.values()].reduce((n, s) => n + s.segments.size, 0),
         signed_sessions: [...state.sessions.values()].filter((s) => s.status === "signed").length, plans: state.plans.size,
         published_plans: [...state.plans.values()].filter((p) => p.published).length, documents: state.documents.size, videos: state.videos.size,
         ready_videos: [...state.videos.values()].filter((v) => v.status === "ready").length, progress: state.progress.size, audit: state.audit.length,
       },
       calls: Object.fromEntries([...state.callCounts].sort()),
-      requests: state.calls.length ? state.calls.slice(-50) : [],
+      requests: state.calls.slice(-50),
       chunks: state.chunks.slice(-20),
       usage: Object.fromEntries(state.usage),
       hooks: { latency: state.hooks.latency, fail: state.hooks.fail },
@@ -1376,24 +1344,22 @@ export async function startMock(options = {}) {
     if (name === "latency") {
       const spec = q.get("route") ?? "*";
       const ms = Number(q.get("ms") ?? 0);
+      if (!Number.isFinite(ms) || ms < 0) throw bad("ms must be a number of milliseconds.");
       state.hooks.latency = state.hooks.latency.filter((h) => h.route !== spec);
-      if (ms > 0) state.hooks.latency.push({ route: spec, ms: Math.min(ms, 60000), times: q.has("times") ? Number(q.get("times")) : null });
+      if (ms > 0) state.hooks.latency.push({ route: spec, ms: Math.min(ms, 60_000), times: q.has("times") ? Math.max(1, Number(q.get("times")) || 1) : null });
       return { ok: true, latency: state.hooks.latency };
     }
     if (name === "fail") {
-      const spec = q.get("route") ?? "*";
       const status = Number(q.get("status") ?? 500);
       if (!forcedError(status)) throw bad("status must be an HTTP error status, 400 to 599.");
-      state.hooks.fail.push({ route: spec, status, code: q.get("code") ?? "", message: q.get("message") ?? "", retry_after: q.get("retry_after") ?? "", times: Math.max(1, Number(q.get("times") ?? 1) || 1) });
+      state.hooks.fail.push({ route: q.get("route") ?? "*", status, code: q.get("code") ?? "", message: q.get("message") ?? "", retry_after: q.get("retry_after") ?? "", times: Math.max(1, Number(q.get("times") ?? 1) || 1) });
       return { ok: true, fail: state.hooks.fail };
     }
-    if (name === "reset") {
-      state.hooks.latency = [];
-      state.hooks.fail = [];
-      if (q.get("data") === "1") Object.assign(state, newState());
-      return { ok: true };
-    }
-    throw new HttpError(404, "not_found", "No such mock control. Known: /__state, /__latency, /__fail, /__reset.");
+    // reset
+    state.hooks.latency = [];
+    state.hooks.fail = [];
+    if (q.get("data") === "1") Object.assign(state, newState());
+    return { ok: true };
   }
 
   // ---- HTTP plumbing
@@ -1404,26 +1370,32 @@ export async function startMock(options = {}) {
     res.writeHead(status, { ...CORS, "cache-control": "no-store", ...(payload ? { "content-type": "application/json; charset=utf-8" } : {}), ...headers });
     res.end(payload);
   }
-  const sendError = (res, err) => {
+  function sendError(res, err) {
     if (err instanceof HttpError) return send(res, err.status, { error: err.code, message: err.message }, err.headers ?? {});
     console.error("mock backend error:", err);
     return send(res, 500, { error: "server_error", message: "Something went wrong in the mock backend. This is a bug in the mock." });
-  };
+  }
 
-  /** Read a request body up to `limit` bytes. Past the limit the rest is read and thrown away. */
+  /** Read a request body up to `limit` bytes. Past the limit the rest is read and thrown away, so the caller still gets its answer. */
   function readBody(req, limit) {
     return new Promise((done, failed) => {
       const parts = [];
       let size = 0;
+      let finished = false;
       req.on("data", (chunk) => {
         size += chunk.length;
         if (size <= limit) parts.push(chunk);
         else parts.length = 0;
         if (size > 4 * MAX_VIDEO_BYTES) req.destroy();
       });
-      req.on("end", () => done({ bytes: size <= limit ? Buffer.concat(parts) : Buffer.alloc(0), size, tooLarge: size > limit }));
+      req.on("end", () => {
+        finished = true;
+        done({ bytes: size <= limit ? Buffer.concat(parts) : Buffer.alloc(0), size, tooLarge: size > limit });
+      });
       req.on("error", failed);
-      req.on("close", () => failed(new HttpError(400, "bad_request", "The request was cut off before it finished.")));
+      req.on("close", () => {
+        if (!finished) failed(bad("The request was cut off before it finished."));
+      });
     });
   }
 
@@ -1432,10 +1404,10 @@ export async function startMock(options = {}) {
     const started = performance.now();
     const match = matchRoute(method, path);
     const key = match?.route.key ?? `${method} (no route)`;
-    const body = await readBody(req, match?.route.limit ?? MAX_JSON_BYTES);
     let status = 200;
     try {
-      if (!match) throw new HttpError(404, "not_found", "No such route.");
+      const body = await readBody(req, match?.route.limit ?? MAX_JSON_BYTES);
+      if (!match) throw noRoute();
 
       // Test hooks: latency first, then a forced failure, so a slow failure can be staged.
       const pattern = match.route.pattern;
@@ -1445,7 +1417,7 @@ export async function startMock(options = {}) {
         delay = Math.max(delay, h.ms);
         if (h.times !== null && --h.times <= 0) state.hooks.latency.splice(state.hooks.latency.indexOf(h), 1);
       }
-      if (delay > 0) await sleep(Math.min(delay, 60000));
+      if (delay > 0) await sleep(Math.min(delay, 60_000));
       const inline = String(req.headers["x-mock-fail"] ?? url.searchParams.get("__fail") ?? "");
       if (inline) {
         const [s, code] = inline.split(":");
@@ -1459,28 +1431,27 @@ export async function startMock(options = {}) {
       }
 
       const who = await authenticate(req, match.route.auth);
+      let parsed;
       const context = {
         method, path, url, query: url.searchParams, params: match.params, headers: req.headers, origin: `http://${req.headers.host}`,
         who, clinic: who ? state.clinics.get(who.clinic_id) : null, raw: body.bytes, rawSize: body.size, tooLarge: body.tooLarge,
-        parsed: undefined,
+        /** The JSON object in the body. No body at all is {}; anything that is not a JSON object is a 400. */
         json() {
-          if (this.parsed !== undefined) return this.parsed;
-          if (body.tooLarge) throw new HttpError(413, "too_large", "That request is too large.");
+          if (parsed !== undefined) return parsed;
+          if (body.tooLarge) throw new HttpError(413, "too_large", "That request is too large. Send less at once.");
           const source = body.bytes.toString("utf8").trim();
-          if (!source) return (this.parsed = {});
+          if (!source) return (parsed = {});
           let value;
           try {
             value = JSON.parse(source);
           } catch (_) {
-            throw bad("The request body is not valid JSON.");
+            throw bad("The request body must be JSON.");
           }
           if (!isObject(value)) throw bad("The request body must be a JSON object.");
-          return (this.parsed = value);
+          return (parsed = value);
         },
       };
-      if (!match.route.raw && body.tooLarge) throw new HttpError(413, "too_large", "That request is too large.");
-      const answer = await match.route.handler(context);
-      send(res, 200, answer);
+      send(res, 200, await match.route.handler(context));
     } catch (err) {
       status = err instanceof HttpError ? err.status : 500;
       sendError(res, err);
@@ -1495,9 +1466,8 @@ export async function startMock(options = {}) {
     const base = { ...CORS, "content-type": type, "accept-ranges": "bytes", "cache-control": "no-store" };
     const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ""));
     if (range && (range[1] || range[2])) {
-      let start = range[1] ? Number(range[1]) : Math.max(0, bytes.length - Number(range[2]));
-      let end = range[1] && range[2] ? Number(range[2]) : bytes.length - 1;
-      end = Math.min(end, bytes.length - 1);
+      const start = range[1] ? Number(range[1]) : Math.max(0, bytes.length - Number(range[2]));
+      const end = Math.min(range[1] && range[2] ? Number(range[2]) : bytes.length - 1, bytes.length - 1);
       if (start > end || start >= bytes.length) {
         res.writeHead(416, { ...base, "content-range": `bytes */${bytes.length}` });
         return res.end();
@@ -1512,13 +1482,13 @@ export async function startMock(options = {}) {
   /** Stand-in for Supabase Storage: the upload address and the playback address of a video. */
   async function storage(req, res, url) {
     const [, , action, id] = url.pathname.split("/");
-    const v = UUID_RE.test(id ?? "") ? state.videos.get(id.toLowerCase()) : null;
+    const v = isUuid(id) ? state.videos.get(id.toLowerCase()) : null;
     const given = url.searchParams.get("token") ?? "";
     if (action === "upload" && (req.method === "PUT" || req.method === "POST")) {
       const body = await readBody(req, MAX_VIDEO_BYTES);
       if (!v || !sameText(v.upload_token, given)) return send(res, 400, { error: "invalid_upload", message: "This upload address is not valid, or the video was deleted." });
       const type = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
-      if (!VIDEO_TYPES[type]) return send(res, 415, { error: "invalid_mime_type", message: "Videos must be MP4, MOV or WebM files. Send the file with its content-type header." });
+      if (!VIDEO_EXTENSIONS[type]) return send(res, 415, { error: "invalid_mime_type", message: "Videos must be MP4, MOV or WebM files. Send the file with its content-type header." });
       if (body.tooLarge) return send(res, 413, { error: "too_large", message: "That video is larger than 40 MB." });
       if (!body.size) return send(res, 400, { error: "bad_request", message: "The upload was empty." });
       Object.assign(v, { uploaded: true, size_bytes: body.size, content_type: type, bytes: body.size <= KEEP_VIDEO_BYTES ? body.bytes : null });
@@ -1528,38 +1498,32 @@ export async function startMock(options = {}) {
       if (!v || v.status !== "ready" || !sameText(v.play_token, given)) return send(res, 404, { error: "not_found", message: "That video does not exist. It may have been deleted." });
       // A real video is played back as it was sent; anything else gets the playable placeholder.
       const b = v.bytes;
-      const real = b && b.length > 12 && (b.toString("latin1", 4, 8) === "ftyp" || b.readUInt32BE(0) === 0x1a45dfa3);
-      return real ? sendBytes(req, res, b, v.content_type) : sendBytes(req, res, PLACEHOLDER_VIDEO, "video/webm");
+      const isVideo = b && b.length > 12 && (b.toString("latin1", 4, 8) === "ftyp" || b.readUInt32BE(0) === 0x1a45dfa3);
+      return isVideo ? sendBytes(req, res, b, v.content_type) : sendBytes(req, res, PLACEHOLDER_VIDEO, "video/webm");
     }
-    return send(res, 404, { error: "not_found", message: "No such storage address." });
+    return send(res, 404, { error: "not_found", message: "There is nothing at this storage address." });
   }
 
   async function staticFile(req, res, url) {
-    if (!config.staticDir || (req.method !== "GET" && req.method !== "HEAD")) return send(res, 404, { error: "not_found", message: "No such route." });
-    let relative;
-    try {
-      relative = normalize(decodeURIComponent(url.pathname));
-    } catch (_) {
-      return send(res, 400, { error: "bad_request", message: "That address is not valid." });
-    }
+    if (!config.staticDir || (req.method !== "GET" && req.method !== "HEAD")) return sendError(res, noRoute());
     const root = config.staticDir.endsWith(sep) ? config.staticDir : config.staticDir + sep;
-    let file = join(root, relative);
-    if (!(file + sep).startsWith(root)) return send(res, 404, { error: "not_found", message: "No such file." });
     try {
-      // Directories answer with their index.html, and /about answers with about.html, as on the live site.
+      let file = join(root, normalize(decodeURIComponent(url.pathname)));
+      if (!(file + sep).startsWith(root)) return sendError(res, noRoute());
+      // A folder answers with its index.html, and /about with about.html, as on the live site.
       const info = await stat(file).catch(() => null);
       if (info?.isDirectory()) file = join(file, "index.html");
       else if (!info && !extname(file)) file += ".html";
       let data = await readFile(file);
       const ext = extname(file).toLowerCase();
       if (ext === ".html" && config.inject && /^\/physio(\/|$)/.test(url.pathname)) {
-        // Point the physio app at this mock, with a same-origin script the site's Content-Security-Policy allows.
+        // Point the physio app at this mock with a same-origin script, which the site's Content-Security-Policy allows.
         data = Buffer.from(data.toString("utf8").replace(/<head>/i, '<head>\n    <script src="/__physio-mock.js"></script>'));
       }
       res.writeHead(200, { ...securityHeaders, "content-type": STATIC_TYPES[ext] ?? "application/octet-stream", "cache-control": "no-store", "content-length": data.length });
       res.end(req.method === "HEAD" ? undefined : data);
     } catch (err) {
-      const missing = err?.code === "ENOENT" || err?.code === "EISDIR" || err?.code === "ENOTDIR";
+      const missing = ["ENOENT", "EISDIR", "ENOTDIR"].includes(err?.code) || err instanceof URIError;
       res.writeHead(missing ? 404 : 500, { "content-type": "text/plain; charset=utf-8" });
       res.end(missing ? "Not found" : "The mock could not read that file.");
     }
@@ -1610,7 +1574,7 @@ export async function startMock(options = {}) {
     port,
     state,
     config,
-    canned: CANNED_SOURCES,
+    canned: SOURCES,
     close: () => Promise.all(servers.map((s) => new Promise((done) => {
       s.close(() => done());
       s.closeAllConnections?.();
@@ -1644,17 +1608,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(0);
   }
   const authLimit = Number(flag("auth-limit") ?? process.env.PHYSIO_MOCK_AUTH_LIMIT ?? 0);
-  const mock = await startMock({
-    port: Number(flag("port") ?? process.env.PORT ?? DEFAULT_PORT),
-    staticDir: args.includes("--no-static") ? false : flag("static"),
-    faults: flag("faults")?.split(",").map((s) => s.trim()).filter(Boolean),
-    authLimit: authLimit > 0 ? { max: authLimit, windowSeconds: 300 } : null,
-  });
+  let mock;
+  try {
+    mock = await startMock({
+      port: Number(flag("port") ?? process.env.PORT ?? DEFAULT_PORT),
+      staticDir: args.includes("--no-static") ? false : flag("static"),
+      faults: flag("faults")?.split(",").map((s) => s.trim()).filter(Boolean),
+      authLimit: authLimit > 0 ? { max: authLimit, windowSeconds: 300 } : null,
+    });
+  } catch (err) {
+    console.error(err?.code === "EADDRINUSE" ? "That port is already in use. Is another mock running? Choose another with --port." : `The mock did not start: ${err.message}`);
+    process.exit(1);
+  }
   console.log(`Physio mock backend: ${mock.apiBase}`);
   if (mock.config.staticDir) console.log(`Physio app on the mock: ${mock.url}/physio/`);
   console.log(`Invite code ${MOCK_INVITE_CODE}; admin header x-selftest-token: ${MOCK_SELFTEST_TOKEN}`);
-  console.log(`Canned output from: formats ${CANNED_SOURCES.formats}; writing ${CANNED_SOURCES.fake}`);
-  for (const p of CANNED_SOURCES.problems) console.log(`  note: ${p}`);
+  console.log(`Canned output: formats from ${SOURCES.formats}; writing from ${SOURCES.fake}; normalisers from ${SOURCES.prompts}`);
+  for (const p of SOURCES.problems) console.log(`  note: ${p}`);
   if (mock.config.faults.size) console.log(`DELIBERATE FAULTS ON: ${[...mock.config.faults].join(", ")}`);
   const stop = () => mock.close().then(() => process.exit(0));
   process.on("SIGINT", stop);

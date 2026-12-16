@@ -6,6 +6,9 @@
   "scripts": {
     "test": "node --test \"unit/*.test.mjs\"",
     "test:e2e": "node e2e/run.mjs",
-    "test:api": "node api/live-api.test.mjs"
+    "test:api": "node api/live-api.test.mjs",
+    "mock:physio": "node physio/mock-backend.mjs --port 4720",
+    "test:physio-api": "node --test physio/api.test.mjs",
+    "test:physio-load": "node physio/load.mjs"
   }
 }

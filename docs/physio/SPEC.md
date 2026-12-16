@@ -233,7 +233,7 @@ Signed in
 | POST `/sessions/:id/assist` | | `{ assistant }` |
 | POST `/sessions/:id/note` | `{ format_id? }` | `{ session: SessionDetail }` (status becomes `drafted`) |
 | POST `/sessions/:id/sign` | | `{ session: SessionDetail }` (status `signed`, patient memory updated) |
-| POST `/patients/:id/plan/generate` | | `{ plan, published, published_at }` |
+| POST `/patients/:id/plan/generate` | | `{ plan, published, published_at, plan_updated_at }` |
 | PUT `/patients/:id/plan` | `{ plan }` | `{ plan, published, published_at }` |
 | POST `/patients/:id/plan/publish` | `{ published }` | `{ plan, published, published_at }` |
 | POST `/patients/:id/exercises/describe` | `{ name }` | `{ exercise }` (not saved; the client adds it to the plan) |
@@ -275,7 +275,7 @@ Shapes
 { "patient": { "id": "", "name": "", "dob": null, "sex": null, "phone": null, "email": null,
                "condition": null, "memory": PatientMemory, "share_token": null, "archived": false, "created_at": "" },
   "sessions": SessionSummary[],            // newest first
-  "plan": Plan | null, "published": false, "published_at": null,
+  "plan": Plan | null, "published": false, "published_at": null, "plan_updated_at": null,
   "documents": [ { "id": "", "type": "", "title": "", "created_at": "" } ],
   "videos": [ { "id": "", "exercise_id": "", "title": "", "uploaded_by": "practitioner", "url": "<signed, 1 hour>", "created_at": "" } ],
   "progress": [ { "exercise_id": "", "day": "2026-12-16", "done": true, "pain": 3, "comment": "" } ] }   // last 28 days

@@ -1,0 +1,227 @@
+# Runs the physio API tests, and optionally the load test, against the deployed backend.
+#
+# Start a run either way:
+#   - Actions -> "Physio live tests" -> Run workflow (choose the options there), or
+#   - change tests/physio/RUN-LIVE on main. Its lines are read as key=value, for example
+#         load=yes
+#         vus=25
+#         duration=60
+#         real_ai=no
+#     Missing keys take the defaults above. Lines starting with # are ignored.
+#
+# No secrets are needed: the backend accepts GitHub's identity token for this
+# repository's main branch on its admin routes (test accounts and cleanup). Tests use
+# test clinics with x-fake-ai, so nothing paid is called unless real_ai=yes.
+#
+# Sign-ins are rationed: Supabase Auth allows about 30 sign-ups plus sign-ins per five
+# minutes from the backend's address. The API tests use at most 12 and the load test 10.
+name: Physio live tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      load:
+        description: Run the load test after the API tests
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+      vus:
+        description: Virtual practitioners in the load test (1 to 100)
+        type: string
+        default: "25"
+      duration:
+        description: Load test duration in seconds (10 to 600)
+        type: string
+        default: "60"
+      real_ai:
+        description: Also run one flow with the real writing model (costs money)
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
+  push:
+    branches: [main]
+    paths: ["tests/physio/RUN-LIVE"]
+
+permissions:
+  id-token: write
+  contents: read
+
+# One run at a time: the final cleanup removes every test clinic, including another run's.
+concurrency:
+  group: physio-live-tests
+  cancel-in-progress: false
+
+env:
+  PHYSIO_API_BASE: https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio
+
+jobs:
+  options:
+    name: Read options
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      load: ${{ steps.read.outputs.load }}
+      vus: ${{ steps.read.outputs.vus }}
+      duration: ${{ steps.read.outputs.duration }}
+      real_ai: ${{ steps.read.outputs.real_ai }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/physio
+      - name: Read options from the run form or tests/physio/RUN-LIVE
+        id: read
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          IN_LOAD: ${{ inputs.load }}
+          IN_VUS: ${{ inputs.vus }}
+          IN_DURATION: ${{ inputs.duration }}
+          IN_REAL_AI: ${{ inputs.real_ai }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow on the main branch. The backend accepts GitHub identity tokens from main only."
+            exit 1
+          fi
+          load=yes; vus=25; duration=60; real_ai=no
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            load="${IN_LOAD:-yes}"; vus="${IN_VUS:-25}"; duration="${IN_DURATION:-60}"; real_ai="${IN_REAL_AI:-no}"
+          elif [ -f tests/physio/RUN-LIVE ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%%#*}"
+              case "$line" in *=*) ;; *) continue ;; esac
+              key="$(printf '%s' "${line%%=*}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+              value="$(printf '%s' "${line#*=}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+              [ -n "$key" ] || continue
+              case "$key" in
+                load|load_test) load="$value" ;;
+                vus|practitioners|virtual_practitioners) vus="$value" ;;
+                duration|duration_seconds) duration="$value" ;;
+                real_ai|realai) real_ai="$value" ;;
+                *) echo "::warning::Unknown key '$key' in tests/physio/RUN-LIVE was ignored." ;;
+              esac
+            done < tests/physio/RUN-LIVE
+          fi
+          yesno() { case "$1" in yes|y|true|1|on) echo yes ;; no|n|false|0|off) echo no ;; *) echo "$2" ;; esac; }
+          load="$(yesno "$load" yes)"; real_ai="$(yesno "$real_ai" no)"
+          case "$vus" in ''|*[!0-9]*) echo "::warning::vus '$vus' is not a number; using 25"; vus=25 ;; esac
+          case "$duration" in ''|*[!0-9]*) echo "::warning::duration '$duration' is not a number; using 60"; duration=60 ;; esac
+          [ "$vus" -lt 1 ] && vus=1; [ "$vus" -gt 100 ] && vus=100
+          [ "$duration" -lt 10 ] && duration=10; [ "$duration" -gt 600 ] && duration=600
+          {
+            echo "load=$load"; echo "vus=$vus"; echo "duration=$duration"; echo "real_ai=$real_ai"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Physio live tests"
+            echo ""
+            echo "Started by \`$EVENT\` against \`$PHYSIO_API_BASE\`."
+            echo ""
+            echo "| Option | Value |"; echo "|---|---|"
+            echo "| Load test | $load |"; echo "| Virtual practitioners | $vus |"; echo "| Duration | ${duration} s |"; echo "| Real AI flow | $real_ai |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  api:
+    name: API tests
+    needs: options
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the API tests against the deployed backend
+        working-directory: tests
+        env:
+          PHYSIO_REAL_AI: ${{ needs.options.outputs.real_ai == 'yes' && '1' || '0' }}
+          PHYSIO_RESULTS_FILE: ${{ github.workspace }}/tests/api-results.json
+        run: |
+          set -o pipefail
+          node --test --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination=api-results.tap \
+            physio/api.test.mjs
+      - name: Summarise the API tests
+        if: always()
+        working-directory: tests
+        run: |
+          {
+            echo "## Physio API tests"
+            echo ""
+            if [ ! -f api-results.tap ]; then
+              echo "The test run did not produce results. See the job log."
+            else
+              pass=$(grep -E '^# pass ' api-results.tap | tail -1 | awk '{print $3}')
+              fail=$(grep -E '^# fail ' api-results.tap | tail -1 | awk '{print $3}')
+              skip=$(grep -E '^# skipped ' api-results.tap | tail -1 | awk '{print $3}')
+              echo "Passed **${pass:-0}**, failed **${fail:-0}**, skipped ${skip:-0}."
+              if [ -f api-results.json ]; then
+                echo ""
+                echo "Sign-ups, sign-ins and refreshes used: $(node -e 'console.log(require("./api-results.json").auth_calls)') (budget 12)."
+              fi
+              if grep -q '^not ok' api-results.tap; then
+                echo ""
+                echo "### Failures"
+                echo ""
+                grep -E '^not ok' api-results.tap | sed -E 's/^not ok [0-9]+ - /- /'
+                echo ""
+                echo "Each failure message in the job log states what the contract requires."
+              fi
+              if grep -q 'auth rate limit' api-results.tap; then
+                echo ""
+                echo "**Auth rate limit:** the backend's sign-ins were refused with 429. Wait five minutes and run again; this is not a bug in a route."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the API test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physio-api-results
+          path: |
+            tests/api-results.tap
+            tests/api-results.json
+          if-no-files-found: warn
+
+  load:
+    name: Load test
+    needs: [options, api]
+    if: ${{ !cancelled() && needs.options.outputs.load == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the load test against the deployed backend
+        working-directory: tests
+        env:
+          PHYSIO_LOAD_VUS: ${{ needs.options.outputs.vus }}
+          PHYSIO_LOAD_DURATION: ${{ needs.options.outputs.duration }}
+          PHYSIO_LOAD_OUT: ${{ github.workspace }}/tests/load-results.json
+        run: node physio/load.mjs
+      - name: Upload the load test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physio-load-results
+          path: tests/load-results.json
+          if-no-files-found: warn
+
+  cleanup:
+    name: Test cleanup
+    needs: [options, api, load]
+    if: ${{ always() && needs.options.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/physio
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Delete every test clinic on the deployed backend
+        run: |
+          node tests/physio/lib.mjs cleanup --base "$PHYSIO_API_BASE" --older-than 0 | tee cleanup.txt
+          { echo "## Test cleanup"; echo ""; cat cleanup.txt; } >> "$GITHUB_STEP_SUMMARY"
