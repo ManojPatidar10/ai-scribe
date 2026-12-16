@@ -550,6 +550,21 @@ export async function startMock(options = {}) {
   });
   function savePlan(patient, plan, who) {
     // Only the draft is written, so what is published stays exactly as it was.
+    // An exercise new to the saved plan never takes an id this patient used before
+    // (published plan, videos, progress), so old videos and ticks cannot reappear under it.
+    const before = planRow(patient);
+    const kept = exerciseIds(before?.plan);
+    const used = exerciseIds(before?.published_plan);
+    for (const v of state.videos.values()) if (v.patient_id === patient.id) used.add(v.exercise_id);
+    for (const g of state.progress.values()) if (g.patient_id === patient.id) used.add(g.exercise_id);
+    const taken = new Set([...used, ...(plan.exercises ?? []).map((e) => e.id)]);
+    for (const e of plan.exercises ?? []) {
+      if (kept.has(e.id) || !used.has(e.id)) continue;
+      let fresh = "";
+      while (!fresh || taken.has(fresh)) fresh = `e${randomBytes(4).toString("hex")}`;
+      taken.add(fresh);
+      Object.assign(e, { id: fresh, video_id: null });
+    }
     for (const e of plan.exercises ?? []) if (e.video_id && state.videos.get(e.video_id)?.patient_id !== patient.id) e.video_id = null;
     const row = planRow(patient) ?? { patient_id: patient.id, clinic_id: patient.clinic_id, plan: {}, published: false, published_plan: null, published_at: null };
     Object.assign(row, { plan, updated_by: who.id, updated_at: nowIso() });
@@ -1016,7 +1031,14 @@ export async function startMock(options = {}) {
     // The signed note feeds the patient's running memory.
     const patient = state.patients.get(s.patient_id);
     const before = normaliseMemory(patient.memory);
-    patient.memory = normaliseMemory(fake.fakeMemory({ memory: before, note: clone(s.note), date: s.session_date, patient: briefOf(patient) }), before);
+    // The memory update is a model call and counts against the cap; past the cap the note is still signed.
+    let underCap = true;
+    try {
+      countGeneration(c.who);
+    } catch (_) {
+      underCap = false;
+    }
+    if (underCap) patient.memory = normaliseMemory(fake.fakeMemory({ memory: before, note: clone(s.note), date: s.session_date, patient: briefOf(patient) }), before);
     audit(c.who, "session.sign", "session", s.id);
     return { session: sessionAnswer(s) };
   });

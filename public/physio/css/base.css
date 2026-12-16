@@ -237,6 +237,7 @@ textarea {
   border: 0;
   cursor: pointer;
   font-size: var(--t0);
+  white-space: nowrap;
 }
 .frame-nav a[aria-current="page"] {
   background: var(--floor);
@@ -692,6 +693,9 @@ textarea {
   line-height: 1;
   margin-top: -1.1em;
   font-variant-numeric: tabular-nums;
+}
+.arc-read:empty {
+  margin-top: 0;
 }
 .arc-label {
   font-size: var(--t-1);

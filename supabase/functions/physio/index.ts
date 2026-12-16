@@ -1033,17 +1033,19 @@ async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: stri
   if (!fake) await addAudioUsage(p.id, seconds);
 
   const duration = stated ?? seconds;
-  const { error } = await db().from("physio_segments").upsert(
-    { session_id: s.id, seq, start_ms: Math.round(start * 1000), dur_ms: Math.round(duration * 1000), text: result.text, provider: result.provider },
-    { onConflict: "session_id,seq" },
-  );
-  if (error) throw dbFail("segment upsert", error);
-
+  // The session is written first: it answers 409 if the note was signed while the audio
+  // was being transcribed, so no text is added to a signed session's transcript.
   const patch: Row = { stt_provider: result.provider };
   if (s.status === "open") patch.status = "recording";
   const end = Math.round((start + duration) * 10) / 10;
   if (end > Number(s.duration_seconds ?? 0)) patch.duration_seconds = end;
   await updateSession(p.clinic_id, s.id, patch);
+
+  const { error } = await db().from("physio_segments").upsert(
+    { session_id: s.id, seq, start_ms: Math.round(start * 1000), dur_ms: Math.round(duration * 1000), text: result.text, provider: result.provider },
+    { onConflict: "session_id,seq" },
+  );
+  if (error) throw dbFail("segment upsert", error);
   return { seq, text: result.text, provider: result.provider };
 }
 
@@ -1109,7 +1111,9 @@ async function signSession(req: Request, p: Practitioner, id: string) {
   let memoryUpdated = false;
   try {
     const patient = await loadPatient(p.clinic_id, signed.patient_id);
-    const ctx = await aiContext(faking(req, p).ai);
+    // A paid model call like any other, so it counts against the daily cap. Past the cap
+    // the note is still signed; only the memory update is skipped.
+    const ctx = await startGeneration(req, p);
     const out = await updateMemory(ctx, { memory: normaliseMemory(patient.memory), note: signed.note, date: signed.session_date, patient: briefOf(patient) });
     // Passing the memory as it was keeps every earlier precaution and progress entry, whatever the model returned.
     const memory = normaliseMemory(out.value, normaliseMemory(patient.memory));
@@ -1146,6 +1150,36 @@ async function dropForeignVideoIds(clinicId: string, patientId: string, plan: Ro
   for (const e of exercises) if (e && e.video_id && !own.has(e.video_id)) e.video_id = null;
 }
 
+/**
+ * An exercise that is new to the saved plan must not take an id this patient used before
+ * (in the published plan, on a video or in their progress): the old video and ticks would
+ * reappear under a different exercise. The normaliser only avoids the saved plan's ids,
+ * and a model may pick any id, so such an exercise gets a fresh one here.
+ */
+async function retireReusedExerciseIds(clinicId: string, patientId: string, plan: Row, current: Row | null): Promise<void> {
+  const exercises: Row[] = Array.isArray(plan?.exercises) ? plan.exercises : [];
+  const kept = exerciseIds(current?.plan);
+  const fresh = exercises.filter((e) => e && typeof e.id === "string" && !kept.has(e.id));
+  if (!fresh.length) return;
+  const [videos, progress] = await Promise.all([
+    db().from("physio_videos").select("exercise_id").eq("clinic_id", clinicId).eq("patient_id", patientId),
+    db().from("physio_progress").select("exercise_id").eq("clinic_id", clinicId).eq("patient_id", patientId).order("day", { ascending: false }).limit(5000),
+  ]);
+  if (videos.error) throw dbFail("plan videos read", videos.error);
+  if (progress.error) throw dbFail("plan progress read", progress.error);
+  const used = new Set<string>(exerciseIds(current?.published_plan));
+  for (const r of [...(videos.data ?? []), ...(progress.data ?? [])]) used.add(r.exercise_id);
+  const taken = new Set<string>([...used, ...exercises.map((e) => e?.id)]);
+  for (const e of fresh) {
+    if (!used.has(e.id)) continue;
+    let id = "";
+    while (!id || taken.has(id)) id = `e${randomHex(4)}`;
+    taken.add(id);
+    e.id = id;
+    e.video_id = null;
+  }
+}
+
 async function generatePatientPlan(req: Request, p: Practitioner, id: string) {
   const patient = await loadPatient(p.clinic_id, id);
   const { data, error } = await db()
@@ -1165,6 +1199,7 @@ async function generatePatientPlan(req: Request, p: Practitioner, id: string) {
   const ctx = await startGeneration(req, p);
   const out = await generatePlan(ctx, { patient: briefOf(patient), sessions, current_plan: current && !isEmptyPlan(current.plan) ? current.plan : null });
   const plan = normalisePlan(out.value) as unknown as Row;
+  await retireReusedExerciseIds(p.clinic_id, patient.id, plan, current);
   await dropForeignVideoIds(p.clinic_id, patient.id, plan);
   return planAnswer(await savePlanRow(p.clinic_id, patient.id, plan, p.id));
 }
@@ -1177,6 +1212,7 @@ async function putPlan(req: Request, p: Practitioner, id: string) {
   // an id the plan already used: videos and the patient's progress hang off those ids.
   const current = await loadPlanRow(p.clinic_id, patient.id);
   const plan = normalisePlan(body.plan, current && !isEmptyPlan(current.plan) ? current.plan : null) as unknown as Row;
+  await retireReusedExerciseIds(p.clinic_id, patient.id, plan, current);
   await dropForeignVideoIds(p.clinic_id, patient.id, plan);
   // Saving never changes what the patient sees; that takes /plan/publish.
   return planAnswer(await savePlanRow(p.clinic_id, patient.id, plan, p.id));
@@ -1210,8 +1246,11 @@ async function describePatientExercise(req: Request, p: Practitioner, id: string
   const [row, videos, progress] = await Promise.all([
     loadPlanRow(p.clinic_id, patient.id),
     db().from("physio_videos").select("exercise_id").eq("clinic_id", p.clinic_id).eq("patient_id", patient.id),
-    db().from("physio_progress").select("exercise_id").eq("clinic_id", p.clinic_id).eq("patient_id", patient.id).limit(1000),
+    db().from("physio_progress").select("exercise_id").eq("clinic_id", p.clinic_id).eq("patient_id", patient.id).order("day", { ascending: false }).limit(5000),
   ]);
+  // Without the full list of used ids a new exercise could inherit an old video or progress.
+  if (videos.error) throw dbFail("exercise videos read", videos.error);
+  if (progress.error) throw dbFail("exercise progress read", progress.error);
   const used = new Set<string>([...exerciseIds(row?.plan), ...exerciseIds(row?.published_plan)]);
   for (const r of [...(videos.data ?? []), ...(progress.data ?? [])]) used.add(r.exercise_id);
   let exerciseId = typeof out.value?.id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(out.value.id) ? out.value.id : "";
@@ -1866,8 +1905,10 @@ Deno.serve(async (req: Request) => {
       console.error(`${req.method} ${loggable(route)} -> 504 upstream_timeout`);
       return fail(504, "upstream_timeout", "The AI service took too long to answer. Try again.");
     }
-    // The real message stays in the server log; the caller gets a plain sentence.
-    console.error(`${req.method} ${loggable(route)} -> 500 ${name}: ${err instanceof Error ? err.message.slice(0, 300) : "unknown"}`);
+    // The log gets the error's name and where in the code it was thrown, never its message:
+    // a message can quote what it failed on (a JSON parse error quotes the text, for example).
+    const at = err instanceof Error ? (err.stack ?? "").split("\n").find((l) => l.trim().startsWith("at "))?.trim().slice(0, 200) ?? "" : "";
+    console.error(`${req.method} ${loggable(route)} -> 500 ${name} ${at}`);
     return fail(500, "server_error", "Something went wrong on the server. Try again.");
   }
 });

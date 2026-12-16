@@ -9,6 +9,7 @@
     "test:api": "node api/live-api.test.mjs",
     "mock:physio": "node physio/mock-backend.mjs --port 4720",
     "test:physio-api": "node --test physio/api.test.mjs",
-    "test:physio-load": "node physio/load.mjs"
+    "test:physio-load": "node physio/load.mjs",
+    "test:physio-e2e": "node physio-e2e/run.mjs"
   }
 }

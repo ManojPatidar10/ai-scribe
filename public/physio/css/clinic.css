@@ -458,6 +458,7 @@
   display: inline-flex;
   align-items: center;
   min-height: 44px;
+  min-width: 44px;
   border-radius: var(--r-control);
   color: var(--ink-2);
   font-size: var(--t0);

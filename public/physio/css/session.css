@@ -449,6 +449,9 @@ body:has(.se-dock) .toast-host {
   margin-bottom: var(--s5);
 }
 .se-title-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   text-decoration: none;
 }
 .se-title-link:hover {

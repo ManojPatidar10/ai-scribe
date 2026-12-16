@@ -114,6 +114,11 @@
 .pl-pub h2 {
   font-size: var(--t2);
 }
+.pl-pub > p > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
 .pl-status-actions {
   display: flex;
   flex-wrap: wrap;
@@ -184,9 +189,16 @@
   font-size: var(--t0);
   color: var(--band-2);
 }
+/* Confirmations appear above the save bar rather than on top of it. */
+body:has(.pl-savebar) .toast-host {
+  bottom: calc(var(--s5) + 70px + env(safe-area-inset-bottom, 0px));
+}
 @media (min-width: 900px) {
   .pl-savebar {
     display: none;
+  }
+  body:has(.pl-savebar) .toast-host {
+    bottom: var(--s5);
   }
 }
 

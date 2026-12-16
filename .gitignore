@@ -5,3 +5,4 @@ node_modules
 .DS_Store
 tests/e2e/artifacts/
 supabase/.temp/
+tests/load-results.json

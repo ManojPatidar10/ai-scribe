@@ -437,7 +437,10 @@ const githubKeys = createRemoteJWKSet(new URL(`${GITHUB_ISSUER}/.well-known/jwks
  * True when `token` is an identity token that GitHub Actions signed for a workflow run
  * on the main branch of this app's repository, asked for with our audience.
  */
-export async function verifyGithubOidc(token: string): Promise<boolean> {
+const WORKFLOW_PREFIX = "ManojPatidar10/ai-scribe/.github/workflows/";
+const WORKFLOW_SUFFIX = "@refs/heads/main";
+
+export async function verifyGithubOidc(token: string, workflows: string[] = ["sync-keys.yml", "physio-live-tests.yml"]): Promise<boolean> {
   if (!token || token.length > 8192 || token.split(".").length !== 3) return false;
   try {
     // Cheap look first, so a token from anyone else does not cost a key download.
@@ -446,11 +449,17 @@ export async function verifyGithubOidc(token: string): Promise<boolean> {
       issuer: GITHUB_ISSUER,
       audience: GITHUB_AUDIENCE,
       algorithms: ["RS256"],
-      requiredClaims: ["exp", "iat", "repository", "ref"],
+      requiredClaims: ["exp", "iat", "repository", "ref", "job_workflow_ref", "event_name"],
       clockTolerance: 30,
     });
     if (payload.repository !== GITHUB_REPOSITORY || payload.ref !== GITHUB_REF) {
       console.error("admin token refused: wrong repository or branch");
+      return false;
+    }
+    // Only our own named workflows, and never runs started by someone else's pull request.
+    const allowed = workflows.map((w) => WORKFLOW_PREFIX + w + WORKFLOW_SUFFIX);
+    if (!allowed.includes(String(payload.job_workflow_ref)) || String(payload.event_name).startsWith("pull_request")) {
+      console.error("admin token refused: workflow not allowed");
       return false;
     }
     return true;
@@ -463,7 +472,7 @@ export async function verifyGithubOidc(token: string): Promise<boolean> {
 /** Admin routes: a GitHub identity token, or (unless `oidcOnly`) the self-test token header. */
 export async function requireAdmin(req: Request, opts: { oidcOnly?: boolean } = {}): Promise<"oidc" | "selftest"> {
   const token = bearer(req);
-  if (token && (await verifyGithubOidc(token))) return "oidc";
+  if (token && (await verifyGithubOidc(token, opts.oidcOnly ? ["sync-keys.yml"] : undefined))) return "oidc";
   if (!opts.oidcOnly) {
     const given = (req.headers.get("x-selftest-token") ?? "").trim();
     if (given && given.length <= 400) {

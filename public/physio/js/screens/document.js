@@ -131,6 +131,7 @@ function Editor({ id, doc }) {
   return html`<div class="page se-doc-page" ref=${root}>
     <div class="no-print">
       <${Back} patientId=${doc.patient_id} />
+      <h1 class="sr-only">${TYPE_WORDS[doc.type] || "Document"}</h1>
       <div class="se-doc-layout">
         <article class="sheet se-doc-paper">
           <${AutoText} className="se-doc-title" label="Document title" value=${title} onInput=${(text) => setTitle(text.replace(/\n+/g, " "))} />
