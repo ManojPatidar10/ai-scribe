@@ -30,6 +30,8 @@ export const AUTH_RATE_LIMIT = { attempts: 30, windowSeconds: 300 };
 
 // ---------------------------------------------------------------- small helpers
 
+const REGION = process.env.PHYSIO_REGION === "off" ? "" : process.env.PHYSIO_REGION || "ap-southeast-2";
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** The 6-digit code an authenticator app shows for a base32 key at a moment (TOTP, 30-second steps). */
@@ -204,6 +206,9 @@ export function createClient({ base, token = null, fake = null, timeoutMs = 30_0
    */
   async function request(method, path, options = {}) {
     const url = new URL(root + path);
+    // As the app does: run the backend next to its database (Sydney) wherever this test runs from.
+    // PHYSIO_REGION=off measures what a caller gets without it.
+    if (REGION && /\.supabase\.co$/.test(url.hostname)) url.searchParams.set("forceFunctionRegion", REGION);
     for (const [k, v] of Object.entries(options.query ?? {})) {
       if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
     }

@@ -1107,6 +1107,93 @@ async function runSize(size) {
     ok("a record can be deleted", (await card.locator(".og-score").first().innerText()).trim() === "3.5");
   });
 
+  // ------------------------------------------------------------------ 19. Google sign-in
+  await step("19 Google sign-in: connect, sign in, join by invite, and who is refused", async () => {
+    const googleCard = page.locator('section[aria-label="Google sign-in"]');
+    const useGoogle = (scope = page) => scope.getByRole("button", { name: "Continue with Google" });
+    await page.goto(`${base}/physio/#/clinic`);
+    await googleCard.waitFor();
+    ok("a password account starts with Google not connected", (await googleCard.getByRole("button", { name: "Connect Google" }).count()) === 1);
+
+    // Connecting needs the Google account of the same address.
+    mock.state.googleNext = { email: "someone.else@example.com", name: "Someone Else" };
+    let end = watch.allow(409, "/me/google");
+    await googleCard.getByRole("button", { name: "Connect Google" }).click();
+    await toast("different email address");
+    end();
+    await googleCard.waitFor();
+    ok("another person's Google account cannot be connected", (await apiGet("/me")).practitioner.google === false && (await hash()) === "#/clinic");
+    ok("the one-time code is gone from the address", !(await page.evaluate(() => location.search)));
+    mock.state.googleNext = { email, name: "Priya Raman" };
+    await googleCard.getByRole("button", { name: "Connect Google" }).click();
+    await toast("Google is connected");
+    await googleCard.getByRole("button", { name: "Disconnect Google" }).waitFor();
+    ok("the Google account of the same address connects", (await apiGet("/me")).practitioner.google === true);
+    await screen("google-connected");
+
+    // Now Google signs this person in.
+    await button("Sign out").click();
+    await heading("Sign in").waitFor();
+    await useGoogle().waitFor();
+    await screen("sign-in-with-google");
+    await useGoogle().click();
+    await page.locator("h1.cl-date-title").waitFor();
+    ok("Continue with Google signs in a connected account", (await hash()) === "#/" && (await sessionToken())?.access_token && !(await page.evaluate(() => location.search)));
+
+    // An invite for a new person, used with Google.
+    const invited = `google.${P}.${Date.now()}@example.com.au`;
+    await page.goto(`${base}/physio/#/clinic`);
+    await page.getByRole("heading", { name: "Invite a person" }).waitFor();
+    await page.getByLabel("Email address").fill(invited);
+    await page.getByRole("button", { name: "Make invite link" }).click();
+    await page.locator(".og-link").waitFor();
+    const link = (await page.locator(".og-link").innerText()).trim();
+
+    const ctx3 = await newContext();
+    const page3 = await ctx3.newPage();
+    const watch3 = watchPage(page3, P + " google person");
+    const notice = (words) => page3.locator(".notice.warn", { hasText: words });
+
+    mock.state.googleNext = { email: "stranger@example.com", name: "A Stranger" };
+    await page3.goto(`${base}/physio/`);
+    await page3.getByRole("heading", { name: "Sign in" }).waitFor();
+    end = watch3.allow(403, "/auth/google");
+    await useGoogle(page3).click();
+    await notice("There is no account for stranger@example.com").waitFor();
+    ok("a Google address with no account and no invite is refused, and told what to do", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
+    await screen("google-no-account", { scope: page3 });
+
+    mock.state.googleNext = { email: email2, name: "Tom Nguyen" };
+    await useGoogle(page3).click();
+    await notice("already has an account with a password").waitFor();
+    ok("an account made with a password is not opened by Google until its owner connects it", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
+
+    mock.state.googleNext = { email: "stranger@example.com", name: "A Stranger" };
+    await page3.goto(link);
+    await page3.getByRole("heading", { name: "Create your account" }).waitFor();
+    await useGoogle(page3).click();
+    await notice("different email address").waitFor();
+    end();
+    ok("an invite cannot be used with another Google address", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
+
+    mock.state.googleNext = { email: invited, name: "Gita Sharma" };
+    await page3.goto(link);
+    await page3.getByRole("heading", { name: "Create your account" }).waitFor();
+    await useGoogle(page3).click();
+    await page3.locator("h1.cl-date-title").waitFor();
+    const joined = JSON.parse(await page3.evaluate(() => localStorage.getItem("physio.practitioner")));
+    ok("the invited address joins the clinic with Google, with the name Google gave", joined?.name === "Gita Sharma" && joined?.email === invited && joined?.google === true && joined?.clinic?.name === "Harbourside Physio", JSON.stringify(joined).slice(0, 160));
+
+    mock.state.googleNext = null;
+    await page3.getByRole("button", { name: "Sign out" }).click();
+    await page3.getByRole("heading", { name: "Sign in" }).waitFor();
+    await useGoogle(page3).click();
+    await notice("cancelled or refused").waitFor();
+    ok("a sign-in cancelled at Google comes back with a message", true);
+    const stray = watch3.take();
+    ok("19 the Google person's page: no console errors or unexpected failed requests", stray.length === 0, stray.slice(0, 3).join(" | "));
+  });
+
   for (const c of contexts) await c.close().catch(() => {});
   await mock.close();
 }

@@ -3,6 +3,10 @@
 
 export const API_BASE = window.__PHYSIO_API_BASE__ || "https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio";
 
+// The backend runs wherever the caller is unless told otherwise, and the database is in Sydney.
+// Run next to the database: one long trip from the browser instead of one for every query.
+const REGION = window.__PHYSIO_API_BASE__ ? "" : "ap-southeast-2";
+
 export class ApiError extends Error {
   /**
    * @param {number} status HTTP status, or 0 when the request never reached the server
@@ -41,6 +45,7 @@ function write(key, value) {
 let memory = { session: read(KEY_SESSION), practitioner: read(KEY_WHO) };
 
 let leftWhy = "";
+let heldCode = null;
 
 /** Who is signed in. `auth.onChange(fn)` fires on sign-in, sign-out and profile changes. */
 export const auth = {
@@ -73,6 +78,19 @@ export const auth = {
     leftWhy = "";
     return why;
   },
+  /** A message for the sign-in screen, shown once. */
+  say(why) {
+    leftWhy = why;
+  },
+  /** The session of a sign-in that still needs the authenticator code (after Google). Taken once by the sign-in screen. */
+  holdCode(session) {
+    heldCode = session;
+  },
+  takeCode() {
+    const held = heldCode;
+    heldCode = null;
+    return held;
+  },
   onChange(fn) {
     listeners.add(fn);
     return () => listeners.delete(fn);
@@ -98,6 +116,7 @@ async function send(method, path, { body, query, raw, open = false, signal, toke
   for (const [k, v] of Object.entries(query || {})) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   }
+  if (REGION) url.searchParams.set("forceFunctionRegion", REGION);
   const headers = {};
   if (token) headers.authorization = "Bearer " + token;
   else if (!open && memory.session?.access_token) headers.authorization = "Bearer " + memory.session.access_token;
@@ -190,6 +209,24 @@ export const api = {
   async finishLogin(pending, code) {
     const data = await send("POST", "/auth/mfa/verify", { body: { code }, open: true, token: pending.access_token });
     auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  // Google sign-in. `providers` says whether it is switched on and where the browser goes to start it.
+  providers: () => send("GET", "/auth/providers", { open: true }),
+  async googleSignIn(details) {
+    const data = await send("POST", "/auth/google", { body: details, open: true });
+    if (data.mfa_required) return { needsCode: true, pending: data.session };
+    auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  async googleConnect(details) {
+    const data = await call("POST", "/me/google", { body: details });
+    auth.save(null, data.practitioner);
+    return data.practitioner;
+  },
+  async googleDisconnect() {
+    const data = await call("DELETE", "/me/google");
+    auth.save(null, data.practitioner);
     return data.practitioner;
   },
   twoStepStart: () => call("POST", "/me/two-step"),

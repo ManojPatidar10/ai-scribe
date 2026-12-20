@@ -9,8 +9,11 @@ import {
   hashToken,
   instant,
   inviteProblem,
+  googleName,
   isRole,
   isTimeZone,
+  strayGoogleUser,
+  VERIFIER_RE,
   localDay,
   normaliseSettings,
   overlaps,
@@ -182,3 +185,30 @@ test("visits: what the schedule shows", () => {
   assert.equal(visitState("cancelled", "signed"), "cancelled");
   assert.equal(visitState("no_show", null), "no_show");
 });
+
+test("google: the name comes from Google, else from the address", () => {
+  assert.equal(googleName({ email: "gita@example.com", user_metadata: { full_name: "  Gita   Sharma " } }), "Gita Sharma");
+  assert.equal(googleName({ email: "gita@example.com", user_metadata: { name: "Gita S" } }), "Gita S");
+  assert.equal(googleName({ email: "gita.sharma@example.com", user_metadata: {} }), "gita.sharma");
+  assert.equal(googleName({ email: "gita@example.com", user_metadata: null }), "gita");
+  assert.equal(googleName({}), "New person");
+  assert.equal(googleName({ user_metadata: { full_name: "x".repeat(300) } }).length, 120);
+});
+
+test("google: only a person made minutes ago with no way in but Google may be removed", () => {
+  const now = Date.parse("2027-01-15T10:00:00Z");
+  const fresh = "2027-01-15T09:58:00Z";
+  assert.equal(strayGoogleUser({ created_at: fresh, app_metadata: { providers: ["google"] }, identities: [{ provider: "google" }] }, now), true);
+  assert.equal(strayGoogleUser({ created_at: fresh, app_metadata: { providers: ["email", "google"] }, identities: [{ provider: "email" }, { provider: "google" }] }, now), false, "an account with a password is never removed");
+  assert.equal(strayGoogleUser({ created_at: "2027-01-15T09:40:00Z", app_metadata: { providers: ["google"] }, identities: [{ provider: "google" }] }, now), false, "nor one older than ten minutes");
+  assert.equal(strayGoogleUser({ created_at: fresh, app_metadata: {}, identities: [] }, now), false, "nor one whose way in is unknown");
+  assert.equal(strayGoogleUser({ created_at: "not a date", app_metadata: { providers: ["google"] } }, now), false);
+  assert.equal(strayGoogleUser({ created_at: "2027-01-15T11:00:00Z", app_metadata: { providers: ["google"] } }, now), false, "nor one dated in the future");
+});
+
+test("google: the browser's secret is 43 to 128 URL-safe characters", () => {
+  assert.equal(VERIFIER_RE.test("a".repeat(43)), true);
+  assert.equal(VERIFIER_RE.test("A-b_c.d~0".repeat(10)), true);
+  for (const v of ["a".repeat(42), "a".repeat(129), "a".repeat(50) + "+", "a".repeat(50) + " ", ""]) assert.equal(VERIFIER_RE.test(v), false);
+});
+

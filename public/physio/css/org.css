@@ -537,3 +537,24 @@
 .og-history .og-log {
   margin: 0;
 }
+
+/* ---------------------------------------------------------------- "or" between two ways to sign in */
+
+.og-or {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  color: var(--ink-2, #4a646c);
+  font-size: 0.875rem;
+}
+.og-or::before,
+.og-or::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--line, #d5dee0);
+}
+
+/* A long email address may break anywhere rather than push the page wider than the phone. */
+.og-break {
+  overflow-wrap: anywhere;
+}

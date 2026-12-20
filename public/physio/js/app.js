@@ -3,6 +3,7 @@ import { html, render, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
 import { Busy, navigate, Notice, toast, ToastHost, useRoute } from "/physio/js/ui.js";
 import { outbox } from "/physio/js/outbox.js";
+import { takeGoogleReturn } from "/physio/js/google.js";
 
 outbox.tidy();
 
@@ -149,6 +150,57 @@ function Frame({ nav, children }) {
     <main>${children}</main></div>`;
 }
 
+/**
+ * Finishes a return from Google before the first screen is drawn: signs in (or joins with
+ * an invite), or connects Google to the account that is already signed in. Answers a
+ * message to show once the app is on screen, if there is one.
+ */
+async function finishGoogle(back) {
+  const connecting = back.pending?.mode === "connect" && auth.signedIn();
+  // Connecting was started from the profile: go back there whatever happens.
+  if (connecting) navigate("/clinic", { replace: true });
+  if (back.error || !back.code || !back.pending?.verifier) {
+    if (auth.signedIn()) return "Google was not connected. Try again.";
+    auth.say(back.error ? "Google sign-in was cancelled or refused. Try again." : "The Google sign-in did not finish. Start again.");
+    navigate("/login", { replace: true });
+    return "";
+  }
+  const { verifier, invite_token, invite_code, clinic_name } = back.pending;
+  try {
+    if (connecting) {
+      await api.googleConnect({ code: back.code, code_verifier: verifier });
+      return "Google is connected. You can now sign in with Google.";
+    }
+    const result = await api.googleSignIn({ code: back.code, code_verifier: verifier, invite_token, invite_code, clinic_name });
+    if (result?.needsCode) {
+      auth.holdCode(result.pending);
+      navigate("/login", { replace: true });
+    } else navigate("/", { replace: true });
+    return "";
+  } catch (err) {
+    const message = err?.message || "The Google sign-in did not finish. Start again.";
+    if (auth.signedIn()) return message;
+    auth.say(message);
+    navigate("/login", { replace: true });
+    return "";
+  }
+}
+
+function Start() {
+  const [back] = useState(() => takeGoogleReturn());
+  const [ready, setReady] = useState(!back);
+  useEffect(() => {
+    if (!back) return;
+    finishGoogle(back).then((say) => {
+      setReady(true);
+      // The place that shows messages exists only once the app is drawn.
+      if (say) setTimeout(() => toast(say), 100);
+    });
+  }, []);
+  if (!ready) return html`<p class="page muted" role="status">Finishing the Google sign-in</p>`;
+  return html`<${App} />`;
+}
+
 function App() {
   const { path, query } = useRoute();
   const [, bump] = useState(0);
@@ -178,4 +230,4 @@ function App() {
 
 const root = document.getElementById("app");
 root.textContent = "";
-render(html`<${App} />`, root);
+render(html`<${Start} />`, root);

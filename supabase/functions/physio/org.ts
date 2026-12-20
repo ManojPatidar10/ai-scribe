@@ -255,3 +255,30 @@ export function visitState(status: unknown, sessionStatus: unknown): "cancelled"
   if (typeof sessionStatus === "string" && sessionStatus) return "to_sign";
   return "booked";
 }
+
+// ---------------------------------------------------------------- Google sign-in
+
+/** The secret the browser keeps while it is away at Google (PKCE code verifier). */
+export const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+
+/** The name to give a person who arrives through Google: what Google says, else the start of their address. */
+export function googleName(user: { email?: unknown; user_metadata?: Record<string, unknown> | null }): string {
+  const meta = user.user_metadata ?? {};
+  const said = [meta.full_name, meta.name].find((v) => typeof v === "string" && v.trim());
+  const name = (typeof said === "string" ? said : String(user.email ?? "").split("@")[0]).replace(/\s+/g, " ").trim();
+  return (name || "New person").slice(0, 120);
+}
+
+/**
+ * Whether the sign-in service made this person just now for a Google sign-in, so that
+ * removing them loses nothing: they are minutes old and have no way in but Google.
+ */
+export function strayGoogleUser(user: { created_at?: unknown; identities?: unknown; app_metadata?: Record<string, unknown> | null }, now = Date.now()): boolean {
+  const made = Date.parse(String(user.created_at ?? ""));
+  if (!Number.isFinite(made) || now - made > 10 * 60_000 || now - made < -60_000) return false;
+  const providers = Array.isArray(user.app_metadata?.providers) ? (user.app_metadata!.providers as unknown[]) : [];
+  const identities = Array.isArray(user.identities) ? (user.identities as { provider?: unknown }[]) : [];
+  const all = [...providers, ...identities.map((i) => i?.provider)];
+  return all.length > 0 && all.every((p) => p === "google");
+}
+

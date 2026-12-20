@@ -19,11 +19,11 @@ import http from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64, totp } from "./lib.mjs";
 import { outcomeFields, outcomeScore, patientScores } from "../../supabase/functions/physio/outcomes.ts";
 import {
-  DEFAULT_SETTINGS, FRONT_DESK_PATIENT_FIELDS, frontDeskMay, INVITE_TOKEN_RE, inviteProblem, localDay, overlaps, RESET_MINUTES, seesPatient, settingsChange,
+  DEFAULT_SETTINGS, FRONT_DESK_PATIENT_FIELDS, frontDeskMay, googleName, INVITE_TOKEN_RE, VERIFIER_RE, inviteProblem, localDay, overlaps, RESET_MINUTES, seesPatient, settingsChange,
   twoStepSetupRoute, visitFields, visitRange, visitState,
 } from "../../supabase/functions/physio/org.ts";
 
@@ -361,6 +361,8 @@ function newState() {
     patients: new Map(), sessions: new Map(), plans: new Map(), documents: new Map(), videos: new Map(),
     progress: new Map(), usage: new Map(), daySummaries: new Map(), audit: [],
     visits: new Map(), invites: new Map(), files: new Map(), resets: new Map(), outcomes: new Map(),
+    googleNext: null,          // { email, name }: the Google account the next visit to /__auth/authorize signs in as
+    googleCodes: new Map(),    // one-time codes handed back from the stand-in for Google
     calls: [],                 // the last 500 requests: { at, method, path, route, status, ms }
     callCounts: new Map(),     // "METHOD /pattern" -> how many times it was called
     chunks: [],                // the last 200 transcribe uploads, as inspected
@@ -479,7 +481,7 @@ export async function startMock(options = {}) {
 
   const practitionerAnswer = (p) => {
     const clinic = state.clinics.get(p.clinic_id);
-    return { id: p.id, name: p.name, email: p.email, role: p.role, two_step: Boolean(p.two_step), clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null, settings: clinic.settings } };
+    return { id: p.id, name: p.name, email: p.email, role: p.role, two_step: Boolean(p.two_step), google: Boolean(p.google), clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null, settings: clinic.settings } };
   };
   /** `full` is false for the session the password step gives someone with two-step sign-in: it opens nothing until the code is given. */
   function newTokens(practitioner, full = !practitioner.two_step) {
@@ -497,7 +499,7 @@ export async function startMock(options = {}) {
     return clinic;
   }
   function createAccount({ name, email, password, clinic, role }) {
-    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso(), suspended_at: null, two_step: false, factor: null, last_login_at: nowIso() };
+    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso(), suspended_at: null, two_step: false, factor: null, google: false, last_login_at: nowIso() };
     state.practitioners.set(p.id, p);
     return p;
   }
@@ -706,16 +708,8 @@ export async function startMock(options = {}) {
 
   // -- accounts (the same checks, in the same order, as auth.ts)
 
-  route("POST", "/auth/signup", "public", async (c) => {
-    const body = c.json();
-    const name = typeof body.name === "string" ? body.name.replace(/\s+/g, " ").trim() : "";
-    if (!name) throw bad("Enter your name.");
-    if (name.length > 120) throw bad("That name is too long. Use 120 characters or fewer.");
-    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    if (!email || email.length > 254 || !EMAIL_RE.test(email)) throw bad("Enter a valid email address.");
-    const password = typeof body.password === "string" ? body.password : "";
-    if (password.length < 10) throw bad("Use a password of at least 10 characters.");
-    if (password.length > 72) throw bad("Use a password of 72 characters or fewer.");
+  /** Where a new person belongs: a personal invite, a clinic's join code, or the app's invite code for a new clinic. */
+  async function placeNew(body, email, name) {
     const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
     const join = normaliseJoinCode(body.join_code);
     const personal = typeof body.invite_token === "string" ? body.invite_token.trim() : "";
@@ -752,6 +746,20 @@ export async function startMock(options = {}) {
       if (clinicName.length > 120) throw bad("That clinic name is too long. Use 120 characters or fewer.");
       if (!clinicName) clinicName = `${name}'s clinic`.slice(0, 120);
     }
+    return { clinic, clinicName, invited };
+  }
+
+  route("POST", "/auth/signup", "public", async (c) => {
+    const body = c.json();
+    const name = typeof body.name === "string" ? body.name.replace(/\s+/g, " ").trim() : "";
+    if (!name) throw bad("Enter your name.");
+    if (name.length > 120) throw bad("That name is too long. Use 120 characters or fewer.");
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!email || email.length > 254 || !EMAIL_RE.test(email)) throw bad("Enter a valid email address.");
+    const password = typeof body.password === "string" ? body.password : "";
+    if (password.length < 10) throw bad("Use a password of at least 10 characters.");
+    if (password.length > 72) throw bad("Use a password of 72 characters or fewer.");
+    const { clinic, clinicName, invited } = await placeNew(body, email, name);
     if ([...state.practitioners.values()].some((p) => p.email === email)) throw new HttpError(409, "email_taken", "An account with this email address already exists. Sign in instead.");
     authAttempt();
     const p = createAccount({ name, email, password, clinic: clinic ?? createClinic(clinicName, false), role: clinic ? (invited?.role ?? "member") : "owner" });
@@ -780,6 +788,58 @@ export async function startMock(options = {}) {
     audit(p, "login", "practitioner", p.id);
     if (p.two_step) return { session: newTokens(p, false), practitioner: practitionerAnswer(p), mfa_required: true };
     return { session: newTokens(p), practitioner: practitionerAnswer(p) };
+  });
+
+  // ---- Google sign-in. /__auth/authorize stands in for the sign-in service and Google together.
+
+  const challengeOf = (verifier) => createHash("sha256").update(verifier).digest("base64url");
+  /** Exchanges a one-time code and the browser's secret for the Google identity. A code works once, for five minutes. */
+  const googleIdentity = async (body) => {
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const verifier = typeof body.code_verifier === "string" ? body.code_verifier.trim() : "";
+    const held = state.googleCodes.get(code);
+    state.googleCodes.delete(code);
+    if (!held || Date.now() - held.at > 5 * 60_000 || !VERIFIER_RE.test(verifier) || challengeOf(verifier) !== held.challenge) {
+      await sleep(config.failDelayMs);
+      throw new HttpError(400, "google_failed", "The Google sign-in did not finish, or took too long. Start again.");
+    }
+    return held;
+  };
+  route("GET", "/auth/providers", "public", (c) => ({ google: config.google !== false, authorize_url: `${c.origin}/__auth/authorize` }));
+  route("POST", "/auth/google", "public", async (c) => {
+    const body = c.json();
+    const who = await googleIdentity(body);
+    let p = [...state.practitioners.values()].find((x) => x.email === who.email);
+    if (p && !p.google) {
+      throw new HttpError(403, "google_not_connected", "This email address already has an account with a password. Sign in with the password, then connect Google under Your profile.");
+    }
+    if (!p) {
+      const hasInvite = ["invite_token", "invite_code", "join_code"].some((key) => typeof body[key] === "string" && body[key].trim());
+      if (!hasInvite) throw new HttpError(403, "no_account", `There is no account for ${who.email} yet. Open the invite link from your clinic owner and choose Continue with Google there.`);
+      const name = googleName({ email: who.email, user_metadata: { full_name: who.name } });
+      const { clinic, clinicName, invited } = await placeNew(body, who.email, name);
+      p = createAccount({ name, email: who.email, password: randomToken(24), clinic: clinic ?? createClinic(clinicName, false), role: clinic ? (invited?.role ?? "member") : "owner" });
+      p.google = true;
+      if (invited) invited.used_at = nowIso();
+      audit(p, "signup", "practitioner", p.id, { via: "google" });
+    }
+    if (p.suspended_at) throw new HttpError(403, "suspended", "Your access to this clinic has been turned off. Ask the clinic owner.");
+    p.last_login_at = nowIso();
+    audit(p, "login", "practitioner", p.id, { via: "google" });
+    if (p.two_step) return { session: newTokens(p, false), practitioner: practitionerAnswer(p), mfa_required: true };
+    return { session: newTokens(p), practitioner: practitionerAnswer(p) };
+  });
+  route("POST", "/me/google", "user", async (c) => {
+    const who = await googleIdentity(c.json());
+    if (who.email !== c.who.email) throw new HttpError(409, "google_other_account", `That Google account is for a different email address. Choose the Google account for ${c.who.email}.`);
+    c.who.google = true;
+    audit(c.who, "google.connect", "practitioner", c.who.id);
+    return { practitioner: practitionerAnswer(c.who) };
+  });
+  route("DELETE", "/me/google", "user", (c) => {
+    c.who.google = false;
+    audit(c.who, "google.disconnect", "practitioner", c.who.id);
+    return { practitioner: practitionerAnswer(c.who) };
   });
 
   // ---- two-step sign-in and passwords
@@ -2137,6 +2197,21 @@ export async function startMock(options = {}) {
       if (/^\/__(state|latency|fail|reset)$/.test(local)) {
         await readBody(req, MAX_JSON_BYTES);
         return send(res, 200, control(local.slice(3), url));
+      }
+      if (path === "/__auth/authorize") {
+        // The real one shows Google's page; this one signs in at once as the account the test chose.
+        const back = new URL(url.searchParams.get("redirect_to") || "/physio/", `http://${req.headers.host}`);
+        const who = state.googleNext;
+        if (url.searchParams.get("provider") !== "google" || !who || !url.searchParams.get("code_challenge") || url.searchParams.get("code_challenge_method") !== "s256") {
+          back.searchParams.set("error", "access_denied");
+          back.searchParams.set("error_description", "The sign-in was cancelled");
+        } else {
+          const code = randomToken(18);
+          state.googleCodes.set(code, { email: String(who.email).toLowerCase(), name: who.name ?? "", challenge: url.searchParams.get("code_challenge"), at: Date.now() });
+          back.searchParams.set("code", code);
+        }
+        res.writeHead(302, { location: back.toString(), "cache-control": "no-store" });
+        return res.end();
       }
       if (path.startsWith("/__storage/")) return await storage(req, res, url);
       if (inApi) return await api(req, res, url, local);

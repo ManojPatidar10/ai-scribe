@@ -10,7 +10,7 @@
 import { createRemoteJWKSet, decodeJwt, jwtVerify } from "npm:jose@5";
 import { HttpError, timingSafeEqual } from "../scribe/util.ts";
 import { audit, authService, db, dbFail, getSecret, publicClient, type Row } from "./db.ts";
-import { type ClinicSettings, hashToken, INVITE_TOKEN_RE, inviteProblem, normaliseSettings, type Role } from "./org.ts";
+import { type ClinicSettings, googleName, hashToken, INVITE_TOKEN_RE, inviteProblem, normaliseSettings, type Role, strayGoogleUser, VERIFIER_RE } from "./org.ts";
 
 export interface Practitioner {
   id: string;
@@ -22,6 +22,8 @@ export interface Practitioner {
   suspended: boolean;
   /** Signs in with a code from an authenticator app as well as a password. */
   two_step: boolean;
+  /** May sign in with Google: the account was made with Google, or its owner connected Google while signed in. */
+  google: boolean;
   clinic: { id: string; name: string; join_code: string; is_test: boolean; settings: ClinicSettings };
 }
 
@@ -38,6 +40,7 @@ export interface PractitionerAnswer {
   email: string;
   role: Role;
   two_step: boolean;
+  google: boolean;
   clinic: { id: string; name: string; join_code: string | null; settings: ClinicSettings };
 }
 
@@ -123,23 +126,16 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
     const hit = practitionerCache.get(userId);
     if (hit && Date.now() - hit.at < PRACTITIONER_TTL_MS) return hit.value;
   }
+  // One round trip: the person and, through the foreign key, their clinic.
   const { data: row, error } = await db()
     .from("physio_practitioners")
-    .select("id,clinic_id,email,name,role,suspended_at,two_step_at")
+    .select("id,clinic_id,email,name,role,suspended_at,two_step_at,google_at,clinic:physio_clinics(id,name,join_code,is_test,settings)")
     .eq("id", userId)
     .maybeSingle();
   if (error) throw dbFail("practitioner read", error);
-  if (!row) {
-    practitionerCache.delete(userId);
-    return null;
-  }
-  const { data: clinic, error: clinicError } = await db()
-    .from("physio_clinics")
-    .select("id,name,join_code,is_test,settings")
-    .eq("id", row.clinic_id)
-    .maybeSingle();
-  if (clinicError) throw dbFail("clinic read", clinicError);
-  if (!clinic) {
+  // deno-lint-ignore no-explicit-any
+  const clinic: any = Array.isArray(row?.clinic) ? row?.clinic[0] : row?.clinic;
+  if (!row || !clinic) {
     practitionerCache.delete(userId);
     return null;
   }
@@ -151,6 +147,7 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
     role: row.role === "owner" ? "owner" : row.role === "front_desk" ? "front_desk" : "member",
     suspended: Boolean(row.suspended_at),
     two_step: Boolean(row.two_step_at),
+    google: Boolean(row.google_at),
     clinic: { id: clinic.id, name: clinic.name, join_code: clinic.join_code, is_test: clinic.is_test === true, settings: normaliseSettings(clinic.settings) },
   };
   if (practitionerCache.size > 2000) practitionerCache.clear();
@@ -166,6 +163,7 @@ export function practitionerAnswer(p: Practitioner): PractitionerAnswer {
     email: p.email,
     role: p.role,
     two_step: p.two_step,
+    google: p.google,
     clinic: { id: p.clinic.id, name: p.clinic.name, join_code: p.role === "owner" ? p.clinic.join_code : null, settings: p.clinic.settings },
   };
 }
@@ -187,7 +185,10 @@ export async function requirePractitioner(req: Request): Promise<Practitioner> {
   const token = bearer(req);
   if (!token || token.length > 4096) throw signInAgain();
   // getUser(jwt) only asks the auth server about this token; it does not sign the admin client in.
-  const { data, error } = await db().auth.getUser(token);
+  // The person's row is read at the same time, by the id the token claims. It is used only if the
+  // sign-in service then confirms that id, so an unchecked token learns nothing.
+  const claimed = tokenClaim(token, "sub");
+  const [{ data, error }, guess] = await Promise.all([db().auth.getUser(token), claimed ? loadPractitioner(claimed).catch(() => null) : Promise.resolve(null)]);
   if (error || !data?.user?.id) {
     const status = Number((error as { status?: number } | null)?.status ?? 0);
     // An auth server that is down must not look like "you are signed out".
@@ -199,7 +200,7 @@ export async function requirePractitioner(req: Request): Promise<Practitioner> {
   }
   // A person with two-step sign-in on must have given the code in this session.
   if (verifiedFactor(data.user) && tokenLevel(token) !== "aal2") throw codeNeeded();
-  const practitioner = await loadPractitioner(data.user.id);
+  const practitioner = guess && guess.id === data.user.id ? guess : await loadPractitioner(data.user.id);
   if (!practitioner) throw signInAgain();
   if (practitioner.suspended) throw accessOff();
   return practitioner;
@@ -219,16 +220,19 @@ function verifiedFactor(user: any): string | null {
   return factors.find((f: any) => f?.status === "verified" && (f?.factor_type ?? "totp") === "totp")?.id ?? null;
 }
 
-/** "aal2" once a code was given in this session. Read from a token the sign-in service has already checked. */
-function tokenLevel(token: string): string {
+/** One claim of a token, as text. The token is not checked here: trust the value only once the sign-in service has accepted the token. */
+function tokenClaim(token: string, name: string): string {
   try {
     const part = token.split(".")[1] ?? "";
     const padded = part.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (part.length % 4)) % 4);
-    return String(JSON.parse(atob(padded)).aal ?? "");
+    return String(JSON.parse(atob(padded))[name] ?? "");
   } catch (_) {
     return "";
   }
 }
+
+/** "aal2" once a code was given in this session. Read from a token the sign-in service has already checked. */
+const tokenLevel = (token: string): string => tokenClaim(token, "aal");
 
 /** One call to the sign-in service as the user. status 0 means it did not answer. */
 // deno-lint-ignore no-explicit-any
@@ -402,6 +406,8 @@ interface NewAccount {
   name: string;
   email: string;
   password: string;
+  /** The sign-in service already has this person (they came through Google): no password account is made. */
+  userId?: string;
   /** Join this clinic... */
   joinClinicId?: string;
   /** ...in this role (a therapist when not given)... */
@@ -428,7 +434,9 @@ async function removeAccount(userId: string | null, clinicId: string | null): Pr
  * ones are undone so the email address is not left stranded.
  */
 export async function createAccount(input: NewAccount): Promise<{ userId: string; clinicId: string; createdClinic: boolean }> {
-  const { data, error } = await db().auth.admin.createUser({ email: input.email, password: input.password, email_confirm: true });
+  const { data, error } = input.userId
+    ? { data: { user: { id: input.userId } }, error: null }
+    : await db().auth.admin.createUser({ email: input.email, password: input.password, email_confirm: true });
   if (error || !data?.user?.id) {
     const status = Number((error as { status?: number } | null)?.status ?? 0);
     const code = String((error as { code?: string } | null)?.code ?? "");
@@ -473,10 +481,12 @@ export async function createAccount(input: NewAccount): Promise<{ userId: string
       name: input.name,
       role: createdClinicId ? "owner" : (input.role ?? "member"),
       last_login_at: new Date().toISOString(), // signing up signs the person in
+      google_at: input.userId ? new Date().toISOString() : null,
     });
     if (rowError) throw dbFail("practitioner insert", rowError);
   } catch (err) {
-    await removeAccount(userId, createdClinicId);
+    // A person who came through Google is left with the sign-in service; the caller decides about them.
+    await removeAccount(input.userId ? null : userId, createdClinicId);
     throw err;
   }
   return { userId, clinicId, createdClinic: Boolean(createdClinicId) };
@@ -484,16 +494,12 @@ export async function createAccount(input: NewAccount): Promise<{ userId: string
 
 // ---------------------------------------------------------------- public auth routes
 
-/** POST /auth/signup */
-export async function signup(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
-  const name = cleanName(body.name);
-  if (!name) throw new HttpError(400, "bad_request", "Enter your name.");
-  if (name.length > 120) throw new HttpError(400, "bad_request", "That name is too long. Use 120 characters or fewer.");
-  const email = requireEmail(body.email);
-  const password = typeof body.password === "string" ? body.password : "";
-  if (password.length < MIN_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of at least ${MIN_PASSWORD} characters.`);
-  if (password.length > MAX_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of ${MAX_PASSWORD} characters or fewer.`);
-
+/**
+ * Works out where a new person belongs from what they sent: a personal invite, a clinic's
+ * join code, or the app's invite code for a new clinic. Fills in `account` and answers the
+ * id of the personal invite that was used, if any. The same rules for a password and for Google.
+ */
+async function placeNewPerson(body: Row, account: NewAccount): Promise<string | null> {
   const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
   const join = normaliseJoinCode(body.join_code);
   // A personal invite: a link the clinic owner made for one email address.
@@ -502,7 +508,7 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
   if (given === 0) throw new HttpError(400, "bad_request", "Enter an invite code to start a clinic, or a join code to join one.");
   if (given > 1) throw new HttpError(400, "bad_request", "Enter an invite code or a join code, not both.");
 
-  const account: NewAccount = { name, email, password };
+  const { name, email } = account;
   let inviteId: string | null = null;
   if (personal) {
     const stale = async () => {
@@ -548,6 +554,21 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
     if (!clinicName) clinicName = `${name}'s clinic`.slice(0, 120);
     account.newClinic = { name: clinicName, is_test: false };
   }
+  return inviteId;
+}
+
+/** POST /auth/signup */
+export async function signup(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+  const name = cleanName(body.name);
+  if (!name) throw new HttpError(400, "bad_request", "Enter your name.");
+  if (name.length > 120) throw new HttpError(400, "bad_request", "That name is too long. Use 120 characters or fewer.");
+  const email = requireEmail(body.email);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (password.length < MIN_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of at least ${MIN_PASSWORD} characters.`);
+  if (password.length > MAX_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of ${MAX_PASSWORD} characters or fewer.`);
+
+  const account: NewAccount = { name, email, password };
+  const inviteId = await placeNewPerson(body, account);
 
   const made = await createAccount(account);
   let session: SessionTokens;
@@ -583,6 +604,151 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
   return { session, practitioner: practitionerAnswer(practitioner) };
 }
 
+/** What every sign-in does once the person is known: the time, the clinic's rule on old transcripts, the log. All at once. */
+async function recordSignIn(practitioner: Practitioner, via: "password" | "google"): Promise<void> {
+  const keep = practitioner.clinic.settings.transcript_days;
+  const [seen, purge] = await Promise.all([
+    db().from("physio_practitioners").update({ last_login_at: new Date().toISOString() }).eq("id", practitioner.id),
+    // The clinic's rule on old transcripts is carried out whenever someone signs in. It never holds a sign-in up.
+    keep > 0 ? db().rpc("physio_purge_transcripts", { p_clinic: practitioner.clinic_id, p_days: keep }) : Promise.resolve({ error: null }),
+    audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id, meta: via === "google" ? { via } : undefined }),
+  ]);
+  if (seen.error) console.error(`login: could not record the sign-in time: ${seen.error.code ?? "?"}`);
+  if (purge.error) console.error(`login: transcript purge failed: ${purge.error.code ?? "?"}`);
+}
+
+// ---------------------------------------------------------------- Google sign-in
+//
+// The browser goes to the sign-in service's /authorize, on to Google, and comes back to the app
+// with a one-time code. The code is exchanged here, with the secret the browser kept (PKCE), so
+// the session never travels in an address. The app's own rules then apply: an account needs an
+// invite, exactly as with a password, and an account made with a password accepts Google only
+// after its owner connects Google while signed in. (Password accounts' addresses are not checked
+// by email, so the first to click "Google" for an address must not be handed someone else's account.)
+
+let providersSeen: { at: number; google: boolean } | null = null;
+
+/** GET /auth/providers  Whether Google sign-in is switched on in the sign-in service. Asked at most once in five minutes. */
+export async function signInProviders(): Promise<{ google: boolean; authorize_url: string }> {
+  const { url, key } = authService();
+  const answer = (google: boolean) => ({ google, authorize_url: `${url}/authorize` });
+  if (providersSeen && Date.now() - providersSeen.at < 5 * 60_000) return answer(providersSeen.google);
+  try {
+    const res = await fetch(`${url}/settings`, { headers: { apikey: key }, signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) return answer(providersSeen?.google ?? false);
+    providersSeen = { at: Date.now(), google: (await res.json())?.external?.google === true };
+  } catch (_) {
+    return answer(providersSeen?.google ?? false);
+  }
+  return answer(providersSeen.google);
+}
+
+/** Exchanges the one-time code from Google's return for a session. Throws 400 `google_failed` when it is stale or was used. */
+// deno-lint-ignore no-explicit-any
+async function googleSession(body: Row): Promise<{ session: SessionTokens; user: any }> {
+  const failed = () => new HttpError(400, "google_failed", "The Google sign-in did not finish, or took too long. Start again.");
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  const verifier = typeof body.code_verifier === "string" ? body.code_verifier.trim() : "";
+  if (!code || code.length > 500 || !VERIFIER_RE.test(verifier)) throw failed();
+  const { url, key } = authService();
+  let status = 0;
+  // deno-lint-ignore no-explicit-any
+  let data: any = null;
+  try {
+    const res = await fetch(`${url}/token?grant_type=pkce`, {
+      method: "POST",
+      headers: { apikey: key, "content-type": "application/json" },
+      body: JSON.stringify({ auth_code: code, code_verifier: verifier }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    status = res.status;
+    data = await res.json().catch(() => null);
+  } catch (_) {
+    status = 0;
+  }
+  const session = toTokens(data);
+  if (status !== 200 || !session || !data?.user?.id) {
+    const unavailable = authServiceError(status);
+    if (unavailable) throw unavailable;
+    await sleep(FAIL_DELAY_MS);
+    throw failed();
+  }
+  return { session, user: data.user };
+}
+
+/** Removes a person the sign-in service made a moment ago for a Google address that has no account here. */
+// deno-lint-ignore no-explicit-any
+async function dropStray(user: any): Promise<void> {
+  if (!strayGoogleUser(user)) return;
+  const { error } = await db().auth.admin.deleteUser(user.id);
+  if (error) console.error(`google: could not remove an unused sign-in: status ${(error as { status?: number }).status ?? "?"}`);
+}
+
+/** POST /auth/google  { code, code_verifier, invite_token? | invite_code?, clinic_name? } */
+export async function googleSignIn(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer; mfa_required?: true }> {
+  const { session, user } = await googleSession(body);
+  const email = cleanEmail(user.email);
+  let practitioner = await loadPractitioner(user.id, true);
+  if (practitioner && !practitioner.google) {
+    throw new HttpError(403, "google_not_connected", "This email address already has an account with a password. Sign in with the password, then connect Google under Your profile.");
+  }
+  if (!practitioner) {
+    // New here: an account needs an invite, exactly as with a password.
+    const hasInvite = ["invite_token", "invite_code", "join_code"].some((key) => typeof body[key] === "string" && (body[key] as string).trim());
+    try {
+      if (!email) throw new HttpError(400, "google_failed", "Google did not share an email address. Start again and allow it.");
+      if (!hasInvite) {
+        throw new HttpError(403, "no_account", `There is no account for ${email} yet. Open the invite link from your clinic owner and choose Continue with Google there.`);
+      }
+      const account: NewAccount = { name: googleName(user), email, password: "", userId: user.id };
+      const inviteId = await placeNewPerson(body, account);
+      const made = await createAccount(account);
+      practitioner = await loadPractitioner(user.id, true);
+      if (!practitioner) throw new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
+      if (inviteId) {
+        const { error } = await db().from("physio_invites").update({ used_at: new Date().toISOString() }).eq("id", inviteId).is("used_at", null);
+        if (error) console.error(`google: could not mark invite used: ${error.code ?? "?"}`);
+      }
+      await audit({
+        clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "signup", entity: "practitioner", entity_id: practitioner.id,
+        meta: { role: practitioner.role, new_clinic: made.createdClinic, invited: Boolean(inviteId), via: "google" },
+      });
+    } catch (err) {
+      if (!practitioner) await dropStray(user);
+      throw err;
+    }
+  }
+  if (practitioner.suspended) throw accessOff();
+  await recordSignIn(practitioner, "google");
+  // Two-step sign-in applies to Google as well: this session opens nothing until the code is given.
+  if (verifiedFactor(user) && tokenLevel(session.access_token) !== "aal2") return { session, practitioner: practitionerAnswer(practitioner), mfa_required: true };
+  return { session, practitioner: practitionerAnswer(practitioner) };
+}
+
+async function markGoogle(p: Practitioner, on: boolean): Promise<{ practitioner: PractitionerAnswer }> {
+  const { error } = await db().from("physio_practitioners").update({ google_at: on ? new Date().toISOString() : null }).eq("id", p.id);
+  if (error) throw dbFail("google flag", error);
+  forgetPractitioner(p.id);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: on ? "google.connect" : "google.disconnect", entity: "practitioner", entity_id: p.id });
+  return { practitioner: practitionerAnswer({ ...p, google: on }) };
+}
+
+/**
+ * POST /me/google  { code, code_verifier }  A signed-in person connects their Google account.
+ * It must be the Google account of the same email address: that is what proves the address is theirs.
+ */
+export async function connectGoogle(p: Practitioner, body: Row): Promise<{ practitioner: PractitionerAnswer }> {
+  const { user } = await googleSession(body);
+  if (user.id !== p.id) {
+    await dropStray(user);
+    throw new HttpError(409, "google_other_account", `That Google account is for a different email address. Choose the Google account for ${p.email}.`);
+  }
+  return markGoogle(p, true);
+}
+
+/** DELETE /me/google  Google no longer signs this person in. */
+export const disconnectGoogle = (p: Practitioner): Promise<{ practitioner: PractitionerAnswer }> => markGoogle(p, false);
+
 /** POST /auth/login */
 export async function login(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer; mfa_required?: true }> {
   const email = cleanEmail(body.email);
@@ -607,15 +773,7 @@ export async function login(body: Row): Promise<{ session: SessionTokens; practi
   }
   // Said only after the password was right, so it tells a stranger nothing.
   if (practitioner.suspended) throw accessOff();
-  const { error: seenError } = await db().from("physio_practitioners").update({ last_login_at: new Date().toISOString() }).eq("id", practitioner.id);
-  if (seenError) console.error(`login: could not record the sign-in time: ${seenError.code ?? "?"}`);
-  // The clinic's rule on old transcripts is carried out whenever someone signs in. It never holds a sign-in up.
-  const keep = practitioner.clinic.settings.transcript_days;
-  if (keep > 0) {
-    const { error: purgeError } = await db().rpc("physio_purge_transcripts", { p_clinic: practitioner.clinic_id, p_days: keep });
-    if (purgeError) console.error(`login: transcript purge failed: ${purgeError.code ?? "?"}`);
-  }
-  await audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id });
+  await recordSignIn(practitioner, "password");
   // With two-step sign-in on, this session opens nothing until the code is given at /auth/mfa/verify.
   if (signedIn.twoStep) return { session: signedIn.session, practitioner: practitionerAnswer(practitioner), mfa_required: true };
   return { session: signedIn.session, practitioner: practitionerAnswer(practitioner) };

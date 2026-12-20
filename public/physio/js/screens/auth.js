@@ -2,6 +2,7 @@
 import { html, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
 import { errorMessage, Field, navigate, Notice } from "/physio/js/ui.js";
+import { startGoogle } from "/physio/js/google.js";
 
 const MIN_PASSWORD = 10;
 const READING = 125;
@@ -89,11 +90,47 @@ export default function Screen({ mode = "login", query }) {
   const [pending, setPending] = useState(null);
   const [code, setCode] = useState("");
 
+  // Whether Google sign-in is switched on, and where the browser goes to start it.
+  const [google, setGoogle] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    api.providers().then((found) => alive && setGoogle(found), () => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   useEffect(() => {
     setErrors({});
     setFailure("");
-    setPending(null);
+    // A Google sign-in that still needs the authenticator code arrives here with its session held.
+    setPending(auth.takeCode());
   }, [mode]);
+
+  async function continueWithGoogle() {
+    if (busy || !google?.authorize_url) return;
+    const context = { mode: "signin" };
+    if (signup && invite) context.invite_token = invite;
+    else if (signup && path === "new") {
+      if (!inviteCode.trim()) {
+        setErrors({ inviteCode: "Enter the invite code you were given, then choose Google." });
+        return;
+      }
+      context.invite_code = inviteCode.trim();
+      context.clinic_name = clinicName.trim();
+    } else if (signup) {
+      setFailure("A join code works with a password only. Ask your clinic owner for an invite link to use Google.");
+      return;
+    }
+    setBusy(true);
+    setFailure("");
+    try {
+      await startGoogle(google.authorize_url, context);
+    } catch (_) {
+      setBusy(false);
+      setFailure("Google sign-in could not start. Try again.");
+    }
+  }
 
   async function giveCode(e) {
     e.preventDefault();
@@ -281,6 +318,16 @@ export default function Screen({ mode = "login", query }) {
       <button class="btn large wide" type="submit" disabled=${busy}>
         ${busy ? (signup ? "Creating your account" : "Signing in") : signup ? "Create account" : "Sign in"}
       </button>
+
+      ${google?.google
+        ? html`<div class="og-or" aria-hidden="true"><span>or</span></div>
+            <button class="btn quiet large wide" type="button" disabled=${busy} onClick=${continueWithGoogle}>Continue with Google</button>
+            ${signup
+              ? html`<p class="small muted">
+                  ${invite ? "Use the Google account for the address this invite was sent to." : "With Google you need only the invite code and, if you like, the clinic name above."}
+                </p>`
+              : null}`
+        : null}
 
       <p class="small cl-auth-switch">
         ${signup

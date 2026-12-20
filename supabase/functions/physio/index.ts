@@ -53,6 +53,10 @@ import {
   forgetPractitioner,
   loadPractitioner,
   login,
+  googleSignIn,
+  connectGoogle,
+  disconnectGoogle,
+  signInProviders,
   newJoinCode,
   type Practitioner,
   practitionerAnswer,
@@ -104,7 +108,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.7.0";
+const VERSION = "physio-1.8.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -249,11 +253,19 @@ type Who = Practitioner | string;
 async function loadOne(table: string, what: string, who: Who, id: string): Promise<Row> {
   if (!isUuid(id)) throw notFound(what);
   const clinicId = typeof who === "string" ? who : who.clinic_id;
-  const { data, error } = await db().from(table).select("*").eq("id", id).eq("clinic_id", clinicId).maybeSingle();
+  // For a therapist limited to their own patients, whose patient the record belongs to comes in the
+  // same query (through the record's patient_id), instead of a second round trip.
+  const joined = typeof who !== "string" && who.role === "member" && who.clinic.settings.own_patients_only && table !== "physio_patients";
+  const { data, error } = await db().from(table).select(joined ? "*,of_patient:physio_patients!inner(practitioner_id)" : "*").eq("id", id).eq("clinic_id", clinicId).maybeSingle();
   if (error) throw dbFail(`${table} read`, error);
   if (!data) throw notFound(what);
-  if (typeof who !== "string" && !(await seesRecord(who, table, data))) throw notFound(what); // not theirs: as if it did not exist
-  return data;
+  const row = data as unknown as Row;
+  if (joined) {
+    const owner = (Array.isArray(row.of_patient) ? row.of_patient[0] : row.of_patient) as Row | null;
+    delete row.of_patient;
+    if (!seesPatient(who as Practitioner, (owner?.practitioner_id as string | null) ?? null)) throw notFound(what); // not theirs: as if it did not exist
+  } else if (typeof who !== "string" && !(await seesRecord(who, table, row))) throw notFound(what);
+  return row;
 }
 
 /** Whether a signed-in person may open a patient, or a session, letter or video that belongs to one. */
@@ -622,20 +634,23 @@ async function patchMe(req: Request, p: Practitioner) {
 }
 
 async function getClinic(p: Practitioner) {
-  const me = await freshPractitioner(p);
-  const { data, error } = await db()
-    .from("physio_practitioners")
-    .select("id,name,email,role,suspended_at,last_login_at,two_step_at,created_at")
-    .eq("clinic_id", p.clinic_id)
-    .order("created_at", { ascending: true })
-    .limit(500);
+  // One wave: the person as they are now, the members, and (for an owner) each person's numbers.
+  const [me, { data, error }, counted] = await Promise.all([
+    freshPractitioner(p),
+    db()
+      .from("physio_practitioners")
+      .select("id,name,email,role,suspended_at,last_login_at,two_step_at,created_at")
+      .eq("clinic_id", p.clinic_id)
+      .order("created_at", { ascending: true })
+      .limit(500),
+    p.role === "owner" ? db().rpc("physio_member_stats", { p_clinic: p.clinic_id }) : Promise.resolve({ data: [] as Row[], error: null }),
+  ]);
   if (error) throw dbFail("members read", error);
   // Only the owner sees how much work each person has and when they last signed in.
   const stats = new Map<string, { patients: number; to_sign: number }>();
   if (me.role === "owner") {
-    const { data: rows, error: statsError } = await db().rpc("physio_member_stats", { p_clinic: p.clinic_id });
-    if (statsError) throw dbFail("member stats", statsError);
-    for (const r of (rows ?? []) as Row[]) stats.set(r.practitioner_id as string, { patients: Number(r.patients), to_sign: Number(r.to_sign) });
+    if (counted.error) throw dbFail("member stats", counted.error);
+    for (const r of (counted.data ?? []) as Row[]) stats.set(r.practitioner_id as string, { patients: Number(r.patients), to_sign: Number(r.to_sign) });
   }
   return {
     clinic: practitionerAnswer(me).clinic,
@@ -905,25 +920,29 @@ async function deletePatient(p: Practitioner, id: string) {
 async function patientDetail(p: Practitioner, id: string) {
   const patient = await loadPatient(p, id);
   const clinicId = p.clinic_id;
-  const [sessions, planRow, documents, videos, progress] = await Promise.all([
+  // Everything on the record is read in one wave; the video links follow the video rows within it.
+  const videosAndLinks = db().from("physio_videos").select("id,exercise_id,title,uploaded_by,storage_path,created_at").eq("clinic_id", clinicId).eq("patient_id", patient.id)
+    .eq("status", "ready").order("created_at", { ascending: true })
+    .then(async (found) => ({ found, urls: found.error ? new Map<string, string>() : await signedVideoUrls(found.data ?? []) }));
+  const [sessions, planRow, documents, video, progress, files, outcomes] = await Promise.all([
     db().from("physio_sessions").select(SUMMARY_COLUMNS).eq("clinic_id", clinicId).eq("patient_id", patient.id)
       .order("session_date", { ascending: false }).order("created_at", { ascending: false }).limit(200),
     loadPlanRow(clinicId, patient.id),
     db().from("physio_documents").select("id,type,title,created_at").eq("clinic_id", clinicId).eq("patient_id", patient.id)
       .order("created_at", { ascending: false }).limit(200),
-    db().from("physio_videos").select("id,exercise_id,title,uploaded_by,storage_path,created_at").eq("clinic_id", clinicId).eq("patient_id", patient.id)
-      .eq("status", "ready").order("created_at", { ascending: true }),
+    videosAndLinks,
     db().from("physio_progress").select("exercise_id,day,done,pain,comment").eq("clinic_id", clinicId).eq("patient_id", patient.id)
       .gte("day", dayOffset(-27)).order("day", { ascending: false }).limit(1000),
+    patientFiles(clinicId, patient.id),
+    patientOutcomes(clinicId, patient.id),
+    audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.view", entity: "patient", entity_id: patient.id }),
   ]);
+  const videos = video.found;
+  const urls = video.urls;
   if (sessions.error) throw dbFail("patient sessions read", sessions.error);
   if (documents.error) throw dbFail("patient documents read", documents.error);
   if (videos.error) throw dbFail("patient videos read", videos.error);
   if (progress.error) throw dbFail("patient progress read", progress.error);
-  const urls = await signedVideoUrls(videos.data ?? []);
-  const files = await patientFiles(clinicId, patient.id);
-  const outcomes = await patientOutcomes(clinicId, patient.id);
-  await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.view", entity: "patient", entity_id: patient.id });
   return {
     patient: patientShape(patient),
     files,
@@ -1035,10 +1054,13 @@ async function createSession(req: Request, p: Practitioner) {
     .select("*")
     .single();
   if (error) throw dbFail("session insert", error);
-  await touchPatient(p.clinic_id, patient.id);
-  await linkVisit(p, body.appointment_id, patient.id, data.id);
-  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "session.create", entity: "session", entity_id: data.id, meta: { mode, format_id: format.id } });
-  return { session: await sessionAnswer(p.clinic_id, data) };
+  const [session] = await Promise.all([
+    sessionAnswer(p.clinic_id, data),
+    touchPatient(p.clinic_id, patient.id),
+    linkVisit(p, body.appointment_id, patient.id, data.id),
+    audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "session.create", entity: "session", entity_id: data.id, meta: { mode, format_id: format.id } }),
+  ]);
+  return { session };
 }
 
 async function getSession(p: Practitioner, id: string) {
@@ -1141,12 +1163,11 @@ async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: stri
   const fake = faking(req, p).speech;
   if (!fake) {
     const day = localDay(p.clinic.settings.timezone);
-    await checkClinicCap(p.clinic_id, day, p.clinic.settings.daily_audio_hours);
-    await checkAudioCap(p.id, day);
+    await Promise.all([checkClinicCap(p.clinic_id, day, p.clinic.settings.daily_audio_hours), checkAudioCap(p.id, day)]);
   }
   const result = await transcribe(wav, { fake, seq });
   // The cap counts what was actually sent, measured from the audio, not what the caller says.
-  if (!fake) await addAudioUsage(p.id, seconds, localDay(p.clinic.settings.timezone));
+  const counted = fake ? Promise.resolve() : addAudioUsage(p.id, seconds, localDay(p.clinic.settings.timezone));
 
   const duration = stated ?? seconds;
   // The session is written first: it answers 409 if the note was signed while the audio
@@ -1155,7 +1176,7 @@ async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: stri
   if (s.status === "open") patch.status = "recording";
   const end = Math.round((start + duration) * 10) / 10;
   if (end > Number(s.duration_seconds ?? 0)) patch.duration_seconds = end;
-  await updateSession(p.clinic_id, s.id, patch);
+  await Promise.all([updateSession(p.clinic_id, s.id, patch), counted]);
 
   const { error } = await db().from("physio_segments").upsert(
     { session_id: s.id, seq, start_ms: Math.round(start * 1000), dur_ms: Math.round(duration * 1000), text: result.text, provider: result.provider },
@@ -2612,6 +2633,10 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (m === "PATCH") return (p) => patchMe(req, p);
   }
   if (a === "me" && n === 2 && b === "password" && m === "PATCH") return async (p) => changePassword(p, await readJson(req));
+  if (a === "me" && b === "google" && n === 2) {
+    if (m === "POST") return async (p) => connectGoogle(p, await readJson(req));
+    if (m === "DELETE") return (p) => disconnectGoogle(p);
+  }
   if (a === "me" && b === "two-step") {
     if (n === 2 && m === "POST") return (p) => startTwoStep(req, p);
     if (n === 2 && m === "DELETE") return (p) => stopTwoStep(p);
@@ -2698,9 +2723,11 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
   const n = route.length;
 
   if (a === "health" && n === 1 && m === "GET") return json(await health());
+  if (a === "auth" && n === 2 && b === "providers" && m === "GET") return json(await signInProviders());
   if (a === "auth" && n === 2 && m === "POST") {
     if (b === "signup") return json(await signup(await readJson(req)));
     if (b === "login") return json(await login(await readJson(req)));
+    if (b === "google") return json(await googleSignIn(await readJson(req)));
     if (b === "refresh") return json(await refresh(await readJson(req)));
     if (b === "reset") return json(await resetPassword(await readJson(req)));
   }

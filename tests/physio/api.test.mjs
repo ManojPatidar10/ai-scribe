@@ -1195,6 +1195,20 @@ test("outcome measures: recorded in clinic, scored by the patient, kept with the
   assert.equal(expectOk(await C.client.get(`/patients/${patient.id}`), "GET /patients/:id works").outcomes.length, 2, "The deleted record is gone");
 });
 
+test("google sign-in: the provider check answers, and a code that Google did not give is refused", async () => {
+  const providers = expectOk(await anon.get("/auth/providers"), "GET /auth/providers works without signing in");
+  assert.equal(typeof providers.google, "boolean", "It says whether Google sign-in is switched on");
+  assert.match(providers.authorize_url, /^https?:\/\/.+\/authorize$/, "It says where the browser goes to start");
+  const verifier = "v".repeat(64);
+  expectError(await anon.post("/auth/google", { code: "not-a-real-code", code_verifier: verifier }), 400, "google_failed", "A made-up code is refused");
+  expectError(await anon.post("/auth/google", { code: "not-a-real-code" }), 400, "google_failed", "A code without the browser's secret is refused");
+  expectError(await anon.post("/auth/google", {}), 400, "google_failed", "Nothing at all is refused");
+  expectError(await A.client.post("/me/google", { code: "not-a-real-code", code_verifier: verifier }), 400, "google_failed", "Connecting with a made-up code is refused");
+  expectError(await anon.post("/me/google", { code: "x", code_verifier: verifier }), 401, "unauthorised", "Connecting needs a signed-in person");
+  const me = expectOk(await A.client.get("/me"), "GET /me works").practitioner;
+  assert.equal(me.google, false, "An account made with a password does not accept Google until its owner connects it");
+});
+
 // ---------------------------------------------------------------- tenancy
 
 test("tenancy: clinic B gets 404 on every read, update, delete and sub-route of clinic A's records", async () => {

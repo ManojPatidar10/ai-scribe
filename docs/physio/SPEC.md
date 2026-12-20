@@ -507,3 +507,30 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 
 **Tests.** `tests/physio/api.test.mjs` asserts session dates against the clinic's day (`clinicToday()` in `lib.mjs`), not UTC.
 
+## Version 1.8 (20 December 2026)
+
+**Google sign-in.** Uses Supabase Auth's Google provider with the PKCE flow. The browser goes to `<project>/auth/v1/authorize?provider=google&redirect_to=<site>/physio/&code_challenge=…&code_challenge_method=s256`, on to Google, and returns to `/physio/?code=…`. The backend exchanges the code and the browser's secret for the session, so no session appears in an address. Code: `public/physio/js/google.js`, `auth.ts` (section "Google sign-in").
+
+| Route | Who | What |
+|---|---|---|
+| `GET /auth/providers` | open | `{ google, authorize_url }`. `google` is true once the provider is enabled in the Supabase dashboard; the button shows only then |
+| `POST /auth/google` `{ code, code_verifier, invite_token? \| invite_code?, clinic_name? }` | open | signs in, or creates the account when an invite is given. Answers like `/auth/login` (`mfa_required` when two-step sign-in is on). Errors: `400 google_failed`, `403 no_account`, `403 google_not_connected`, `403 invite_email`, `403 bad_invite`, `403 suspended` |
+| `POST /me/google` `{ code, code_verifier }` | signed in | connects Google to this account. It must be the Google account of the same email address (`409 google_other_account`) |
+| `DELETE /me/google` | signed in | Google no longer signs this person in |
+
+Rules:
+
+- An account still needs an invite: a personal invite link (the Google address must be the invited one) or the app's invite code for a new clinic. A Google address with neither is refused, and the user the sign-in service made for it is removed.
+- An account made with a password accepts Google only after its owner connects Google while signed in (`physio_practitioners.google_at`). Password accounts' addresses are not verified by email, so the first person to choose "Google" for an address must not be handed an account someone else may have made with it.
+- Two-step sign-in, a clinic's "everyone must use two-step sign-in" and access turned off apply to Google sign-ins as to passwords.
+
+To switch it on (owner, once): create a Google OAuth client with the redirect address `https://ikqkelvxelclsrsyngez.supabase.co/auth/v1/callback`; enable Google under Authentication, Providers in Supabase with its client ID and secret; add `https://ai-scribe-alpha-nine.vercel.app/physio/` to Authentication, URL Configuration, Redirect URLs.
+
+**Speed.** Measured: every query from the backend to the database took about 220 to 300 ms, because the function ran in the caller's region (United States, India) and the database is in Sydney.
+
+- The app and the tests now add `forceFunctionRegion=ap-southeast-2` to every call, so the function runs next to the database.
+- Every request: the token check and the person's row are read together, and the person and their clinic are one query (was three round trips, now one).
+- A therapist's access check on a session, letter, video, file or outcome rides in the same query as the record (`loadOne`).
+- The patient record is read in one wave (was five steps). The organisation page, starting a session, sign-in bookkeeping and the recording upload run their independent steps together.
+- Indexes (migration 0010): three foreign keys had none; the activity log's index now matches how it is read; a therapist's patient list and the notes-to-sign counts have their own indexes.
+

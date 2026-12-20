@@ -1,5 +1,6 @@
 // Clinic: the team, the join code, note formats and your own profile.
 import { html, useEffect, useState } from "/vendor/preact-htm.js";
+import { startGoogle } from "/physio/js/google.js";
 import { api, auth } from "/physio/js/api.js";
 import { AutoText, Busy, Confirm, copyText, Dialog, errorMessage, Field, navigate, Notice, toast, useAsync } from "/physio/js/ui.js";
 
@@ -937,6 +938,56 @@ function TwoStep({ me, onChanged }) {
   </section>`;
 }
 
+/** Lets a person sign in with Google. It must be the Google account of their own address: that is what proves it is theirs. */
+function GoogleSignIn({ me, onChanged }) {
+  const [found, setFound] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  useEffect(() => {
+    let alive = true;
+    api.providers().then((p) => alive && setFound(p), () => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!found?.google) return null;
+
+  async function connect() {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      await startGoogle(found.authorize_url, { mode: "connect" });
+    } catch (_) {
+      setBusy(false);
+      setFailure("Google could not be opened. Try again.");
+    }
+  }
+  async function disconnect() {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      onChanged(await api.googleDisconnect());
+      toast("Google no longer signs you in");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`<section class="sheet stack" aria-label="Google sign-in">
+    <div class="sheet-head cl-head-flat"><h2>Google sign-in</h2></div>
+    ${me?.google
+      ? html`<p class="og-break"><span class="og-chip signed">On</span> You can sign in with the Google account for ${me.email}.</p>
+          <div><button type="button" class="btn quiet" disabled=${busy} onClick=${disconnect}>Disconnect Google</button></div>`
+      : html`<p class="muted og-break">Sign in with Google instead of typing your password. Choose the Google account for ${me?.email}.</p>
+          <div><button type="button" class="btn quiet" disabled=${busy} onClick=${connect}>${busy ? "Opening Google" : "Connect Google"}</button></div>`}
+    ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+  </section>`;
+}
+
 function ChangePassword() {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -1057,6 +1108,7 @@ export default function Screen() {
           }}
         />
         <${TwoStep} me=${auth.practitioner} onChanged=${() => reload()} />
+        <${GoogleSignIn} me=${auth.practitioner} onChanged=${() => reload()} />
         <${ChangePassword} />
       </div>
     </div>
