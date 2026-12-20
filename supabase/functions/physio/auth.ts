@@ -10,14 +10,17 @@
 import { createRemoteJWKSet, decodeJwt, jwtVerify } from "npm:jose@5";
 import { HttpError, timingSafeEqual } from "../scribe/util.ts";
 import { audit, db, dbFail, getSecret, publicClient, type Row } from "./db.ts";
+import { type ClinicSettings, hashToken, INVITE_TOKEN_RE, inviteProblem, normaliseSettings, type Role } from "./org.ts";
 
 export interface Practitioner {
   id: string;
   clinic_id: string;
   email: string;
   name: string;
-  role: "owner" | "member";
-  clinic: { id: string; name: string; join_code: string; is_test: boolean };
+  role: Role;
+  /** The owner has turned this person's access off. */
+  suspended: boolean;
+  clinic: { id: string; name: string; join_code: string; is_test: boolean; settings: ClinicSettings };
 }
 
 export interface SessionTokens {
@@ -31,8 +34,8 @@ export interface PractitionerAnswer {
   id: string;
   name: string;
   email: string;
-  role: "owner" | "member";
-  clinic: { id: string; name: string; join_code: string | null };
+  role: Role;
+  clinic: { id: string; name: string; join_code: string | null; settings: ClinicSettings };
 }
 
 const MIN_PASSWORD = 10;
@@ -119,7 +122,7 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
   }
   const { data: row, error } = await db()
     .from("physio_practitioners")
-    .select("id,clinic_id,email,name,role")
+    .select("id,clinic_id,email,name,role,suspended_at")
     .eq("id", userId)
     .maybeSingle();
   if (error) throw dbFail("practitioner read", error);
@@ -129,7 +132,7 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
   }
   const { data: clinic, error: clinicError } = await db()
     .from("physio_clinics")
-    .select("id,name,join_code,is_test")
+    .select("id,name,join_code,is_test,settings")
     .eq("id", row.clinic_id)
     .maybeSingle();
   if (clinicError) throw dbFail("clinic read", clinicError);
@@ -142,8 +145,9 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
     clinic_id: row.clinic_id,
     email: row.email,
     name: row.name,
-    role: row.role === "owner" ? "owner" : "member",
-    clinic: { id: clinic.id, name: clinic.name, join_code: clinic.join_code, is_test: clinic.is_test === true },
+    role: row.role === "owner" ? "owner" : row.role === "front_desk" ? "front_desk" : "member",
+    suspended: Boolean(row.suspended_at),
+    clinic: { id: clinic.id, name: clinic.name, join_code: clinic.join_code, is_test: clinic.is_test === true, settings: normaliseSettings(clinic.settings) },
   };
   if (practitionerCache.size > 2000) practitionerCache.clear();
   practitionerCache.set(userId, { value, at: Date.now() });
@@ -157,7 +161,7 @@ export function practitionerAnswer(p: Practitioner): PractitionerAnswer {
     name: p.name,
     email: p.email,
     role: p.role,
-    clinic: { id: p.clinic.id, name: p.clinic.name, join_code: p.role === "owner" ? p.clinic.join_code : null },
+    clinic: { id: p.clinic.id, name: p.clinic.name, join_code: p.role === "owner" ? p.clinic.join_code : null, settings: p.clinic.settings },
   };
 }
 
@@ -190,7 +194,12 @@ export async function requirePractitioner(req: Request): Promise<Practitioner> {
   }
   const practitioner = await loadPractitioner(data.user.id);
   if (!practitioner) throw signInAgain();
+  if (practitioner.suspended) throw accessOff();
   return practitioner;
+}
+
+function accessOff(): HttpError {
+  return new HttpError(403, "suspended", "Your access to this clinic has been turned off. Ask the clinic owner.");
 }
 
 export function requireOwner(p: Practitioner): void {
@@ -231,8 +240,10 @@ interface NewAccount {
   name: string;
   email: string;
   password: string;
-  /** Join this clinic as a member... */
+  /** Join this clinic... */
   joinClinicId?: string;
+  /** ...in this role (a therapist when not given)... */
+  role?: Role;
   /** ...or create this clinic and own it. */
   newClinic?: { name: string; is_test: boolean };
 }
@@ -298,7 +309,7 @@ export async function createAccount(input: NewAccount): Promise<{ userId: string
       clinic_id: clinicId,
       email: input.email,
       name: input.name,
-      role: createdClinicId ? "owner" : "member",
+      role: createdClinicId ? "owner" : (input.role ?? "member"),
     });
     if (rowError) throw dbFail("practitioner insert", rowError);
   } catch (err) {
@@ -322,16 +333,44 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
 
   const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
   const join = normaliseJoinCode(body.join_code);
-  if (!invite && !join) throw new HttpError(400, "bad_request", "Enter an invite code to start a clinic, or a join code to join one.");
-  if (invite && join) throw new HttpError(400, "bad_request", "Enter an invite code or a join code, not both.");
+  // A personal invite: a link the clinic owner made for one email address.
+  const personal = typeof body.invite_token === "string" ? body.invite_token.trim() : "";
+  const given = [invite, join, personal].filter(Boolean).length;
+  if (given === 0) throw new HttpError(400, "bad_request", "Enter an invite code to start a clinic, or a join code to join one.");
+  if (given > 1) throw new HttpError(400, "bad_request", "Enter an invite code or a join code, not both.");
 
   const account: NewAccount = { name, email, password };
-  if (join) {
-    const { data: clinic, error } = await db().from("physio_clinics").select("id").eq("join_code", join).maybeSingle();
+  let inviteId: string | null = null;
+  if (personal) {
+    const stale = async () => {
+      await sleep(FAIL_DELAY_MS); // slows down guessing
+      return new HttpError(403, "bad_invite", "This invite link no longer works. Ask the clinic owner for a new one.");
+    };
+    if (!INVITE_TOKEN_RE.test(personal)) throw await stale();
+    const { data: row, error } = await db()
+      .from("physio_invites")
+      .select("id,clinic_id,email,role,used_at,expires_at")
+      .eq("token_hash", await hashToken(personal))
+      .maybeSingle();
+    if (error) throw dbFail("invite lookup", error);
+    const problem = row ? inviteProblem(row, email) : "used";
+    if (problem === "email") {
+      throw new HttpError(403, "invite_email", "This invite was made for a different email address. Sign up with the address it was sent to.");
+    }
+    if (problem || !row) throw await stale();
+    inviteId = row.id;
+    account.joinClinicId = row.clinic_id;
+    account.role = row.role === "owner" ? "owner" : row.role === "front_desk" ? "front_desk" : "member";
+  } else if (join) {
+    const { data: clinic, error } = await db().from("physio_clinics").select("id,settings").eq("join_code", join).maybeSingle();
     if (error) throw dbFail("join code lookup", error);
     if (!clinic) {
       await sleep(FAIL_DELAY_MS); // slows down guessing
       throw new HttpError(403, "bad_join_code", "That join code is not correct. Ask your clinic owner for the current one.");
+    }
+    if (!normaliseSettings(clinic.settings).join_code_on) {
+      await sleep(FAIL_DELAY_MS);
+      throw new HttpError(403, "join_code_off", "This clinic does not use a join code. Ask the clinic owner for an invite link.");
     }
     account.joinClinicId = clinic.id;
   } else {
@@ -365,13 +404,18 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
     await removeAccount(made.userId, made.createdClinic ? made.clinicId : null);
     throw err;
   }
+  if (inviteId) {
+    // One invite, one account. A failure here leaves the invite usable only by an address that is now taken.
+    const { error } = await db().from("physio_invites").update({ used_at: new Date().toISOString() }).eq("id", inviteId).is("used_at", null);
+    if (error) console.error(`signup: could not mark invite used: ${error.code ?? "?"}`);
+  }
   await audit({
     clinic_id: practitioner.clinic_id,
     practitioner_id: practitioner.id,
     action: "signup",
     entity: "practitioner",
     entity_id: practitioner.id,
-    meta: { role: practitioner.role, new_clinic: made.createdClinic },
+    meta: { role: practitioner.role, new_clinic: made.createdClinic, invited: Boolean(inviteId) },
   });
   return { session, practitioner: practitionerAnswer(practitioner) };
 }
@@ -398,6 +442,10 @@ export async function login(body: Row): Promise<{ session: SessionTokens; practi
     await sleep(FAIL_DELAY_MS);
     throw wrong;
   }
+  // Said only after the password was right, so it tells a stranger nothing.
+  if (practitioner.suspended) throw accessOff();
+  const { error: seenError } = await db().from("physio_practitioners").update({ last_login_at: new Date().toISOString() }).eq("id", practitioner.id);
+  if (seenError) console.error(`login: could not record the sign-in time: ${seenError.code ?? "?"}`);
   await audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id });
   return { session: signedIn.session, practitioner: practitionerAnswer(practitioner) };
 }

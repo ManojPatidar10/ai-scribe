@@ -64,6 +64,19 @@ import {
   sleep,
 } from "./auth.ts";
 import { activeSpeechProvider, checkSonioxKey, transcribe } from "./speech.ts";
+import {
+  FRONT_DESK_PATIENT_FIELDS,
+  frontDeskMay,
+  hashToken,
+  INVITE_DAYS,
+  isRole,
+  overlaps,
+  seesPatient,
+  settingsChange,
+  visitFields,
+  visitRange,
+  visitState,
+} from "./org.ts";
 import { BUILTIN_FORMATS, findBuiltin, type NoteFormat, validateSections } from "./formats.ts";
 import { DOCUMENT_LABELS, isDocumentType, isEmptyNote, normaliseMemory, normaliseNote, normalisePlan } from "./prompts.ts";
 import {
@@ -78,7 +91,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.0.0";
+const VERSION = "physio-1.1.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -95,8 +108,27 @@ const VIDEO_EXTENSIONS: Record<string, string> = { "video/mp4": "mp4", "video/qu
 
 // ---------------------------------------------------------------- answers
 
+/** The app's own site. Other sites' pages may not call this backend from a browser. */
+const SITE_ORIGINS = new Set(["https://ai-scribe-alpha-nine.vercel.app"]);
+const LOCAL_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
+
+/** The origin to allow for this request, or null: the site, a developer's own machine, or one named in PHYSIO_ALLOWED_ORIGINS. */
+function allowedOrigin(origin: string | null): string | null {
+  if (!origin) return null;
+  if (SITE_ORIGINS.has(origin) || LOCAL_ORIGIN_RE.test(origin)) return origin;
+  const extra = (Deno.env.get("PHYSIO_ALLOWED_ORIGINS") ?? "").split(",").map((o) => o.trim()).filter(Boolean);
+  return extra.includes(origin) ? origin : null;
+}
+
+/** Puts the cross-origin answer for this caller on a response. */
+function withCors(req: Request, res: Response): Response {
+  const origin = allowedOrigin(req.headers.get("origin"));
+  if (origin) res.headers.set("Access-Control-Allow-Origin", origin);
+  res.headers.append("Vary", "Origin");
+  return res;
+}
+
 const CORS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "Access-Control-Allow-Headers": "authorization, content-type, x-fake-ai, x-selftest-token",
   "Access-Control-Max-Age": "86400",
@@ -194,18 +226,37 @@ function reviewList(v: unknown): string[] {
 // ---------------------------------------------------------------- tenancy: one loader per entity
 
 /** Selects by id AND clinic. A record from another clinic looks exactly like one that does not exist. */
-async function loadOne(table: string, what: string, clinicId: string, id: string): Promise<Row> {
+/**
+ * Who is asking for a record: the signed-in person, whose view of patients follows the
+ * clinic's rules (org.ts), or a bare clinic id for the patient link, admin routes and
+ * the front desk's contact details, which have rules of their own.
+ */
+type Who = Practitioner | string;
+
+async function loadOne(table: string, what: string, who: Who, id: string): Promise<Row> {
   if (!isUuid(id)) throw notFound(what);
+  const clinicId = typeof who === "string" ? who : who.clinic_id;
   const { data, error } = await db().from(table).select("*").eq("id", id).eq("clinic_id", clinicId).maybeSingle();
   if (error) throw dbFail(`${table} read`, error);
   if (!data) throw notFound(what);
+  if (typeof who !== "string" && !(await seesRecord(who, table, data))) throw notFound(what); // not theirs: as if it did not exist
   return data;
 }
 
-const loadPatient = (clinicId: string, id: string) => loadOne("physio_patients", "patient", clinicId, id);
-const loadSession = (clinicId: string, id: string) => loadOne("physio_sessions", "session", clinicId, id);
-const loadDocument = (clinicId: string, id: string) => loadOne("physio_documents", "document", clinicId, id);
-const loadVideo = (clinicId: string, id: string) => loadOne("physio_videos", "video", clinicId, id);
+/** Whether a signed-in person may open a patient, or a session, letter or video that belongs to one. */
+async function seesRecord(p: Practitioner, table: string, row: Row): Promise<boolean> {
+  if (p.role === "owner") return true;
+  if (table === "physio_patients") return seesPatient(p, row.practitioner_id as string | null);
+  if (p.role === "member" && !p.clinic.settings.own_patients_only) return true;
+  const { data, error } = await db().from("physio_patients").select("practitioner_id").eq("id", row.patient_id).eq("clinic_id", p.clinic_id).maybeSingle();
+  if (error) throw dbFail("record patient read", error);
+  return seesPatient(p, data?.practitioner_id ?? null);
+}
+
+const loadPatient = (who: Who, id: string) => loadOne("physio_patients", "patient", who, id);
+const loadSession = (who: Who, id: string) => loadOne("physio_sessions", "session", who, id);
+const loadDocument = (who: Who, id: string) => loadOne("physio_documents", "document", who, id);
+const loadVideo = (who: Who, id: string) => loadOne("physio_videos", "video", who, id);
 const loadFormat = (clinicId: string, id: string) => loadOne("physio_formats", "note format", clinicId, id);
 
 /** The plan row of a patient who has already been loaded through loadPatient. */
@@ -261,6 +312,11 @@ function exerciseIds(plan: unknown): Set<string> {
   return ids;
 }
 
+/** What the front desk gets back about a patient: who they are and how to reach them. */
+function contactShape(row: Row) {
+  return { id: row.id, name: row.name, dob: row.dob ?? null, sex: row.sex ?? null, phone: row.phone ?? null, email: row.email ?? null, practitioner_id: row.practitioner_id ?? null };
+}
+
 function patientShape(row: Row) {
   return {
     id: row.id,
@@ -272,6 +328,8 @@ function patientShape(row: Row) {
     condition: row.condition ?? null,
     memory: normaliseMemory(row.memory),
     share_token: row.share_token ?? null,
+    share_expires_at: row.share_token ? row.share_expires_at ?? null : null,
+    practitioner_id: row.practitioner_id ?? null,
     archived: Boolean(row.archived_at),
     created_at: row.created_at,
   };
@@ -553,24 +611,47 @@ async function getClinic(p: Practitioner) {
   const me = await freshPractitioner(p);
   const { data, error } = await db()
     .from("physio_practitioners")
-    .select("id,name,email,role,created_at")
+    .select("id,name,email,role,suspended_at,last_login_at,created_at")
     .eq("clinic_id", p.clinic_id)
     .order("created_at", { ascending: true })
     .limit(500);
   if (error) throw dbFail("members read", error);
+  // Only the owner sees how much work each person has and when they last signed in.
+  const stats = new Map<string, { patients: number; to_sign: number }>();
+  if (me.role === "owner") {
+    const { data: rows, error: statsError } = await db().rpc("physio_member_stats", { p_clinic: p.clinic_id });
+    if (statsError) throw dbFail("member stats", statsError);
+    for (const r of (rows ?? []) as Row[]) stats.set(r.practitioner_id as string, { patients: Number(r.patients), to_sign: Number(r.to_sign) });
+  }
   return {
     clinic: practitionerAnswer(me).clinic,
-    members: (data ?? []).map((m) => ({ id: m.id, name: m.name, email: m.email, role: m.role })),
+    members: (data ?? []).map((m) => ({
+      id: m.id,
+      name: m.name,
+      email: m.email,
+      role: m.role,
+      suspended: Boolean(m.suspended_at),
+      ...(me.role === "owner" ? { last_login_at: m.last_login_at ?? null, patients: stats.get(m.id)?.patients ?? 0, to_sign: stats.get(m.id)?.to_sign ?? 0 } : {}),
+    })),
   };
 }
 
 async function patchClinic(req: Request, p: Practitioner) {
   requireOwner(p);
   const body = await readJson(req);
-  const name = reqText(body, "name", 120, "The clinic name");
-  const { error } = await db().from("physio_clinics").update({ name }).eq("id", p.clinic_id);
+  const patch: Row = {};
+  // The name is required unless settings are being changed on their own.
+  if (body.name !== undefined || body.settings === undefined) patch.name = reqText(body, "name", 120, "The clinic name");
+  let changed: string[] = [];
+  if (body.settings !== undefined) {
+    const change = settingsChange(body.settings);
+    changed = Object.keys(change);
+    patch.settings = { ...(await freshPractitioner(p)).clinic.settings, ...change };
+  }
+  const { error } = await db().from("physio_clinics").update(patch).eq("id", p.clinic_id);
   if (error) throw dbFail("clinic update", error);
   forgetPractitioner();
+  if (changed.length) await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "clinic.settings", entity: "clinic", entity_id: p.clinic_id, meta: { changed } });
   return { clinic: practitionerAnswer(await freshPractitioner(p)).clinic };
 }
 
@@ -685,20 +766,30 @@ async function sessionCounts(clinicId: string, patientIds: string[]): Promise<Ma
 async function listPatients(url: URL, p: Practitioner) {
   // % _ * are wildcards in the name search, so they are dropped from what was typed.
   const q = (url.searchParams.get("q") ?? "").replace(/[%_*\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
-  let query = db().from("physio_patients").select("id,name,dob,condition,archived_at,updated_at").eq("clinic_id", p.clinic_id);
+  let query = db().from("physio_patients").select("id,name,dob,condition,practitioner_id,archived_at,updated_at").eq("clinic_id", p.clinic_id);
+  // A therapist limited to their own patients gets only those. The owner and the front desk may narrow to one therapist.
+  const therapist = url.searchParams.get("therapist");
+  if (p.role === "member" && p.clinic.settings.own_patients_only) query = query.eq("practitioner_id", p.id);
+  else if (therapist) {
+    if (!isUuid(therapist)) throw bad("Choose a therapist to list patients for.");
+    query = query.eq("practitioner_id", therapist);
+  }
+  const frontDesk = p.role === "front_desk";
   // Archived patients are hidden from the list. `?archived=1` brings them back (marked `archived: true`).
   if (url.searchParams.get("archived") !== "1") query = query.is("archived_at", null);
   if (q) query = query.ilike("name", `%${q}%`);
   const { data, error } = await query.order("updated_at", { ascending: false }).limit(200);
   if (error) throw dbFail("patients read", error);
   const rows = data ?? [];
-  const counts = await sessionCounts(p.clinic_id, rows.map((r) => r.id));
+  // The front desk sees who the patients are, not what they are treated for.
+  const counts = frontDesk ? new Map<string, { count: number; last: string | null }>() : await sessionCounts(p.clinic_id, rows.map((r) => r.id));
   return {
     patients: rows.map((r) => ({
       id: r.id,
       name: r.name,
       dob: r.dob ?? null,
-      condition: r.condition ?? null,
+      condition: frontDesk ? null : r.condition ?? null,
+      practitioner_id: r.practitioner_id ?? null,
       sessions_count: counts.get(r.id)?.count ?? 0,
       last_session_date: counts.get(r.id)?.last ?? null,
       archived: Boolean(r.archived_at),
@@ -732,20 +823,35 @@ function patientFields(body: Row, creating: boolean): Row {
 async function createPatient(req: Request, p: Practitioner) {
   const body = await readJson(req);
   const fields = patientFields(body, true);
+  if (p.role === "front_desk") delete fields.condition;
+  // A therapist's new patient is their own. The owner may name another therapist; the front desk must name one.
+  let therapistId = p.id;
+  if (p.role !== "member" && body.practitioner_id !== undefined && body.practitioner_id !== null) therapistId = (await requireTherapist(p.clinic_id, body.practitioner_id)).id as string;
+  else if (p.role === "front_desk") throw bad("Choose the therapist for this patient.");
   const { data, error } = await db()
     .from("physio_patients")
-    .insert({ ...fields, clinic_id: p.clinic_id, created_by: p.id, memory: normaliseMemory(null) })
+    .insert({ ...fields, clinic_id: p.clinic_id, created_by: p.id, practitioner_id: therapistId, memory: normaliseMemory(null) })
     .select("*")
     .single();
   if (error) throw dbFail("patient insert", error);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "patient.create", entity: "patient", entity_id: data.id });
-  return { patient: patientShape(data) };
+  return { patient: p.role === "front_desk" ? contactShape(data) : patientShape(data) };
 }
 
 async function patchPatient(req: Request, p: Practitioner, id: string) {
-  const existing = await loadPatient(p.clinic_id, id);
+  const frontDesk = p.role === "front_desk";
+  // The front desk reaches any patient of the clinic, but only their contact details.
+  const existing = await loadPatient(frontDesk ? p.clinic_id : p, id);
   const body = await readJson(req);
+  if (frontDesk) {
+    const extra = Object.keys(body).find((key) => !FRONT_DESK_PATIENT_FIELDS.includes(key));
+    if (extra) throw new HttpError(403, "forbidden", "The front desk can change a patient's name, contact details and therapist only.");
+  }
   const patch = patientFields(body, false);
+  if (body.practitioner_id !== undefined && body.practitioner_id !== existing.practitioner_id) {
+    if (p.role === "member") throw new HttpError(403, "forbidden", "Only the owner or the front desk can move a patient to another therapist.");
+    patch.practitioner_id = (await requireTherapist(p.clinic_id, body.practitioner_id)).id;
+  }
   if (body.memory !== undefined) {
     if (!body.memory || typeof body.memory !== "object" || Array.isArray(body.memory)) throw bad("memory must be an object.");
     patch.memory = normaliseMemory(body.memory);
@@ -754,14 +860,15 @@ async function patchPatient(req: Request, p: Practitioner, id: string) {
     if (typeof body.archived !== "boolean") throw bad("archived must be true or false.");
     if (body.archived !== Boolean(existing.archived_at)) patch.archived_at = body.archived ? new Date().toISOString() : null;
   }
-  if (!Object.keys(patch).length) return { patient: patientShape(existing) };
+  if (!Object.keys(patch).length) return { patient: frontDesk ? contactShape(existing) : patientShape(existing) };
   const { data, error } = await db().from("physio_patients").update(patch).eq("id", existing.id).eq("clinic_id", p.clinic_id).select("*").single();
   if (error) throw dbFail("patient update", error);
-  return { patient: patientShape(data) };
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "patient.update", entity: "patient", entity_id: existing.id, meta: { fields: Object.keys(patch) } });
+  return { patient: frontDesk ? contactShape(data) : patientShape(data) };
 }
 
 async function deletePatient(p: Practitioner, id: string) {
-  const existing = await loadPatient(p.clinic_id, id);
+  const existing = await loadPatient(p, id);
   const { data: videos, error: videoError } = await db().from("physio_videos").select("storage_path").eq("clinic_id", p.clinic_id).eq("patient_id", existing.id);
   if (videoError) throw dbFail("patient videos read", videoError);
   // Sessions, segments, plan, documents, video rows and progress go with the patient (cascade).
@@ -773,7 +880,7 @@ async function deletePatient(p: Practitioner, id: string) {
 }
 
 async function patientDetail(p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const clinicId = p.clinic_id;
   const [sessions, planRow, documents, videos, progress] = await Promise.all([
     db().from("physio_sessions").select(SUMMARY_COLUMNS).eq("clinic_id", clinicId).eq("patient_id", patient.id)
@@ -791,6 +898,7 @@ async function patientDetail(p: Practitioner, id: string) {
   if (videos.error) throw dbFail("patient videos read", videos.error);
   if (progress.error) throw dbFail("patient progress read", progress.error);
   const urls = await signedVideoUrls(videos.data ?? []);
+  await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.view", entity: "patient", entity_id: patient.id });
   return {
     patient: patientShape(patient),
     sessions: (sessions.data ?? []).map((s: Row) => summaryShape(s, patient.name)),
@@ -811,21 +919,22 @@ async function patientDetail(p: Practitioner, id: string) {
 // ---------------------------------------------------------------- patient link
 
 async function createShare(p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const token = randomToken(24); // 32 URL-safe characters, 192 bits
+  const expires = new Date(Date.now() + p.clinic.settings.link_days * 86_400_000).toISOString();
   const { error } = await db()
     .from("physio_patients")
-    .update({ share_token: token, share_created_at: new Date().toISOString() })
+    .update({ share_token: token, share_created_at: new Date().toISOString(), share_expires_at: expires })
     .eq("id", patient.id)
     .eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("share update", error);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "share.create", entity: "patient", entity_id: patient.id });
-  return { share_token: token };
+  return { share_token: token, share_expires_at: expires };
 }
 
 async function revokeShare(p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
-  const { error } = await db().from("physio_patients").update({ share_token: null, share_created_at: null }).eq("id", patient.id).eq("clinic_id", p.clinic_id);
+  const patient = await loadPatient(p, id);
+  const { error } = await db().from("physio_patients").update({ share_token: null, share_created_at: null, share_expires_at: null }).eq("id", patient.id).eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("share revoke", error);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "share.revoke", entity: "patient", entity_id: patient.id });
   return { ok: true };
@@ -864,7 +973,7 @@ async function patientNames(clinicId: string, ids: string[]): Promise<Map<string
 async function createSession(req: Request, p: Practitioner) {
   const body = await readJson(req);
   // The patient must belong to the caller's clinic.
-  const patient = await loadPatient(p.clinic_id, typeof body.patient_id === "string" ? body.patient_id : "");
+  const patient = await loadPatient(p, typeof body.patient_id === "string" ? body.patient_id : "");
   const mode = body.mode;
   if (mode !== "live" && mode !== "dictation") throw bad("mode must be live or dictation.");
   const format = await resolveFormat(p.clinic_id, body.format_id);
@@ -900,12 +1009,13 @@ async function createSession(req: Request, p: Practitioner) {
     .single();
   if (error) throw dbFail("session insert", error);
   await touchPatient(p.clinic_id, patient.id);
+  await linkVisit(p, body.appointment_id, patient.id, data.id);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "session.create", entity: "session", entity_id: data.id, meta: { mode, format_id: format.id } });
   return { session: await sessionAnswer(p.clinic_id, data) };
 }
 
 async function getSession(p: Practitioner, id: string) {
-  return { session: await sessionAnswer(p.clinic_id, await loadSession(p.clinic_id, id)) };
+  return { session: await sessionAnswer(p.clinic_id, await loadSession(p, id)) };
 }
 
 /** Writes a session that is not signed. If it was signed in the meantime, answers 409. */
@@ -924,7 +1034,7 @@ async function updateSession(clinicId: string, id: string, patch: Row): Promise<
 }
 
 async function patchSession(req: Request, p: Practitioner, id: string) {
-  const s = await loadSession(p.clinic_id, id);
+  const s = await loadSession(p, id);
   if (s.status === "signed") throw alreadySigned();
   const body = await readJson(req);
   const patch: Row = {};
@@ -960,7 +1070,7 @@ async function patchSession(req: Request, p: Practitioner, id: string) {
 }
 
 async function deleteSession(p: Practitioner, id: string) {
-  const s = await loadSession(p.clinic_id, id);
+  const s = await loadSession(p, id);
   const { error } = await db().from("physio_sessions").delete().eq("id", s.id).eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("session delete", error);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "session.delete", entity: "session", entity_id: s.id, meta: { status: s.status } });
@@ -985,7 +1095,7 @@ function wavSeconds(wav: Uint8Array): number {
 }
 
 async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: string) {
-  const s = await loadSession(p.clinic_id, id);
+  const s = await loadSession(p, id);
   if (s.status === "signed") throw alreadySigned();
   const seq = numberParam(url, "seq");
   if (seq === null || !Number.isInteger(seq) || seq < 0 || seq > 100_000) throw bad("seq must be a whole number, starting at 0.");
@@ -1024,7 +1134,7 @@ async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: stri
 }
 
 async function assistSession(req: Request, p: Practitioner, id: string) {
-  const s = await loadSession(p.clinic_id, id);
+  const s = await loadSession(p, id);
   if (s.status === "signed") throw alreadySigned();
   const segments = await loadSegments(s.id);
   const transcript = transcriptOf(segments);
@@ -1033,7 +1143,7 @@ async function assistSession(req: Request, p: Practitioner, id: string) {
   const atSeq = Number(segments[segments.length - 1].seq);
   // Nothing new since the last look: the stored answer still stands, and costs nothing.
   if (s.assistant && typeof s.assistant === "object" && s.assistant.at_seq === atSeq) return { assistant: s.assistant };
-  const patient = await loadPatient(p.clinic_id, s.patient_id);
+  const patient = await loadPatient(p, s.patient_id);
   const ctx = await startGeneration(req, p);
   const out = await assist(ctx, { transcript, patient: briefOf(patient), format: s.format });
   const assistant = {
@@ -1047,7 +1157,7 @@ async function assistSession(req: Request, p: Practitioner, id: string) {
 }
 
 async function writeNote(req: Request, p: Practitioner, id: string) {
-  let s = await loadSession(p.clinic_id, id);
+  let s = await loadSession(p, id);
   if (s.status === "signed") throw alreadySigned();
   const body = await readJson(req);
   if (body.format_id !== undefined && body.format_id !== null && body.format_id !== "" && body.format_id !== s.format_id) {
@@ -1058,7 +1168,7 @@ async function writeNote(req: Request, p: Practitioner, id: string) {
   if (!transcript) {
     throw new HttpError(400, "nothing_recorded", "Nothing has been transcribed for this session yet, so there is no note to write. Record or dictate first.");
   }
-  const patient = await loadPatient(p.clinic_id, s.patient_id);
+  const patient = await loadPatient(p, s.patient_id);
   const ctx = await startGeneration(req, p);
   const out = await generateNote(ctx, { format: s.format, transcript, patient: briefOf(patient), mode: s.mode });
   const updated = await updateSession(p.clinic_id, s.id, {
@@ -1074,7 +1184,7 @@ async function writeNote(req: Request, p: Practitioner, id: string) {
 }
 
 async function signSession(req: Request, p: Practitioner, id: string) {
-  const s = await loadSession(p.clinic_id, id);
+  const s = await loadSession(p, id);
   if (s.status === "signed") throw alreadySigned();
   if (!s.note || typeof s.note !== "object" || isEmptyNote(s.note)) {
     throw new HttpError(400, "no_note", "There is no note to sign yet. Write the note first.");
@@ -1084,7 +1194,7 @@ async function signSession(req: Request, p: Practitioner, id: string) {
   // The signed note feeds the patient's running memory. If that fails the note is still signed.
   let memoryUpdated = false;
   try {
-    const patient = await loadPatient(p.clinic_id, signed.patient_id);
+    const patient = await loadPatient(p, signed.patient_id);
     // A paid model call like any other, so it counts against the daily cap. Past the cap
     // the note is still signed; only the memory update is skipped.
     const ctx = await startGeneration(req, p);
@@ -1155,7 +1265,7 @@ async function retireReusedExerciseIds(clinicId: string, patientId: string, plan
 }
 
 async function generatePatientPlan(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const { data, error } = await db()
     .from("physio_sessions")
     .select("session_date,note,created_at")
@@ -1179,7 +1289,7 @@ async function generatePatientPlan(req: Request, p: Practitioner, id: string) {
 }
 
 async function putPlan(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const body = await readJson(req);
   if (!body.plan || typeof body.plan !== "object" || Array.isArray(body.plan)) throw bad("plan must be an object.");
   // The stored plan is passed as "previous" so that an item sent without an id never takes
@@ -1193,7 +1303,7 @@ async function putPlan(req: Request, p: Practitioner, id: string) {
 }
 
 async function publishPlan(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const body = await readJson(req);
   const publish = body.published !== undefined ? body.published : body.publish;
   if (typeof publish !== "boolean") throw bad("published must be true or false.");
@@ -1210,7 +1320,7 @@ async function publishPlan(req: Request, p: Practitioner, id: string) {
 }
 
 async function describePatientExercise(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const body = await readJson(req);
   const name = reqText(body, "name", 120, "The exercise name");
   const ctx = await startGeneration(req, p);
@@ -1235,7 +1345,7 @@ async function describePatientExercise(req: Request, p: Practitioner, id: string
 // ---------------------------------------------------------------- documents
 
 async function createDocument(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const body = await readJson(req);
   const type = body.type;
   if (!isDocumentType(type)) throw bad("type must be one of: referral_letter, imaging_request, surgeon_letter, gp_letter, custom.");
@@ -1245,7 +1355,7 @@ async function createDocument(req: Request, p: Practitioner, id: string) {
   let session: Row | null = null;
   if (body.session_id !== undefined && body.session_id !== null && body.session_id !== "") {
     if (!isUuid(body.session_id)) throw notFound("session");
-    session = await loadSession(p.clinic_id, body.session_id);
+    session = await loadSession(p, body.session_id);
     if (session.patient_id !== patient.id) throw bad("That session belongs to a different patient.");
   }
   // Written from that session's note when one is named, otherwise from the latest notes.
@@ -1300,12 +1410,12 @@ async function documentPatientName(clinicId: string, doc: Row): Promise<string> 
 }
 
 async function getDocument(p: Practitioner, id: string) {
-  const doc = await loadDocument(p.clinic_id, id);
+  const doc = await loadDocument(p, id);
   return { document: documentShape(doc, await documentPatientName(p.clinic_id, doc)) };
 }
 
 async function patchDocument(req: Request, p: Practitioner, id: string) {
-  const doc = await loadDocument(p.clinic_id, id);
+  const doc = await loadDocument(p, id);
   const body = await readJson(req);
   const patch: Row = {};
   if (body.title !== undefined) patch.title = reqText(body, "title", 200, "The title");
@@ -1325,7 +1435,7 @@ async function patchDocument(req: Request, p: Practitioner, id: string) {
 }
 
 async function deleteDocument(p: Practitioner, id: string) {
-  const doc = await loadDocument(p.clinic_id, id);
+  const doc = await loadDocument(p, id);
   const { error } = await db().from("physio_documents").delete().eq("id", doc.id).eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("document delete", error);
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "document.delete", entity: "document", entity_id: doc.id, meta: { type: doc.type } });
@@ -1335,7 +1445,7 @@ async function deleteDocument(p: Practitioner, id: string) {
 // ---------------------------------------------------------------- videos (practitioner)
 
 async function createVideo(req: Request, p: Practitioner, id: string) {
-  const patient = await loadPatient(p.clinic_id, id);
+  const patient = await loadPatient(p, id);
   const body = await readJson(req);
   const planRow = await loadPlanRow(p.clinic_id, patient.id);
   const slot = await createVideoSlot(patient, body, "practitioner", exerciseIds(planRow?.plan));
@@ -1344,7 +1454,7 @@ async function createVideo(req: Request, p: Practitioner, id: string) {
 }
 
 async function readyVideo(p: Practitioner, id: string) {
-  const video = await markVideoReady(await loadVideo(p.clinic_id, id));
+  const video = await markVideoReady(await loadVideo(p, id));
   const urls = await signedVideoUrls([video]);
   return {
     video: {
@@ -1375,7 +1485,7 @@ async function unlinkVideo(clinicId: string, patientId: string, videoId: string)
 }
 
 async function deleteVideo(p: Practitioner, id: string) {
-  const video = await loadVideo(p.clinic_id, id);
+  const video = await loadVideo(p, id);
   const { error } = await db().from("physio_videos").delete().eq("id", video.id).eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("video delete", error);
   await removeStoredVideos([video.storage_path]);
@@ -1421,6 +1531,388 @@ async function daySummary(req: Request, p: Practitioner) {
   return { date, summary: out.value, sessions_count: rows.length };
 }
 
+// ---------------------------------------------------------------- organisation: people
+
+/** Someone who can be a patient's therapist: an owner or therapist of this clinic whose access is on. */
+async function requireTherapist(clinicId: string, id: unknown): Promise<Row> {
+  const missing = () => bad("Choose a therapist who works at this clinic.");
+  if (!isUuid(id)) throw missing();
+  const { data, error } = await db().from("physio_practitioners").select("id,name,role,suspended_at").eq("id", id).eq("clinic_id", clinicId).maybeSingle();
+  if (error) throw dbFail("therapist read", error);
+  if (!data || data.suspended_at || data.role === "front_desk") throw missing();
+  return data;
+}
+
+async function memberNames(clinicId: string): Promise<Map<string, string>> {
+  const { data, error } = await db().from("physio_practitioners").select("id,name").eq("clinic_id", clinicId).limit(500);
+  if (error) throw dbFail("member names read", error);
+  return new Map((data ?? []).map((m) => [m.id as string, m.name as string]));
+}
+
+/** PATCH /clinic/members/:id  { role?, suspended? }  The owner changes a person's role or turns their access off or on. */
+async function patchMember(req: Request, p: Practitioner, id: string) {
+  requireOwner(p);
+  if (!isUuid(id)) throw notFound("person");
+  const body = await readJson(req);
+  const { data: member, error } = await db().from("physio_practitioners").select("id,role,suspended_at").eq("id", id).eq("clinic_id", p.clinic_id).maybeSingle();
+  if (error) throw dbFail("member read", error);
+  if (!member) throw notFound("person");
+  const patch: Row = {};
+  if (body.role !== undefined) {
+    if (!isRole(body.role)) throw bad("The role must be owner, member or front_desk.");
+    if (body.role !== member.role) patch.role = body.role;
+  }
+  if (body.suspended !== undefined) {
+    if (typeof body.suspended !== "boolean") throw bad("suspended must be true or false.");
+    if (body.suspended !== Boolean(member.suspended_at)) patch.suspended_at = body.suspended ? new Date().toISOString() : null;
+  }
+  if (!Object.keys(patch).length) return getClinic(p);
+  // The caller is an owner whose access is on, so refusing changes to oneself also keeps the clinic from losing its last owner.
+  if (member.id === p.id) throw new HttpError(409, "own_access", "You cannot change your own role or turn off your own access. Ask another owner to do it.");
+  if (patch.role === "front_desk") {
+    const { count, error: countError } = await db().from("physio_patients").select("id", { count: "exact", head: true }).eq("clinic_id", p.clinic_id).eq("practitioner_id", member.id);
+    if (countError) throw dbFail("member patients count", countError);
+    if ((count ?? 0) > 0) throw new HttpError(409, "has_patients", "This person still has patients. Hand them to another therapist first.");
+  }
+  const { error: updateError } = await db().from("physio_practitioners").update(patch).eq("id", member.id).eq("clinic_id", p.clinic_id);
+  if (updateError) throw dbFail("member update", updateError);
+  forgetPractitioner(member.id);
+  if ("suspended_at" in patch) {
+    // Also stops the sign-in service from renewing this person's sign-in. The flag above already blocks every route.
+    const { error: banError } = await db().auth.admin.updateUserById(member.id, { ban_duration: patch.suspended_at ? "876000h" : "none" });
+    if (banError) console.error(`member update: could not ${patch.suspended_at ? "ban" : "unban"} the auth user: status ${(banError as { status?: number }).status ?? "?"}`);
+  }
+  await audit({
+    clinic_id: p.clinic_id,
+    practitioner_id: p.id,
+    action: "member.update",
+    entity: "practitioner",
+    entity_id: member.id,
+    meta: { ...(patch.role ? { role: patch.role } : {}), ...("suspended_at" in patch ? { suspended: Boolean(patch.suspended_at) } : {}) },
+  });
+  return getClinic(p);
+}
+
+/** POST /clinic/members/:id/handover  { to }  Moves a person's patients and coming visits to another therapist. */
+async function handOver(req: Request, p: Practitioner, id: string) {
+  requireOwner(p);
+  if (!isUuid(id)) throw notFound("person");
+  const body = await readJson(req);
+  const names = await memberNames(p.clinic_id);
+  if (!names.has(id)) throw notFound("person");
+  const to = await requireTherapist(p.clinic_id, body.to);
+  if (to.id === id) throw bad("Choose a different therapist to hand the patients to.");
+  const { data, error } = await db().from("physio_patients").update({ practitioner_id: to.id }).eq("clinic_id", p.clinic_id).eq("practitioner_id", id).select("id");
+  if (error) throw dbFail("handover patients", error);
+  const { error: visitError } = await db()
+    .from("physio_appointments")
+    .update({ practitioner_id: to.id })
+    .eq("clinic_id", p.clinic_id)
+    .eq("practitioner_id", id)
+    .eq("status", "booked")
+    .gt("starts_at", new Date().toISOString());
+  if (visitError) throw dbFail("handover visits", visitError);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "member.handover", entity: "practitioner", entity_id: id, meta: { to: to.id, patients: data?.length ?? 0 } });
+  return { moved: data?.length ?? 0 };
+}
+
+// ---------------------------------------------------------------- organisation: invites
+
+const MAX_OPEN_INVITES = 50;
+
+const inviteShape = (row: Row) => ({ id: row.id, email: row.email, role: row.role, created_at: row.created_at, expires_at: row.expires_at });
+
+/** GET /clinic/invites  Invites that have not been used and have not run out. */
+async function listInvites(p: Practitioner) {
+  requireOwner(p);
+  const { data, error } = await db()
+    .from("physio_invites")
+    .select("id,email,role,created_at,expires_at")
+    .eq("clinic_id", p.clinic_id)
+    .is("used_at", null)
+    .gt("expires_at", new Date().toISOString())
+    .order("created_at", { ascending: false })
+    .limit(MAX_OPEN_INVITES);
+  if (error) throw dbFail("invites read", error);
+  return { invites: (data ?? []).map(inviteShape) };
+}
+
+/**
+ * POST /clinic/invites  { email, role? }
+ * Answers the invite and, this once, the token for its link. Only a hash of the token is stored.
+ */
+async function createInvite(req: Request, p: Practitioner) {
+  requireOwner(p);
+  const body = await readJson(req);
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!email || email.length > 254 || !EMAIL_RE.test(email)) throw bad("Enter the email address of the person to invite.");
+  const role = body.role === undefined ? "member" : body.role;
+  if (!isRole(role)) throw bad("The role must be owner, member or front_desk.");
+  const { data: taken, error: takenError } = await db().from("physio_practitioners").select("id").eq("email", email).limit(1);
+  if (takenError) throw dbFail("invite email check", takenError);
+  if (taken?.length) throw new HttpError(409, "email_taken", "Someone with this email address already has an account.");
+  // A new invite for the same address replaces the old one, so only the newest link works.
+  const { error: clearError } = await db().from("physio_invites").delete().eq("clinic_id", p.clinic_id).eq("email", email).is("used_at", null);
+  if (clearError) throw dbFail("invite replace", clearError);
+  const open = await listInvites(p);
+  if (open.invites.length >= MAX_OPEN_INVITES) throw new HttpError(409, "too_many", `A clinic can have ${MAX_OPEN_INVITES} open invites. Remove one first.`);
+  const token = randomToken(24);
+  const { data, error } = await db()
+    .from("physio_invites")
+    .insert({
+      clinic_id: p.clinic_id,
+      email,
+      role,
+      token_hash: await hashToken(token),
+      created_by: p.id,
+      expires_at: new Date(Date.now() + INVITE_DAYS * 86_400_000).toISOString(),
+    })
+    .select("id,email,role,created_at,expires_at")
+    .single();
+  if (error) throw dbFail("invite insert", error);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "invite.create", entity: "invite", entity_id: data.id, meta: { role } });
+  return { invite: inviteShape(data), token };
+}
+
+/** DELETE /clinic/invites/:id */
+async function deleteInvite(p: Practitioner, id: string) {
+  requireOwner(p);
+  if (!isUuid(id)) throw notFound("invite");
+  const { data, error } = await db().from("physio_invites").delete().eq("id", id).eq("clinic_id", p.clinic_id).select("id");
+  if (error) throw dbFail("invite delete", error);
+  if (!data?.length) throw notFound("invite");
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "invite.revoke", entity: "invite", entity_id: id });
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------- organisation: activity log
+
+/** GET /clinic/activity?before=<id>  The newest 50 entries, or the 50 before an entry. Owner only. */
+async function clinicActivity(url: URL, p: Practitioner) {
+  requireOwner(p);
+  const before = numberParam(url, "before");
+  let query = db().from("physio_audit").select("id,at,practitioner_id,action,entity,entity_id,meta").eq("clinic_id", p.clinic_id);
+  if (before !== null) query = query.lt("id", before);
+  const { data, error } = await query.order("id", { ascending: false }).limit(50);
+  if (error) throw dbFail("activity read", error);
+  const rows: Row[] = data ?? [];
+  const [people, patients] = await Promise.all([
+    memberNames(p.clinic_id),
+    patientNames(p.clinic_id, rows.filter((r) => r.entity === "patient" && isUuid(r.entity_id)).map((r) => r.entity_id as string)),
+  ]);
+  return {
+    entries: rows.map((r) => ({
+      id: r.id,
+      at: r.at,
+      who: people.get(r.practitioner_id as string) ?? null,
+      action: r.action,
+      entity: r.entity ?? null,
+      subject: r.entity === "patient" ? patients.get(r.entity_id as string) ?? null : r.entity === "practitioner" ? people.get(r.entity_id as string) ?? null : null,
+      meta: r.meta ?? null,
+    })),
+    next_before: rows.length === 50 ? rows[rows.length - 1].id : null,
+  };
+}
+
+// ---------------------------------------------------------------- schedule
+
+const VISIT_COLUMNS = "id,patient_id,practitioner_id,starts_at,minutes,kind,note,status,session_id";
+
+const loadVisit = (clinicId: string, id: string) => loadOne("physio_appointments", "visit", clinicId, id);
+
+/** A visit a therapist may not see answers as if it did not exist. */
+async function visitFor(p: Practitioner, id: string): Promise<Row> {
+  const visit = await loadVisit(p.clinic_id, id);
+  if (p.role === "member" && visit.practitioner_id !== p.id) throw notFound("visit");
+  return visit;
+}
+
+async function visitAnswers(clinicId: string, rows: Row[]): Promise<Row[]> {
+  const sessionIds = rows.map((r) => r.session_id).filter(isUuid);
+  const [patients, people, sessions] = await Promise.all([
+    patientNames(clinicId, rows.map((r) => r.patient_id as string)),
+    memberNames(clinicId),
+    sessionIds.length
+      ? db().from("physio_sessions").select("id,status").eq("clinic_id", clinicId).in("id", sessionIds.slice(0, 1000))
+      : Promise.resolve({ data: [] as Row[], error: null }),
+  ]);
+  if (sessions.error) throw dbFail("visit sessions read", sessions.error);
+  const statusOf = new Map((sessions.data ?? []).map((s: Row) => [s.id as string, s.status as string]));
+  return rows.map((r) => ({
+    id: r.id,
+    starts_at: r.starts_at,
+    minutes: r.minutes,
+    kind: r.kind,
+    note: r.note ?? null,
+    status: r.status,
+    state: visitState(r.status, r.session_id ? statusOf.get(r.session_id as string) ?? null : null),
+    patient: { id: r.patient_id, name: patients.get(r.patient_id as string) ?? "" },
+    practitioner: { id: r.practitioner_id, name: people.get(r.practitioner_id as string) ?? "" },
+    session_id: r.session_id ?? null,
+  }));
+}
+
+/** Whose diary a request is for: a therapist's own, or anyone's ("all" for everyone) for the owner and the front desk. */
+function diaryOf(p: Practitioner, asked: string | null): string {
+  if (p.role === "member") {
+    if (asked && asked !== p.id) throw new HttpError(403, "forbidden", "A therapist sees only their own diary.");
+    return p.id;
+  }
+  if (!asked) return p.role === "front_desk" ? "all" : p.id;
+  if (asked !== "all" && !isUuid(asked)) throw bad("Choose whose diary to show.");
+  return asked;
+}
+
+async function visitsBetween(clinicId: string, from: string, to: string, who: string): Promise<Row[]> {
+  let query = db().from("physio_appointments").select(VISIT_COLUMNS).eq("clinic_id", clinicId).gte("starts_at", from).lt("starts_at", to);
+  if (who !== "all") query = query.eq("practitioner_id", who);
+  const { data, error } = await query.order("starts_at", { ascending: true }).limit(1000);
+  if (error) throw dbFail("visits read", error);
+  return data ?? [];
+}
+
+/** GET /appointments?from=&to=&practitioner= */
+async function listVisits(url: URL, p: Practitioner) {
+  const { from, to } = visitRange(url.searchParams.get("from"), url.searchParams.get("to"));
+  const rows = await visitsBetween(p.clinic_id, from, to, diaryOf(p, url.searchParams.get("practitioner")));
+  return { visits: await visitAnswers(p.clinic_id, rows) };
+}
+
+/** Refuses a time the therapist is already booked for. `except` is the visit being moved. */
+async function refuseClash(clinicId: string, therapistId: string, startsAt: string, minutes: number, except?: string): Promise<void> {
+  const start = Date.parse(startsAt);
+  const nearby = await visitsBetween(clinicId, new Date(start - 8 * 3_600_000).toISOString(), new Date(start + minutes * 60_000).toISOString(), therapistId);
+  const clash = nearby.some((v) => v.id !== except && v.status === "booked" && overlaps(start, minutes, Date.parse(v.starts_at as string), Number(v.minutes)));
+  if (clash) throw new HttpError(409, "slot_taken", "That therapist already has a visit at that time.");
+}
+
+/** POST /appointments  { patient_id, starts_at, minutes?, kind?, note?, practitioner_id? } */
+async function createVisit(req: Request, p: Practitioner) {
+  const body = await readJson(req);
+  const fields = visitFields(body, true);
+  let therapistId = fields.practitioner_id as string | undefined;
+  if (p.role === "member") {
+    if (therapistId && therapistId !== p.id) throw new HttpError(403, "forbidden", "A therapist books visits in their own diary.");
+    therapistId = p.id;
+  } else if (!therapistId) {
+    if (p.role === "front_desk") throw bad("Choose the therapist for this visit.");
+    therapistId = p.id;
+  }
+  await requireTherapist(p.clinic_id, therapistId);
+  // The front desk books for any patient; a therapist only for a patient they may open.
+  const patient = await loadPatient(p.role === "front_desk" ? p.clinic_id : p, fields.patient_id as string);
+  await refuseClash(p.clinic_id, therapistId, fields.starts_at as string, fields.minutes as number);
+  const { data, error } = await db()
+    .from("physio_appointments")
+    .insert({ ...fields, practitioner_id: therapistId, clinic_id: p.clinic_id, created_by: p.id })
+    .select(VISIT_COLUMNS)
+    .single();
+  if (error) throw dbFail("visit insert", error);
+  if (!patient.practitioner_id) {
+    // A patient nobody looks after yet becomes this therapist's patient.
+    const { error: ownError } = await db().from("physio_patients").update({ practitioner_id: therapistId }).eq("id", patient.id).eq("clinic_id", p.clinic_id).is("practitioner_id", null);
+    if (ownError) throw dbFail("visit patient therapist", ownError);
+  }
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "visit.create", entity: "patient", entity_id: patient.id, meta: { visit: data.id } });
+  return { visit: (await visitAnswers(p.clinic_id, [data]))[0] };
+}
+
+/** PATCH /appointments/:id  { starts_at?, minutes?, kind?, note?, status?, practitioner_id? } */
+async function patchVisit(req: Request, p: Practitioner, id: string) {
+  const visit = await visitFor(p, id);
+  const patch = visitFields(await readJson(req), false);
+  if (patch.practitioner_id !== undefined && patch.practitioner_id !== visit.practitioner_id) {
+    if (p.role === "member") throw new HttpError(403, "forbidden", "Only the owner or the front desk can move a visit to another therapist.");
+    await requireTherapist(p.clinic_id, patch.practitioner_id);
+  }
+  if (!Object.keys(patch).length) return { visit: (await visitAnswers(p.clinic_id, [visit]))[0] };
+  const next = { ...visit, ...patch };
+  const moved = ["starts_at", "minutes", "practitioner_id", "status"].some((key) => patch[key] !== undefined && patch[key] !== visit[key]);
+  if (moved && next.status === "booked") await refuseClash(p.clinic_id, next.practitioner_id as string, next.starts_at as string, Number(next.minutes), visit.id as string);
+  const { data, error } = await db().from("physio_appointments").update(patch).eq("id", visit.id).eq("clinic_id", p.clinic_id).select(VISIT_COLUMNS).single();
+  if (error) throw dbFail("visit update", error);
+  return { visit: (await visitAnswers(p.clinic_id, [data]))[0] };
+}
+
+/** DELETE /appointments/:id */
+async function deleteVisit(p: Practitioner, id: string) {
+  const visit = await visitFor(p, id);
+  const { error } = await db().from("physio_appointments").delete().eq("id", visit.id).eq("clinic_id", p.clinic_id);
+  if (error) throw dbFail("visit delete", error);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "visit.delete", entity: "patient", entity_id: visit.patient_id as string, meta: { visit: visit.id } });
+  return { ok: true };
+}
+
+/** Ties a new session to the visit it is for, when the visit is this therapist's and for this patient. */
+async function linkVisit(p: Practitioner, visitId: unknown, patientId: string, sessionId: string): Promise<void> {
+  if (!isUuid(visitId)) return;
+  const { error } = await db()
+    .from("physio_appointments")
+    .update({ session_id: sessionId })
+    .eq("id", visitId)
+    .eq("clinic_id", p.clinic_id)
+    .eq("practitioner_id", p.id)
+    .eq("patient_id", patientId);
+  if (error) console.error(`session create: could not link the visit: ${error.code ?? "?"}`);
+}
+
+// ---------------------------------------------------------------- today
+
+/**
+ * GET /today?from=&to=
+ * The caller's day: `from` and `to` are the start and end of their local day. The front
+ * desk gets everyone's visits and nothing clinical.
+ */
+async function todayView(url: URL, p: Practitioner) {
+  const { from, to } = visitRange(url.searchParams.get("from"), url.searchParams.get("to"));
+  const rows = await visitsBetween(p.clinic_id, from, to, p.role === "front_desk" ? "all" : p.id);
+  const visits = await visitAnswers(p.clinic_id, rows);
+  if (p.role === "front_desk") return { visits, counts: null, to_sign: [], next: null };
+
+  const [unsigned, unsignedCount, plans] = await Promise.all([
+    db().from("physio_sessions").select("id,patient_id,session_date,status").eq("clinic_id", p.clinic_id).eq("practitioner_id", p.id)
+      .in("status", ["recorded", "drafted"]).order("session_date", { ascending: true }).limit(5),
+    db().from("physio_sessions").select("id", { count: "exact", head: true }).eq("clinic_id", p.clinic_id).eq("practitioner_id", p.id).in("status", ["recorded", "drafted"]),
+    db().from("physio_plans").select("patient_id", { count: "exact", head: true }).eq("clinic_id", p.clinic_id).eq("updated_by", p.id).eq("published", false),
+  ]);
+  if (unsigned.error) throw dbFail("today unsigned read", unsigned.error);
+  if (unsignedCount.error) throw dbFail("today unsigned count", unsignedCount.error);
+  if (plans.error) throw dbFail("today plans count", plans.error);
+  const names = await patientNames(p.clinic_id, (unsigned.data ?? []).map((s) => s.patient_id));
+
+  // The next visit that has not been recorded yet, with what the therapist should know before it.
+  const now = Date.now();
+  const coming = visits.find((v) => v.state === "booked" && Date.parse(v.starts_at as string) + Number(v.minutes) * 60_000 > now);
+  let next: Row | null = null;
+  if (coming) {
+    const patientId = (coming.patient as Row).id as string;
+    const { data: patient, error } = await db().from("physio_patients").select("id,name,dob,condition,memory,practitioner_id").eq("id", patientId).eq("clinic_id", p.clinic_id).maybeSingle();
+    if (error) throw dbFail("today patient read", error);
+    if (patient && seesPatient(p, patient.practitioner_id)) {
+      const { data: last, error: lastError } = await db().from("physio_sessions").select("session_date,visit_summary").eq("clinic_id", p.clinic_id).eq("patient_id", patientId)
+        .order("session_date", { ascending: false }).order("created_at", { ascending: false }).limit(1);
+      if (lastError) throw dbFail("today last session read", lastError);
+      const memory = normaliseMemory(patient.memory);
+      next = {
+        visit_id: coming.id,
+        starts_at: coming.starts_at,
+        kind: coming.kind,
+        note: coming.note,
+        patient: { id: patient.id, name: patient.name, condition: patient.condition ?? null, age: ageOf(patient.dob) },
+        personal: memory.social,
+        precautions: memory.precautions,
+        last_visit: last?.[0] ? { date: last[0].session_date, summary: last[0].visit_summary ?? null } : null,
+      };
+    }
+  }
+  return {
+    visits,
+    counts: { visits: visits.filter((v) => v.status === "booked").length, notes_to_sign: unsignedCount.count ?? 0, plans_to_share: plans.count ?? 0 },
+    to_sign: (unsigned.data ?? []).map((s) => ({ session_id: s.id, patient_id: s.patient_id, patient_name: names.get(s.patient_id) ?? "", session_date: s.session_date, status: s.status })),
+    next,
+  };
+}
+
 // ---------------------------------------------------------------- portal (the patient's link, no sign-in)
 
 const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
@@ -1429,9 +1921,11 @@ const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 async function portalPatient(token: string): Promise<Row> {
   const missing = () => new HttpError(404, "link_not_found", "This link is no longer active. Ask your physiotherapist for a new one.");
   if (!SHARE_TOKEN_RE.test(token)) throw missing();
-  const { data, error } = await db().from("physio_patients").select("id,clinic_id,name,share_token").eq("share_token", token).maybeSingle();
+  const { data, error } = await db().from("physio_patients").select("id,clinic_id,name,share_token,share_expires_at").eq("share_token", token).maybeSingle();
   if (error) throw dbFail("portal lookup", error);
-  if (!data || data.share_token !== token) {
+  // A link past its end date answers exactly like one that never existed.
+  const expired = data?.share_expires_at ? Date.parse(data.share_expires_at) <= Date.now() : false;
+  if (!data || data.share_token !== token || expired) {
     await sleep(250);
     throw missing();
   }
@@ -1777,7 +2271,20 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 1 && m === "GET") return (p) => getClinic(p);
     if (n === 1 && m === "PATCH") return (p) => patchClinic(req, p);
     if (n === 2 && b === "join-code" && m === "POST") return (p) => newClinicJoinCode(p);
+    if (n === 2 && b === "activity" && m === "GET") return (p) => clinicActivity(url, p);
+    if (n === 2 && b === "invites" && m === "GET") return (p) => listInvites(p);
+    if (n === 2 && b === "invites" && m === "POST") return (p) => createInvite(req, p);
+    if (n === 3 && b === "invites" && m === "DELETE") return (p) => deleteInvite(p, c);
+    if (n === 3 && b === "members" && m === "PATCH") return (p) => patchMember(req, p, c);
+    if (n === 4 && b === "members" && d === "handover" && m === "POST") return (p) => handOver(req, p, c);
   }
+  if (a === "appointments") {
+    if (n === 1 && m === "GET") return (p) => listVisits(url, p);
+    if (n === 1 && m === "POST") return (p) => createVisit(req, p);
+    if (n === 2 && m === "PATCH") return (p) => patchVisit(req, p, b);
+    if (n === 2 && m === "DELETE") return (p) => deleteVisit(p, b);
+  }
+  if (a === "today" && n === 1 && m === "GET") return (p) => todayView(url, p);
   if (a === "formats") {
     if (n === 1 && m === "GET") return (p) => listFormats(p);
     if (n === 1 && m === "POST") return (p) => createFormat(req, p);
@@ -1841,7 +2348,9 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
 
   const run = signedInRoute(req, url, route);
   if (!run) throw noRoute();
-  return json(await run(await requirePractitioner(req)));
+  const p = await requirePractitioner(req);
+  if (p.role === "front_desk" && !frontDeskMay(m, route)) throw new HttpError(403, "forbidden", "The front desk cannot open clinical records.");
+  return json(await run(p));
 }
 
 /** Requests arrive as /functions/v1/physio/... or /physio/...; the route is what follows the first "physio". */
@@ -1863,11 +2372,11 @@ function loggable(route: string[]): string {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  if (req.method === "OPTIONS") return withCors(req, new Response(null, { status: 204, headers: CORS }));
   const res = await answer(req);
   // An answer sent while the caller is still uploading never arrives (see body.ts).
   await drain(req);
-  return res;
+  return withCors(req, res);
 });
 
 /** Runs the route and turns whatever it throws into an answer. */

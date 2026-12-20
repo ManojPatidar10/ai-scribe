@@ -29,7 +29,7 @@ import {
   MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, tinyWebm, today, toneWav, UUID_RE,
 } from "./lib.mjs";
 
-const AUTH_BUDGET = 12;
+const AUTH_BUDGET = 16;
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 let mock = null;
@@ -258,19 +258,22 @@ test("health answers without sign-in, in the contract's shape", async () => {
   assert.ok(["anthropic", "sarvam"].includes(body.writing_provider), `/health writing_provider must be anthropic|sarvam; got ${body.writing_provider}`);
 });
 
-test("CORS preflight allows any origin and the contract's headers", async () => {
+test("CORS preflight allows the app's own site and the contract's headers, and no other site", async () => {
+  const SITE = "https://ai-scribe-alpha-nine.vercel.app";
   const r = await rawFetch(`${BASE}/patients`, {
     method: "OPTIONS",
-    headers: { origin: "https://example.org", "access-control-request-method": "POST", "access-control-request-headers": "authorization, content-type, x-fake-ai, x-selftest-token" },
+    headers: { origin: SITE, "access-control-request-method": "POST", "access-control-request-headers": "authorization, content-type, x-fake-ai, x-selftest-token" },
   });
   assert.ok(r.status >= 200 && r.status < 300, `An OPTIONS preflight must succeed (2xx); got ${r.status}`);
-  assert.equal(r.headers.get("access-control-allow-origin"), "*", "CORS must allow any origin (Access-Control-Allow-Origin: *)");
+  assert.equal(r.headers.get("access-control-allow-origin"), SITE, "CORS must allow the app's own site by name");
   const allowed = (r.headers.get("access-control-allow-headers") ?? "").toLowerCase().split(/\s*,\s*/);
   for (const h of ["authorization", "content-type", "x-fake-ai", "x-selftest-token"]) assert.ok(allowed.includes(h), `CORS must allow the header ${h}; allowed: ${allowed.join(", ")}`);
   const methods = (r.headers.get("access-control-allow-methods") ?? "").toUpperCase();
   for (const m of ["GET", "POST", "PUT", "PATCH", "DELETE"]) assert.ok(methods.includes(m), `CORS must allow ${m} (the API uses it); allowed: ${methods}`);
-  const answer = await A.client.get("/me");
-  assert.equal(answer.headers?.get("access-control-allow-origin"), "*", "Every answer, not only the preflight, must carry Access-Control-Allow-Origin: *");
+  const other = await rawFetch(`${BASE}/patients`, { method: "OPTIONS", headers: { origin: "https://example.org", "access-control-request-method": "POST" } });
+  assert.equal(other.headers.get("access-control-allow-origin"), null, "Another site's pages must not be allowed to call the API");
+  const local = await rawFetch(`${BASE}/health`, { headers: { origin: "http://localhost:4173" } });
+  assert.equal(local.headers.get("access-control-allow-origin"), "http://localhost:4173", "Every answer, not only the preflight, names the allowed origin (a developer's machine is allowed)");
 });
 
 test("an unknown route answers 404 not_found", async () => {
@@ -355,6 +358,9 @@ test("sign-up with invite code and join code, and its refusals", { skip: INVITE 
   assert.ok(!dup.body?.session, "A duplicate sign-up must not answer a session");
 
   const member = { name: "Signup Member", email: `physio-member-${tag}@example.test`, password: `Pw-${randomTag(12)}` };
+  expectError(await anon.post("/auth/signup", { ...member, join_code: made.practitioner.clinic.join_code }), 403, "join_code_off", "A clinic's join code does not work until the owner turns it on");
+  const on = expectOk(await ownerClient.patch("/clinic", { settings: { join_code_on: true } }), "The owner can turn the join code on");
+  assert.equal(on.clinic.settings.join_code_on, true, "PATCH /clinic answers the changed settings");
   const joined = expectOk(await anon.post("/auth/signup", { ...member, join_code: made.practitioner.clinic.join_code.toLowerCase() }), "Sign-up with the clinic's join code (any case) joins it");
   assert.equal(joined.practitioner.role, "member", "Sign-up with a join code makes the caller a member");
   assert.equal(joined.practitioner.clinic.id, made.practitioner.clinic.id, "Sign-up with a join code joins that clinic");
@@ -951,6 +957,111 @@ test("day summary: today's sessions, and an empty day", async () => {
   assert.equal(empty.sessions_count, 0, "A day without sessions has sessions_count 0");
   expectShape(empty.summary, SHAPES.daySummary, "empty DaySummary");
   expectError(await A.client.post("/day-summary", { date: "monday" }), 400, "bad_request", "date must be YYYY-MM-DD");
+});
+
+// ---------------------------------------------------------------- organisation
+
+test("organisation: settings, invites, own patients, front desk, schedule, hand-over and access off", { skip: WILL_BE_LOCAL ? "runs against the deployed backend (the mock does not copy the access rules)" : false }, async () => {
+  const tag = randomTag(10);
+  const password = `Pw-${randomTag(12)}`;
+  const at = (hours) => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 + hours * 3_600_000).toISOString();
+  const range = `from=${encodeURIComponent(at(0))}&to=${encodeURIComponent(at(72))}`;
+
+  // Settings: safe defaults, owner-only changes.
+  const clinic = expectOk(await A.client.get("/clinic"), "GET /clinic works");
+  assert.deepEqual(clinic.clinic.settings, { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false }, "A new clinic starts with the safe settings");
+  const self = clinic.members.find((m) => m.id === A.practitioner.id);
+  assert.equal(self.suspended, false, "members[].suspended says whether access is off");
+  assert.equal(typeof self.patients, "number", "The owner sees how many patients each person has");
+  expectError(await A.client.patch("/clinic", { settings: { link_days: 0 } }), 400, "bad_request", "A setting out of range answers 400");
+  assert.equal(expectOk(await A.client.patch("/clinic", { settings: { link_days: 14 } }), "The owner can change a setting").clinic.settings.link_days, 14, "PATCH /clinic answers the changed settings");
+  const detail = expectOk(await A.client.get(`/patients/${ids.patientA}`), "GET /patients/:id works");
+  if (detail.patient.share_token) assert.equal(typeof detail.patient.share_expires_at, "string", "A patient link has an end date");
+
+  // An invite is for one email address and works once.
+  const email = `physio-invited-${tag}@example.test`;
+  const invited = expectOk(await A.client.post("/clinic/invites", { email, role: "member" }), "The owner can invite a therapist");
+  assert.match(invited.token, /^[A-Za-z0-9_-]{32,}$/, "POST /clinic/invites answers the link's token once");
+  assert.ok(expectOk(await A.client.get("/clinic/invites"), "GET /clinic/invites works").invites.some((i) => i.email === email && i.token === undefined), "Open invites are listed without their tokens");
+  expectError(await anon.post("/auth/signup", { name: "Someone Else", email: `physio-other-${tag}@example.test`, password, invite_token: invited.token }), 403, "invite_email", "An invite cannot be used with another email address");
+  const joined = expectOk(await anon.post("/auth/signup", { name: "Invited Therapist", email, password, invite_token: invited.token }), "The invited address can sign up with the invite");
+  assert.equal(joined.practitioner.role, "member", "The invite sets the role");
+  assert.equal(joined.practitioner.clinic.id, A.practitioner.clinic.id, "The invite joins the inviting clinic");
+  expectError(await anon.post("/auth/signup", { name: "Second Use", email: `physio-again-${tag}@example.test`, password, invite_token: invited.token }), 403, "bad_invite", "An invite works once");
+  const T = createClient({ base: BASE, token: joined.session.access_token, onResult: countAuth });
+  const therapistId = joined.practitioner.id;
+
+  // A therapist sees only their own patients; the owner sees everyone's.
+  assert.ok(!expectOk(await T.get("/patients"), "A therapist can list patients").patients.some((p) => p.id === ids.patientA), "A therapist does not see another therapist's patients in the list");
+  expectError(await T.get(`/patients/${ids.patientA}`), 404, "not_found", "Another therapist's patient answers 404");
+  if (detail.sessions[0]) expectError(await T.get(`/sessions/${detail.sessions[0].id}`), 404, "not_found", "A session of another therapist's patient answers 404");
+  expectError(await T.post("/sessions", { patient_id: ids.patientA, mode: "dictation", format_id: "initial" }), 404, "not_found", "A therapist cannot start a session for a patient they cannot open");
+  expectError(await T.post(`/patients/${ids.patientA}/share`), 404, "not_found", "A therapist cannot make a link for a patient they cannot open");
+  const own = expectOk(await T.post("/patients", { name: `Own Patient ${tag}` }), "A therapist can add a patient").patient;
+  assert.equal(own.practitioner_id, therapistId, "A therapist's new patient is their own");
+  assert.ok(expectOk(await A.client.get("/patients"), "GET /patients works").patients.some((p) => p.id === own.id), "The owner sees every therapist's patients");
+  expectOk(await A.client.get(`/patients/${own.id}`), "The owner can open any therapist's patient");
+  expectError(await T.patch(`/patients/${own.id}`, { practitioner_id: A.practitioner.id }), 403, "forbidden", "A therapist cannot move a patient to another therapist");
+  expectError(await T.get("/clinic/activity"), 403, "forbidden", "Only the owner reads the activity log");
+  expectError(await T.post("/clinic/invites", { email: `physio-x-${tag}@example.test` }), 403, "forbidden", "Only the owner invites people");
+
+  // Schedule.
+  const visit = expectOk(await T.post("/appointments", { patient_id: own.id, starts_at: at(26), minutes: 30, kind: "first", note: "Bring the referral" }), "A therapist can book a visit").visit;
+  assert.equal(visit.state, "booked", "A new visit is booked");
+  assert.equal(visit.practitioner.id, therapistId, "A therapist books in their own diary");
+  assert.equal(visit.patient.name, own.name, "A visit carries the patient's name");
+  expectError(await T.post("/appointments", { patient_id: own.id, starts_at: new Date(Date.parse(at(26)) + 15 * 60_000).toISOString() }), 409, "slot_taken", "A clashing visit answers 409 slot_taken");
+  expectError(await T.post("/appointments", { patient_id: ids.patientA, starts_at: at(30) }), 404, "not_found", "A therapist cannot book for a patient they cannot open");
+  expectError(await T.post("/appointments", { patient_id: own.id, starts_at: "tomorrow at nine" }), 400, "bad_request", "A start without a date, time and time zone answers 400");
+  assert.ok(expectOk(await T.get(`/appointments?${range}`), "GET /appointments works").visits.some((v) => v.id === visit.id), "A therapist's diary lists their visit");
+  expectError(await T.get(`/appointments?${range}&practitioner=${A.practitioner.id}`), 403, "forbidden", "A therapist cannot read another person's diary");
+  assert.ok(expectOk(await A.client.get(`/appointments?${range}&practitioner=all`), "The owner can read everyone's diary").visits.some((v) => v.id === visit.id), "The owner sees every therapist's visits");
+  const day = expectOk(await T.get(`/today?${range}`), "GET /today works");
+  assert.ok(day.visits.some((v) => v.id === visit.id), "/today lists the day's visits");
+  assert.equal(day.next?.patient?.id, own.id, "/today describes the next patient");
+  assert.equal(typeof day.counts.notes_to_sign, "number", "/today counts the notes to sign");
+  const started = expectOk(await T.post("/sessions", { patient_id: own.id, mode: "dictation", format_id: "initial", appointment_id: visit.id }), "A session can be started from a visit").session;
+  const linked = expectOk(await T.get(`/appointments?${range}`), "GET /appointments works").visits.find((v) => v.id === visit.id);
+  assert.equal(linked.session_id, started.id, "The visit is tied to its session");
+  assert.equal(linked.state, "to_sign", "A visit with an unsigned session is a note to sign");
+  assert.equal(expectOk(await T.patch(`/appointments/${visit.id}`, { status: "cancelled" }), "A visit can be cancelled").visit.state, "cancelled", "A cancelled visit says so");
+
+  // The front desk: the schedule and contact details, nothing clinical.
+  const deskEmail = `physio-desk-${tag}@example.test`;
+  const deskInvite = expectOk(await A.client.post("/clinic/invites", { email: deskEmail, role: "front_desk" }), "The owner can invite a front desk person");
+  const desk = expectOk(await anon.post("/auth/signup", { name: "Front Desk", email: deskEmail, password, invite_token: deskInvite.token }), "The front desk person can sign up");
+  assert.equal(desk.practitioner.role, "front_desk", "The invite sets the front desk role");
+  const D = createClient({ base: BASE, token: desk.session.access_token, onResult: countAuth });
+  const deskList = expectOk(await D.get("/patients"), "The front desk can list patients").patients;
+  assert.ok(deskList.some((p) => p.id === ids.patientA), "The front desk sees every patient's name");
+  assert.ok(deskList.every((p) => p.condition === null), "The front desk does not see what patients are treated for");
+  expectError(await D.get(`/patients/${ids.patientA}`), 403, "forbidden", "The front desk cannot open a patient's record");
+  expectError(await D.post("/sessions", { patient_id: ids.patientA, mode: "dictation", format_id: "initial" }), 403, "forbidden", "The front desk cannot start a session");
+  expectError(await D.get("/formats"), 403, "forbidden", "The front desk cannot reach clinical routes");
+  expectError(await D.post("/patients", { name: `Desk Patient ${tag}` }), 400, "bad_request", "The front desk must name the patient's therapist");
+  const deskPatient = expectOk(await D.post("/patients", { name: `Desk Patient ${tag}`, phone: "0400 000 000", condition: "Knee pain", practitioner_id: therapistId }), "The front desk can add a patient for a therapist").patient;
+  assert.equal(deskPatient.memory, undefined, "The front desk gets contact details back, not the record");
+  expectError(await D.patch(`/patients/${deskPatient.id}`, { condition: "Knee pain" }), 403, "forbidden", "The front desk cannot change clinical fields");
+  assert.equal(expectOk(await D.patch(`/patients/${deskPatient.id}`, { phone: "0400 111 222" }), "The front desk can change contact details").patient.phone, "0400 111 222", "PATCH answers the new contact details");
+  assert.equal(expectOk(await T.get(`/patients/${deskPatient.id}`), "The therapist can open the patient the front desk added").patient.condition, null, "A condition sent by the front desk is not stored");
+  expectError(await D.post("/appointments", { patient_id: deskPatient.id, starts_at: at(28) }), 400, "bad_request", "The front desk must choose the therapist for a visit");
+  const booked = expectOk(await D.post("/appointments", { patient_id: deskPatient.id, practitioner_id: therapistId, starts_at: at(28) }), "The front desk can book for a therapist").visit;
+  assert.equal(booked.practitioner.id, therapistId, "The visit is in the chosen therapist's diary");
+  expectOk(await D.del(`/appointments/${booked.id}`), "The front desk can remove a visit");
+
+  // Activity log.
+  const log = expectOk(await A.client.get("/clinic/activity"), "The owner can read the activity log");
+  for (const action of ["invite.create", "patient.view", "visit.create"]) assert.ok(log.entries.some((e) => e.action === action), `The activity log records ${action}`);
+  assert.ok(log.entries.every((e) => typeof e.at === "string" && "who" in e), "Each entry says when and who");
+
+  // Hand-over, then access off.
+  expectError(await A.client.patch(`/clinic/members/${A.practitioner.id}`, { suspended: true }), 409, "own_access", "An owner cannot turn off their own access");
+  expectError(await A.client.patch(`/clinic/members/${therapistId}`, { role: "front_desk" }), 409, "has_patients", "A therapist with patients cannot become front desk until they are handed over");
+  assert.ok(expectOk(await A.client.post(`/clinic/members/${therapistId}/handover`, { to: A.practitioner.id }), "The owner can hand a therapist's patients to another").moved >= 2, "Hand-over says how many patients moved");
+  expectError(await T.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
+  const off = expectOk(await A.client.patch(`/clinic/members/${therapistId}`, { suspended: true }), "The owner can turn a person's access off");
+  assert.equal(off.members.find((m) => m.id === therapistId).suspended, true, "The person is listed as off");
+  expectError(await anon.post("/auth/login", { email, password }), 403, "suspended", "A person whose access is off cannot sign in");
 });
 
 // ---------------------------------------------------------------- tenancy

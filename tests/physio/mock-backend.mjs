@@ -21,6 +21,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64 } from "./lib.mjs";
+import { DEFAULT_SETTINGS, settingsChange, visitFields, visitRange, visitState } from "../../supabase/functions/physio/org.ts";
 
 export { API_PREFIX, MOCK_INVITE_CODE, MOCK_SELFTEST_TOKEN };
 export const DEFAULT_PORT = MOCK_PORT;
@@ -49,8 +50,14 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
+// As in the real backend: the app's own site and a developer's machine, no other origin.
+const ALLOWED_ORIGIN_RE = /^(https:\/\/ai-scribe-alpha-nine\.vercel\.app|http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?)$/;
+const corsFor = (req) => {
+  const origin = req?.headers?.origin;
+  return { ...CORS, vary: "Origin", ...(origin && ALLOWED_ORIGIN_RE.test(origin) ? { "access-control-allow-origin": origin } : {}) };
+};
+
 const CORS = {
-  "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "access-control-allow-headers": "authorization, content-type, x-fake-ai, x-selftest-token, x-mock-latency, x-mock-fail",
   "access-control-max-age": "86400",
@@ -458,7 +465,7 @@ export async function startMock(options = {}) {
 
   const practitionerAnswer = (p) => {
     const clinic = state.clinics.get(p.clinic_id);
-    return { id: p.id, name: p.name, email: p.email, role: p.role, clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null } };
+    return { id: p.id, name: p.name, email: p.email, role: p.role, clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null, settings: clinic.settings } };
   };
   function newTokens(practitioner) {
     const access = `mock-at-${randomToken()}`;
@@ -469,7 +476,7 @@ export async function startMock(options = {}) {
     return { access_token: access, refresh_token: refresh, expires_at };
   }
   function createClinic(name, isTest) {
-    const clinic = { id: randomUUID(), name, join_code: joinCode(), is_test: isTest, created_at: nowIso() };
+    const clinic = { id: randomUUID(), name, join_code: joinCode(), is_test: isTest, created_at: nowIso(), settings: { ...DEFAULT_SETTINGS } };
     state.clinics.set(clinic.id, clinic);
     return clinic;
   }
@@ -685,6 +692,10 @@ export async function startMock(options = {}) {
         await sleep(config.failDelayMs); // slows down guessing
         throw new HttpError(403, "bad_join_code", "That join code is not correct. Ask your clinic owner for the current one.");
       }
+      if (!clinic.settings.join_code_on) {
+        await sleep(config.failDelayMs);
+        throw new HttpError(403, "join_code_off", "This clinic does not use a join code. Ask the clinic owner for an invite link.");
+      }
     } else {
       if (!sameText(invite, config.inviteCode)) {
         await sleep(config.failDelayMs);
@@ -741,8 +752,75 @@ export async function startMock(options = {}) {
     members: [...state.practitioners.values()].filter((p) => p.clinic_id === c.who.clinic_id).sort(oldestCreated).map((p) => ({ id: p.id, name: p.name, email: p.email, role: p.role })),
   }));
   route("PATCH", "/clinic", "owner", (c) => {
-    c.clinic.name = reqText(c.json(), "name", 120, "The clinic name");
+    const body = c.json();
+    if (body.name !== undefined || body.settings === undefined) c.clinic.name = reqText(body, "name", 120, "The clinic name");
+    if (body.settings !== undefined) {
+      try {
+        c.clinic.settings = { ...c.clinic.settings, ...settingsChange(body.settings) };
+      } catch (err) {
+        throw bad(err.message);
+      }
+    }
     return { clinic: practitionerAnswer(c.who).clinic };
+  });
+
+  // ---- organisation and schedule. A thin stand-in: the visits are kept, the access
+  // rules, invites and clash checks of the real backend are not copied here.
+  const visitShape = (v) => ({
+    id: v.id, starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, note: v.note ?? null, status: v.status,
+    state: visitState(v.status, v.session_id ? state.sessions.get(v.session_id)?.status ?? null : null),
+    patient: { id: v.patient_id, name: state.patients.get(v.patient_id)?.name ?? "" },
+    practitioner: { id: v.practitioner_id, name: state.practitioners.get(v.practitioner_id)?.name ?? "" },
+    session_id: v.session_id ?? null,
+  });
+  const visitsOf = (c, from, to) =>
+    [...(state.visits ??= new Map()).values()]
+      .filter((v) => v.clinic_id === c.who.clinic_id && v.starts_at >= from && v.starts_at < to)
+      .sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+  const checked = (fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      throw bad(err.message);
+    }
+  };
+  route("GET", "/clinic/invites", "owner", () => ({ invites: [] }));
+  route("GET", "/clinic/activity", "owner", () => ({ entries: [], next_before: null }));
+  route("GET", "/appointments", "user", (c) => {
+    const { from, to } = checked(() => visitRange(c.url.searchParams.get("from"), c.url.searchParams.get("to")));
+    return { visits: visitsOf(c, from, to).map(visitShape) };
+  });
+  route("POST", "/appointments", "user", (c) => {
+    const fields = checked(() => visitFields(c.json(), true));
+    loadPatient(c.who, fields.patient_id);
+    const visit = { id: randomUUID(), clinic_id: c.who.clinic_id, practitioner_id: c.who.id, kind: "follow_up", note: null, status: "booked", session_id: null, ...fields };
+    (state.visits ??= new Map()).set(visit.id, visit);
+    return { visit: visitShape(visit) };
+  });
+  const loadVisit = (c) => {
+    const visit = (state.visits ??= new Map()).get(c.params.id);
+    if (!visit || visit.clinic_id !== c.who.clinic_id) throw notFound("visit");
+    return visit;
+  };
+  route("PATCH", "/appointments/:id", "user", (c) => {
+    const visit = loadVisit(c);
+    Object.assign(visit, checked(() => visitFields(c.json(), false)));
+    return { visit: visitShape(visit) };
+  });
+  route("DELETE", "/appointments/:id", "user", (c) => {
+    state.visits.delete(loadVisit(c).id);
+    return { ok: true };
+  });
+  route("GET", "/today", "user", (c) => {
+    const { from, to } = checked(() => visitRange(c.url.searchParams.get("from"), c.url.searchParams.get("to")));
+    const visits = visitsOf(c, from, to).filter((v) => v.practitioner_id === c.who.id).map(visitShape);
+    const unsigned = [...state.sessions.values()].filter((s) => s.practitioner_id === c.who.id && (s.status === "recorded" || s.status === "drafted"));
+    return {
+      visits,
+      counts: { visits: visits.filter((v) => v.status === "booked").length, notes_to_sign: unsigned.length, plans_to_share: 0 },
+      to_sign: unsigned.slice(0, 5).map((s) => ({ session_id: s.id, patient_id: s.patient_id, patient_name: state.patients.get(s.patient_id)?.name ?? "", session_date: s.session_date, status: s.status })),
+      next: null,
+    };
   });
   route("POST", "/clinic/join-code", "owner", (c) => {
     c.clinic.join_code = joinCode();
@@ -1389,7 +1467,7 @@ export async function startMock(options = {}) {
   function send(res, status, body, headers = {}) {
     if (res.headersSent) return;
     const payload = body === null || body === undefined ? "" : JSON.stringify(body);
-    res.writeHead(status, { ...CORS, "cache-control": "no-store", ...(payload ? { "content-type": "application/json; charset=utf-8" } : {}), ...headers });
+    res.writeHead(status, { ...corsFor(res.req), "cache-control": "no-store", ...(payload ? { "content-type": "application/json; charset=utf-8" } : {}), ...headers });
     res.end(payload);
   }
   function sendError(res, err) {
