@@ -621,10 +621,11 @@ async function recordSignIn(practitioner: Practitioner, via: "password" | "googl
 //
 // The browser goes to the sign-in service's /authorize, on to Google, and comes back to the app
 // with a one-time code. The code is exchanged here, with the secret the browser kept (PKCE), so
-// the session never travels in an address. The app's own rules then apply: an account needs an
-// invite, exactly as with a password, and an account made with a password accepts Google only
-// after its owner connects Google while signed in. (Password accounts' addresses are not checked
-// by email, so the first to click "Google" for an address must not be handed someone else's account.)
+// the session never travels in an address. Google has checked the address, so no invite code is
+// asked for: a new address chooses to start its own clinic, or to join a clinic that invited it.
+// An account made with a password accepts Google only after its owner connects Google while
+// signed in. (Password accounts' addresses are not checked by email, so the first to click
+// "Google" for an address must not be handed someone else's account.)
 
 let providersSeen: { at: number; google: boolean } | null = null;
 
@@ -684,8 +685,97 @@ async function dropStray(user: any): Promise<void> {
   if (error) console.error(`google: could not remove an unused sign-in: status ${(error as { status?: number }).status ?? "?"}`);
 }
 
-/** POST /auth/google  { code, code_verifier, invite_token? | invite_code?, clinic_name? } */
-export async function googleSignIn(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer; mfa_required?: true }> {
+export interface GoogleNewcomer {
+  new_person: true;
+  /** The sign-in service's session for this Google address. It opens nothing until /auth/google/finish makes the account. */
+  session: SessionTokens;
+  email: string;
+  name: string;
+  /** Clinics that have invited this address and are still waiting. */
+  invites: { id: string; clinic_name: string; role: Role }[];
+}
+
+type SignedIn = { session: SessionTokens; practitioner: PractitionerAnswer; mfa_required?: true };
+
+const asRole = (v: unknown): Role => (v === "owner" ? "owner" : v === "front_desk" ? "front_desk" : "member");
+
+/** Open invites for an address, newest first, with the inviting clinic's name. */
+async function openInvitesFor(email: string): Promise<GoogleNewcomer["invites"]> {
+  const { data, error } = await db()
+    .from("physio_invites")
+    .select("id,role,clinic:physio_clinics(name)")
+    .eq("email", email)
+    .is("used_at", null)
+    .gt("expires_at", new Date().toISOString())
+    .order("created_at", { ascending: false })
+    .limit(3);
+  if (error) throw dbFail("invites for address", error);
+  // deno-lint-ignore no-explicit-any
+  return (data ?? []).map((row: any) => ({ id: row.id, clinic_name: String((Array.isArray(row.clinic) ? row.clinic[0] : row.clinic)?.name ?? ""), role: asRole(row.role) }));
+}
+
+// A brake on open sign-up: at most this many new clinics in 24 hours. Change it with PHYSIO_NEW_CLINICS_PER_DAY.
+const NEW_CLINICS_PER_DAY = 25;
+
+async function newClinicBrake(): Promise<void> {
+  const limit = Number(Deno.env.get("PHYSIO_NEW_CLINICS_PER_DAY")) > 0 ? Number(Deno.env.get("PHYSIO_NEW_CLINICS_PER_DAY")) : NEW_CLINICS_PER_DAY;
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const { count, error } = await db().from("physio_clinics").select("id", { count: "exact", head: true }).eq("is_test", false).gt("created_at", since);
+  if (error) throw dbFail("new clinics count", error);
+  if ((count ?? 0) >= limit) {
+    console.error("open sign-up: the day's limit of new clinics is reached");
+    throw new HttpError(429, "signups_paused", "New clinics cannot be started just now. Try again tomorrow.");
+  }
+}
+
+/** Makes the account of a person who came through Google, in a clinic that invited them or in a new one of their own. */
+// deno-lint-ignore no-explicit-any
+async function makeGoogleAccount(user: any, email: string, place: { invite?: Row; clinicName?: string; name?: string }): Promise<Practitioner> {
+  const name = (cleanName(place.name) || googleName(user)).slice(0, 120);
+  const account: NewAccount = { name, email, password: "", userId: user.id };
+  if (place.invite) {
+    account.joinClinicId = place.invite.clinic_id as string;
+    account.role = asRole(place.invite.role);
+  } else {
+    await newClinicBrake();
+    account.newClinic = { name: (cleanName(place.clinicName) || `${name}'s clinic`).slice(0, 120), is_test: false };
+  }
+  const made = await createAccount(account);
+  const practitioner = await loadPractitioner(user.id, true);
+  if (!practitioner) throw new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
+  if (place.invite) {
+    const { error } = await db().from("physio_invites").update({ used_at: new Date().toISOString() }).eq("id", place.invite.id).is("used_at", null);
+    if (error) console.error(`google: could not mark invite used: ${error.code ?? "?"}`);
+  }
+  await audit({
+    clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "signup", entity: "practitioner", entity_id: practitioner.id,
+    meta: { role: practitioner.role, new_clinic: made.createdClinic, invited: Boolean(place.invite), via: "google" },
+  });
+  return practitioner;
+}
+
+/** An invite for this address that can still be used, by its link's token or by its id. Throws 403 otherwise. */
+async function usableInvite(by: { token?: string; id?: string }, email: string): Promise<Row> {
+  const stale = async () => {
+    await sleep(FAIL_DELAY_MS); // slows down guessing
+    return new HttpError(403, "bad_invite", "This invite no longer works. Ask the clinic owner for a new one.");
+  };
+  if (by.token ? !INVITE_TOKEN_RE.test(by.token) : !UUID_RE.test(by.id ?? "")) throw await stale();
+  const query = db().from("physio_invites").select("id,clinic_id,email,role,used_at,expires_at");
+  const { data: row, error } = await (by.token ? query.eq("token_hash", await hashToken(by.token)) : query.eq("id", by.id as string)).maybeSingle();
+  if (error) throw dbFail("invite lookup", error);
+  const problem = row ? inviteProblem(row, email) : "used";
+  if (problem === "email") throw new HttpError(403, "invite_email", "This invite was made for a different email address. Choose the Google account for the address it was sent to.");
+  if (problem || !row) throw await stale();
+  return row;
+}
+
+/**
+ * POST /auth/google  { code, code_verifier, invite_token? }
+ * Signs in. A Google address with no account yet joins at once when it brings an invite link's
+ * token; otherwise nothing is made and the answer says `new_person`, for /auth/google/finish.
+ */
+export async function googleSignIn(body: Row): Promise<SignedIn | GoogleNewcomer> {
   const { session, user } = await googleSession(body);
   const email = cleanEmail(user.email);
   let practitioner = await loadPractitioner(user.id, true);
@@ -693,28 +783,17 @@ export async function googleSignIn(body: Row): Promise<{ session: SessionTokens;
     throw new HttpError(403, "google_not_connected", "This email address already has an account with a password. Sign in with the password, then connect Google under Your profile.");
   }
   if (!practitioner) {
-    // New here: an account needs an invite, exactly as with a password.
-    const hasInvite = ["invite_token", "invite_code", "join_code"].some((key) => typeof body[key] === "string" && (body[key] as string).trim());
+    if (!email) {
+      await dropStray(user);
+      throw new HttpError(400, "google_failed", "Google did not share an email address. Start again and allow it.");
+    }
+    const token = typeof body.invite_token === "string" ? body.invite_token.trim() : "";
+    // No invite link in hand: the person chooses on the next screen. Nothing is made until they do.
+    if (!token) return { new_person: true, session, email, name: googleName(user), invites: await openInvitesFor(email) };
     try {
-      if (!email) throw new HttpError(400, "google_failed", "Google did not share an email address. Start again and allow it.");
-      if (!hasInvite) {
-        throw new HttpError(403, "no_account", `There is no account for ${email} yet. Open the invite link from your clinic owner and choose Continue with Google there.`);
-      }
-      const account: NewAccount = { name: googleName(user), email, password: "", userId: user.id };
-      const inviteId = await placeNewPerson(body, account);
-      const made = await createAccount(account);
-      practitioner = await loadPractitioner(user.id, true);
-      if (!practitioner) throw new HttpError(500, "server_error", "Something went wrong on the server. Try again.");
-      if (inviteId) {
-        const { error } = await db().from("physio_invites").update({ used_at: new Date().toISOString() }).eq("id", inviteId).is("used_at", null);
-        if (error) console.error(`google: could not mark invite used: ${error.code ?? "?"}`);
-      }
-      await audit({
-        clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "signup", entity: "practitioner", entity_id: practitioner.id,
-        meta: { role: practitioner.role, new_clinic: made.createdClinic, invited: Boolean(inviteId), via: "google" },
-      });
+      practitioner = await makeGoogleAccount(user, email, { invite: await usableInvite({ token }, email) });
     } catch (err) {
-      if (!practitioner) await dropStray(user);
+      await dropStray(user);
       throw err;
     }
   }
@@ -723,6 +802,32 @@ export async function googleSignIn(body: Row): Promise<{ session: SessionTokens;
   // Two-step sign-in applies to Google as well: this session opens nothing until the code is given.
   if (verifiedFactor(user) && tokenLevel(session.access_token) !== "aal2") return { session, practitioner: practitionerAnswer(practitioner), mfa_required: true };
   return { session, practitioner: practitionerAnswer(practitioner) };
+}
+
+/**
+ * POST /auth/google/finish  { invite_id? | clinic_name?, name? }  with the session /auth/google answered.
+ * A new Google address joins a clinic that invited it, or starts a clinic of its own. No invite code:
+ * Google has checked the address.
+ */
+export async function googleFinish(req: Request, body: Row): Promise<{ practitioner: PractitionerAnswer }> {
+  const token = bearer(req);
+  if (!token || token.length > 4096) throw signInAgain();
+  const { data, error } = await db().auth.getUser(token);
+  // deno-lint-ignore no-explicit-any
+  const user: any = data?.user;
+  if (error || !user?.id) throw signInAgain();
+  const providers = Array.isArray(user.app_metadata?.providers) ? user.app_metadata.providers : [];
+  if (!providers.includes("google")) throw new HttpError(403, "forbidden", "Start with Continue with Google.");
+  const email = cleanEmail(user.email);
+  if (!email) throw new HttpError(400, "google_failed", "Google did not share an email address. Start again and allow it.");
+  if (await loadPractitioner(user.id, true)) throw new HttpError(409, "email_taken", "This address already has an account. Sign in instead.");
+  const inviteId = typeof body.invite_id === "string" ? body.invite_id.trim() : "";
+  const practitioner = await makeGoogleAccount(user, email, {
+    invite: inviteId ? await usableInvite({ id: inviteId }, email) : undefined,
+    clinicName: typeof body.clinic_name === "string" ? body.clinic_name : "",
+    name: typeof body.name === "string" ? body.name : "",
+  });
+  return { practitioner: practitionerAnswer(practitioner) };
 }
 
 async function markGoogle(p: Practitioner, on: boolean): Promise<{ practitioner: PractitionerAnswer }> {

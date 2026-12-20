@@ -46,6 +46,7 @@ let memory = { session: read(KEY_SESSION), practitioner: read(KEY_WHO) };
 
 let leftWhy = "";
 let heldCode = null;
+let heldStart = null;
 
 /** Who is signed in. `auth.onChange(fn)` fires on sign-in, sign-out and profile changes. */
 export const auth = {
@@ -90,6 +91,13 @@ export const auth = {
     const held = heldCode;
     heldCode = null;
     return held;
+  },
+  /** A new Google address on its way to the "start" screen: { session, email, name, invites, clinic_name }. Kept for this tab only. */
+  holdStart(newcomer) {
+    heldStart = newcomer;
+  },
+  get start() {
+    return heldStart;
   },
   onChange(fn) {
     listeners.add(fn);
@@ -215,8 +223,16 @@ export const api = {
   providers: () => send("GET", "/auth/providers", { open: true }),
   async googleSignIn(details) {
     const data = await send("POST", "/auth/google", { body: details, open: true });
+    // A Google address with no account yet: nothing is saved until they choose what to do (see googleFinish).
+    if (data.new_person) return { newPerson: { session: data.session, email: data.email, name: data.name, invites: data.invites || [] } };
     if (data.mfa_required) return { needsCode: true, pending: data.session };
     auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  /** A new Google address joins a clinic that invited it ({ invite_id }) or starts its own ({ clinic_name, name }). */
+  async googleFinish(session, details) {
+    const data = await send("POST", "/auth/google/finish", { body: details, open: true, token: session.access_token });
+    auth.save(session, data.practitioner);
     return data.practitioner;
   },
   async googleConnect(details) {

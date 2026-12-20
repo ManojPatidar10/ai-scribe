@@ -806,6 +806,26 @@ export async function startMock(options = {}) {
     return held;
   };
   route("GET", "/auth/providers", "public", (c) => ({ google: config.google !== false, authorize_url: `${c.origin}/__auth/authorize` }));
+  /** Makes the account of a person who came through Google, in a clinic that invited them or in a new one of their own. */
+  const makeGooglePerson = (who, { invite = null, clinicName = "", name = "" } = {}) => {
+    const shown = (String(name).replace(/\s+/g, " ").trim() || googleName({ email: who.email, user_metadata: { full_name: who.name } })).slice(0, 120);
+    const clinic = invite ? state.clinics.get(invite.clinic_id) : createClinic((String(clinicName).replace(/\s+/g, " ").trim() || `${shown}'s clinic`).slice(0, 120), false);
+    const p = createAccount({ name: shown, email: who.email, password: randomToken(24), clinic, role: invite ? invite.role : "owner" });
+    p.google = true;
+    if (invite) invite.used_at = nowIso();
+    audit(p, "signup", "practitioner", p.id, { via: "google", invited: Boolean(invite) });
+    return p;
+  };
+  /** An invite for this address that can still be used. */
+  const usableInvite = async (invite, email) => {
+    const problem = invite ? inviteProblem(invite, email) : "used";
+    if (problem === "email") throw new HttpError(403, "invite_email", "This invite was made for a different email address. Choose the Google account for the address it was sent to.");
+    if (problem) {
+      await sleep(config.failDelayMs);
+      throw new HttpError(403, "bad_invite", "This invite no longer works. Ask the clinic owner for a new one.");
+    }
+    return invite;
+  };
   route("POST", "/auth/google", "public", async (c) => {
     const body = c.json();
     const who = await googleIdentity(body);
@@ -814,20 +834,48 @@ export async function startMock(options = {}) {
       throw new HttpError(403, "google_not_connected", "This email address already has an account with a password. Sign in with the password, then connect Google under Your profile.");
     }
     if (!p) {
-      const hasInvite = ["invite_token", "invite_code", "join_code"].some((key) => typeof body[key] === "string" && body[key].trim());
-      if (!hasInvite) throw new HttpError(403, "no_account", `There is no account for ${who.email} yet. Open the invite link from your clinic owner and choose Continue with Google there.`);
-      const name = googleName({ email: who.email, user_metadata: { full_name: who.name } });
-      const { clinic, clinicName, invited } = await placeNew(body, who.email, name);
-      p = createAccount({ name, email: who.email, password: randomToken(24), clinic: clinic ?? createClinic(clinicName, false), role: clinic ? (invited?.role ?? "member") : "owner" });
-      p.google = true;
-      if (invited) invited.used_at = nowIso();
-      audit(p, "signup", "practitioner", p.id, { via: "google" });
+      const token = typeof body.invite_token === "string" ? body.invite_token.trim() : "";
+      if (!token) {
+        // No invite link in hand: nothing is made until the person chooses, at /auth/google/finish.
+        const access = `mock-google-${randomToken()}`;
+        (state.googlePending ??= new Map()).set(access, who);
+        const open = [...state.invites.values()].filter((i) => i.email === who.email && !i.used_at && Date.parse(i.expires_at) > Date.now()).sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 3);
+        return {
+          new_person: true,
+          session: { access_token: access, refresh_token: `mock-rt-${randomToken()}`, expires_at: Math.floor(Date.now() / 1000) + config.tokenTtlSeconds },
+          email: who.email,
+          name: googleName({ email: who.email, user_metadata: { full_name: who.name } }),
+          invites: open.map((i) => ({ id: i.id, clinic_name: state.clinics.get(i.clinic_id)?.name ?? "", role: i.role })),
+        };
+      }
+      p = makeGooglePerson(who, { invite: await usableInvite([...state.invites.values()].find((i) => i.token === token) ?? null, who.email) });
     }
     if (p.suspended_at) throw new HttpError(403, "suspended", "Your access to this clinic has been turned off. Ask the clinic owner.");
     p.last_login_at = nowIso();
     audit(p, "login", "practitioner", p.id, { via: "google" });
     if (p.two_step) return { session: newTokens(p, false), practitioner: practitionerAnswer(p), mfa_required: true };
     return { session: newTokens(p), practitioner: practitionerAnswer(p) };
+  });
+  route("POST", "/auth/google/finish", "public", async (c) => {
+    const access = /^Bearer\s+(\S+)\s*$/i.exec(String(c.headers.authorization ?? ""))?.[1] ?? "";
+    const who = state.googlePending?.get(access);
+    if (!who) {
+      // A signed-in person already has an account; anyone else has not come from Google.
+      if (state.tokens.has(access)) throw new HttpError(409, "email_taken", "This address already has an account. Sign in instead.");
+      throw new HttpError(401, "unauthorised", "Sign in to continue.");
+    }
+    if ([...state.practitioners.values()].some((x) => x.email === who.email)) throw new HttpError(409, "email_taken", "This address already has an account. Sign in instead.");
+    const body = c.json();
+    const inviteId = typeof body.invite_id === "string" ? body.invite_id.trim() : "";
+    const p = makeGooglePerson(who, {
+      invite: inviteId ? await usableInvite(state.invites.get(inviteId) ?? null, who.email) : null,
+      clinicName: typeof body.clinic_name === "string" ? body.clinic_name : "",
+      name: typeof body.name === "string" ? body.name : "",
+    });
+    state.googlePending.delete(access);
+    // The session the person already holds becomes a working one.
+    state.tokens.set(access, { practitioner_id: p.id, expires_at: Math.floor(Date.now() / 1000) + config.tokenTtlSeconds, full: true });
+    return { practitioner: practitionerAnswer(p) };
   });
   route("POST", "/me/google", "user", async (c) => {
     const who = await googleIdentity(c.json());

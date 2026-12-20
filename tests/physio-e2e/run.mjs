@@ -1140,53 +1140,98 @@ async function runSize(size) {
     await page.locator("h1.cl-date-title").waitFor();
     ok("Continue with Google signs in a connected account", (await hash()) === "#/" && (await sessionToken())?.access_token && !(await page.evaluate(() => location.search)));
 
-    // An invite for a new person, used with Google.
+    // Two invites: one is used through its link, the other is offered after signing in with Google.
     const invited = `google.${P}.${Date.now()}@example.com.au`;
+    const invited2 = `google2.${P}.${Date.now()}@example.com.au`;
     await page.goto(`${base}/physio/#/clinic`);
     await page.getByRole("heading", { name: "Invite a person" }).waitFor();
+    const inviteForm = page.locator('section[aria-label="Invite a person"]');
+    await page.getByLabel("Email address").fill(invited2);
+    await page.getByRole("button", { name: "Make invite link" }).click();
+    await inviteForm.getByText(invited2).first().waitFor();
     await page.getByLabel("Email address").fill(invited);
     await page.getByRole("button", { name: "Make invite link" }).click();
-    await page.locator(".og-link").waitFor();
+    await inviteForm.getByText(invited).first().waitFor();
     const link = (await page.locator(".og-link").innerText()).trim();
 
     const ctx3 = await newContext();
     const page3 = await ctx3.newPage();
     const watch3 = watchPage(page3, P + " google person");
     const notice = (words) => page3.locator(".notice.warn", { hasText: words });
+    const person3 = async () => JSON.parse(await page3.evaluate(() => localStorage.getItem("physio.practitioner")));
+    const signOut3 = async () => {
+      await page3.getByRole("button", { name: "Sign out" }).click();
+      await page3.getByRole("heading", { name: "Sign in" }).waitFor();
+    };
 
-    mock.state.googleNext = { email: "stranger@example.com", name: "A Stranger" };
-    await page3.goto(`${base}/physio/`);
-    await page3.getByRole("heading", { name: "Sign in" }).waitFor();
-    end = watch3.allow(403, "/auth/google");
+    // A new Google address needs no invite code: it is asked what it wants, and nothing is made until it says.
+    mock.state.googleNext = { email: "stranger@example.com", name: "Sam Stranger" };
+    const clinicsBefore = mock.state.clinics.size;
+    await page3.goto(`${base}/physio/#/signup`);
+    await page3.getByRole("heading", { name: "Create your account" }).waitFor();
+    await useGoogle(page3).waitFor();
+    ok("starting a clinic offers Google first, with no invite code", (await page3.locator("form >> visible=true").locator("button").first().innerText()).trim() === "Continue with Google");
+    await screen("sign-up-google-first", { scope: page3 });
     await useGoogle(page3).click();
-    await notice("There is no account for stranger@example.com").waitFor();
-    ok("a Google address with no account and no invite is refused, and told what to do", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
-    await screen("google-no-account", { scope: page3 });
+    await page3.getByRole("heading", { name: "Welcome" }).waitFor();
+    ok("a new Google address lands on a choice, signed in to nothing yet", (await page3.evaluate(() => location.hash)) === "#/start" && (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null && mock.state.clinics.size === clinicsBefore);
+    ok("it is told which address it used, and is offered no clinic it was not invited to", (await page3.locator(".page").innerText()).includes("stranger@example.com") && (await page3.getByRole("heading", { name: /^Join / }).count()) === 0);
+    await screen("google-start", { scope: page3, tabs: 3 });
+    await page3.getByRole("button", { name: "Use a different Google account" }).click();
+    await page3.getByRole("heading", { name: "Sign in" }).waitFor();
+    ok("backing out makes no account", mock.state.clinics.size === clinicsBefore && ![...mock.state.practitioners.values()].some((x) => x.email === "stranger@example.com"));
 
+    await useGoogle(page3).click();
+    await page3.getByRole("heading", { name: "Welcome" }).waitFor();
+    await page3.getByLabel("Clinic name").fill("Coastline Physio");
+    await page3.getByRole("button", { name: "Create my clinic" }).click();
+    await page3.locator("h1.cl-date-title").waitFor();
+    let who3 = await person3();
+    ok("Create my clinic starts a clinic with that person as its owner, no invite code asked", who3?.role === "owner" && who3?.clinic?.name === "Coastline Physio" && who3?.name === "Sam Stranger" && who3?.google === true, JSON.stringify(who3).slice(0, 160));
+    await signOut3();
+    await useGoogle(page3).click();
+    await page3.locator("h1.cl-date-title").waitFor();
+    ok("the same Google address then simply signs in", (await person3())?.clinic?.name === "Coastline Physio" && mock.state.clinics.size === clinicsBefore + 1);
+    await signOut3();
+
+    // A password account is not opened by Google until its owner connects it.
     mock.state.googleNext = { email: email2, name: "Tom Nguyen" };
+    end = watch3.allow(403, "/auth/google");
     await useGoogle(page3).click();
     await notice("already has an account with a password").waitFor();
     ok("an account made with a password is not opened by Google until its owner connects it", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
 
-    mock.state.googleNext = { email: "stranger@example.com", name: "A Stranger" };
+    // An invite link is for one address.
+    mock.state.googleNext = { email: "other.person@example.com", name: "Other Person" };
     await page3.goto(link);
     await page3.getByRole("heading", { name: "Create your account" }).waitFor();
     await useGoogle(page3).click();
     await notice("different email address").waitFor();
     end();
-    ok("an invite cannot be used with another Google address", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
+    ok("an invite link cannot be used with another Google address", (await page3.evaluate(() => localStorage.getItem("physio.session"))) === null);
 
     mock.state.googleNext = { email: invited, name: "Gita Sharma" };
     await page3.goto(link);
     await page3.getByRole("heading", { name: "Create your account" }).waitFor();
     await useGoogle(page3).click();
     await page3.locator("h1.cl-date-title").waitFor();
-    const joined = JSON.parse(await page3.evaluate(() => localStorage.getItem("physio.practitioner")));
-    ok("the invited address joins the clinic with Google, with the name Google gave", joined?.name === "Gita Sharma" && joined?.email === invited && joined?.google === true && joined?.clinic?.name === "Harbourside Physio", JSON.stringify(joined).slice(0, 160));
+    who3 = await person3();
+    ok("the invited address joins the clinic through its link, with the name Google gave", who3?.name === "Gita Sharma" && who3?.email === invited && who3?.role === "member" && who3?.clinic?.name === "Harbourside Physio", JSON.stringify(who3).slice(0, 160));
+    await signOut3();
+
+    // An invited address that signs in without its link is offered the clinic, and may still start its own.
+    mock.state.googleNext = { email: invited2, name: "Arjun Mehta" };
+    await useGoogle(page3).click();
+    await page3.getByRole("heading", { name: "Join Harbourside Physio" }).waitFor();
+    ok("an invited address is offered the inviting clinic by name, and its own clinic as the other choice", (await page3.getByRole("heading", { name: "Or start a clinic of your own" }).count()) === 1);
+    await screen("google-start-invited", { scope: page3, tabs: 3 });
+    await page3.getByRole("button", { name: "Join Harbourside Physio" }).click();
+    await page3.locator("h1.cl-date-title").waitFor();
+    who3 = await person3();
+    ok("choosing it joins that clinic as invited", who3?.email === invited2 && who3?.role === "member" && who3?.clinic?.name === "Harbourside Physio", JSON.stringify(who3).slice(0, 160));
 
     mock.state.googleNext = null;
-    await page3.getByRole("button", { name: "Sign out" }).click();
-    await page3.getByRole("heading", { name: "Sign in" }).waitFor();
+    await signOut3();
     await useGoogle(page3).click();
     await notice("cancelled or refused").waitFor();
     ok("a sign-in cancelled at Google comes back with a message", true);

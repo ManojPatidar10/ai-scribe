@@ -514,13 +514,16 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 | Route | Who | What |
 |---|---|---|
 | `GET /auth/providers` | open | `{ google, authorize_url }`. `google` is true once the provider is enabled in the Supabase dashboard; the button shows only then |
-| `POST /auth/google` `{ code, code_verifier, invite_token? \| invite_code?, clinic_name? }` | open | signs in, or creates the account when an invite is given. Answers like `/auth/login` (`mfa_required` when two-step sign-in is on). Errors: `400 google_failed`, `403 no_account`, `403 google_not_connected`, `403 invite_email`, `403 bad_invite`, `403 suspended` |
+| `POST /auth/google` `{ code, code_verifier, invite_token? }` | open | signs in; joins at once with an invite link's token; otherwise answers `new_person` for a new address. Answers like `/auth/login` (`mfa_required` when two-step sign-in is on). Errors: `400 google_failed`, `403 google_not_connected`, `403 invite_email`, `403 bad_invite`, `403 suspended` |
+| `POST /auth/google/finish` `{ invite_id? \| clinic_name?, name? }` | the session from `/auth/google` | makes the account of a new Google address (`409 email_taken`, `403 bad_invite`, `429 signups_paused`) |
 | `POST /me/google` `{ code, code_verifier }` | signed in | connects Google to this account. It must be the Google account of the same email address (`409 google_other_account`) |
 | `DELETE /me/google` | signed in | Google no longer signs this person in |
 
 Rules:
 
-- An account still needs an invite: a personal invite link (the Google address must be the invited one) or the app's invite code for a new clinic. A Google address with neither is refused, and the user the sign-in service made for it is removed.
+- No invite code with Google (version 1.9): Google has checked the address. A Google address with no account gets `{ new_person: true, session, email, name, invites }` from `POST /auth/google` and nothing is made. It then calls `POST /auth/google/finish` with that session: `{ invite_id }` joins a clinic that invited the address, `{ clinic_name?, name? }` starts a clinic of its own. An invite link's token sent to `/auth/google` joins at once; the Google address must be the invited one.
+- A brake on open sign-up: at most 25 new clinics in 24 hours (`PHYSIO_NEW_CLINICS_PER_DAY`), answered as `429 signups_paused`.
+- Password sign-up keeps its rules (an invite link, or the app's invite code for a new clinic), because a password account's address is not verified.
 - An account made with a password accepts Google only after its owner connects Google while signed in (`physio_practitioners.google_at`). Password accounts' addresses are not verified by email, so the first person to choose "Google" for an address must not be handed an account someone else may have made with it.
 - Two-step sign-in, a clinic's "everyone must use two-step sign-in" and access turned off apply to Google sign-ins as to passwords.
 

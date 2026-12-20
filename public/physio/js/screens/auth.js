@@ -107,21 +107,15 @@ export default function Screen({ mode = "login", query }) {
     setPending(auth.takeCode());
   }, [mode]);
 
+  // Starting a new clinic: Google comes first, because it needs no invite code.
+  const googleFirst = Boolean(google?.google && signup && !invite);
+
   async function continueWithGoogle() {
     if (busy || !google?.authorize_url) return;
     const context = { mode: "signin" };
+    // Google has checked the address, so no invite code is needed. An invite link still says which clinic to join.
     if (signup && invite) context.invite_token = invite;
-    else if (signup && path === "new") {
-      if (!inviteCode.trim()) {
-        setErrors({ inviteCode: "Enter the invite code you were given, then choose Google." });
-        return;
-      }
-      context.invite_code = inviteCode.trim();
-      context.clinic_name = clinicName.trim();
-    } else if (signup) {
-      setFailure("A join code works with a password only. Ask your clinic owner for an invite link to use Google.");
-      return;
-    }
+    else if (signup && clinicName.trim()) context.clinic_name = clinicName.trim();
     setBusy(true);
     setFailure("");
     try {
@@ -231,6 +225,11 @@ export default function Screen({ mode = "login", query }) {
     <form class="sheet cl-auth-form stack" onSubmit=${submit} novalidate hidden=${Boolean(pending)}>
       <h1>${signup ? "Create your account" : "Sign in"}</h1>
       ${why && !signup ? html`<${Notice} kind="warn">${why}<//>` : null}
+      ${googleFirst
+        ? html`<button class="btn large wide" type="button" disabled=${busy} onClick=${continueWithGoogle}>Continue with Google</button>
+            <p class="small muted">The quickest way to start: no invite code and no password.</p>
+            <div class="og-or" aria-hidden="true"><span>or with a password</span></div>`
+        : null}
 
       ${signup
         ? html`<${Field} label="Your name" hint="As it should appear on notes and letters." error=${errors.name}>
@@ -319,12 +318,12 @@ export default function Screen({ mode = "login", query }) {
         ${busy ? (signup ? "Creating your account" : "Signing in") : signup ? "Create account" : "Sign in"}
       </button>
 
-      ${google?.google
+      ${google?.google && !googleFirst
         ? html`<div class="og-or" aria-hidden="true"><span>or</span></div>
             <button class="btn quiet large wide" type="button" disabled=${busy} onClick=${continueWithGoogle}>Continue with Google</button>
             ${signup
               ? html`<p class="small muted">
-                  ${invite ? "Use the Google account for the address this invite was sent to." : "With Google you need only the invite code and, if you like, the clinic name above."}
+                  ${invite ? "Use the Google account for the address this invite was sent to." : "With Google you need no invite code and no password."}
                 </p>`
               : null}`
         : null}

@@ -54,6 +54,7 @@ import {
   loadPractitioner,
   login,
   googleSignIn,
+  googleFinish,
   connectGoogle,
   disconnectGoogle,
   signInProviders,
@@ -108,7 +109,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.8.0";
+const VERSION = "physio-1.9.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -2724,6 +2725,7 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
 
   if (a === "health" && n === 1 && m === "GET") return json(await health());
   if (a === "auth" && n === 2 && b === "providers" && m === "GET") return json(await signInProviders());
+  if (a === "auth" && n === 3 && b === "google" && route[2] === "finish" && m === "POST") return json(await googleFinish(req, await readJson(req)));
   if (a === "auth" && n === 2 && m === "POST") {
     if (b === "signup") return json(await signup(await readJson(req)));
     if (b === "login") return json(await login(await readJson(req)));

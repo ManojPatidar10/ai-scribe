@@ -1205,6 +1205,8 @@ test("google sign-in: the provider check answers, and a code that Google did not
   expectError(await anon.post("/auth/google", {}), 400, "google_failed", "Nothing at all is refused");
   expectError(await A.client.post("/me/google", { code: "not-a-real-code", code_verifier: verifier }), 400, "google_failed", "Connecting with a made-up code is refused");
   expectError(await anon.post("/me/google", { code: "x", code_verifier: verifier }), 401, "unauthorised", "Connecting needs a signed-in person");
+  expectError(await anon.post("/auth/google/finish", { clinic_name: "No Session Clinic" }), 401, "unauthorised", "Starting a clinic needs the session Google sign-in gave");
+  expectError(await A.client.post("/auth/google/finish", { clinic_name: "Second Clinic" }), [403, 409], null, "A person who already has an account cannot start another through this route");
   const me = expectOk(await A.client.get("/me"), "GET /me works").practitioner;
   assert.equal(me.google, false, "An account made with a password does not accept Google until its owner connects it");
 });

@@ -14,6 +14,7 @@ const ROUTES = [
   { re: /^\/login$/, load: screen("auth"), open: true, props: { mode: "login" } },
   { re: /^\/signup$/, load: screen("auth"), open: true, props: { mode: "signup" } },
   { re: /^\/reset$/, load: screen("reset"), open: true },
+  { re: /^\/start$/, load: screen("start"), open: true },
   { re: /^\/$/, load: screen("home"), nav: "today" },
   { re: /^\/clinic$/, load: screen("clinic"), nav: "clinic" },
   { re: /^\/schedule$/, load: screen("schedule"), nav: "schedule" },
@@ -165,14 +166,18 @@ async function finishGoogle(back) {
     navigate("/login", { replace: true });
     return "";
   }
-  const { verifier, invite_token, invite_code, clinic_name } = back.pending;
+  const { verifier, invite_token, clinic_name } = back.pending;
   try {
     if (connecting) {
       await api.googleConnect({ code: back.code, code_verifier: verifier });
       return "Google is connected. You can now sign in with Google.";
     }
-    const result = await api.googleSignIn({ code: back.code, code_verifier: verifier, invite_token, invite_code, clinic_name });
-    if (result?.needsCode) {
+    const result = await api.googleSignIn({ code: back.code, code_verifier: verifier, invite_token });
+    if (result?.newPerson) {
+      // No account for this Google address yet: they choose to start a clinic or join one that invited them.
+      auth.holdStart({ ...result.newPerson, clinic_name: clinic_name || "" });
+      navigate("/start", { replace: true });
+    } else if (result?.needsCode) {
       auth.holdCode(result.pending);
       navigate("/login", { replace: true });
     } else navigate("/", { replace: true });
