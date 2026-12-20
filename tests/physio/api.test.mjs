@@ -1061,7 +1061,11 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   expectError(await T.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
   const off = expectOk(await A.client.patch(`/clinic/members/${therapistId}`, { suspended: true }), "The owner can turn a person's access off");
   assert.equal(off.members.find((m) => m.id === therapistId).suspended, true, "The person is listed as off");
-  expectError(await anon.post("/auth/login", { email, password }), 403, "suspended", "A person whose access is off cannot sign in");
+  // The sign-in service refuses a person whose access is off before this backend is asked, so the
+  // answer is the same as for a wrong password and tells a stranger nothing about the account.
+  const refused = await anon.post("/auth/login", { email, password });
+  expectStatus(refused, [401, 403], "A person whose access is off cannot sign in");
+  assert.ok(!refused.body?.session, "A refused sign-in must not answer a session");
 });
 
 // ---------------------------------------------------------------- tenancy
