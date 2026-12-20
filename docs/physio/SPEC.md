@@ -441,3 +441,32 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 **Also changed.** A patient link ends after `link_days` (`share_expires_at`). Only the app's own site, `localhost`, and origins named in `PHYSIO_ALLOWED_ORIGINS` may call the backend from a browser. Opening a patient record writes `patient.view` to the activity log.
 
 **Not yet copied into the mock backend:** member changes, hand-over, the front desk rules, the activity log and clash checks. The API test for these runs against the deployed backend only.
+
+## Versions 1.2 to 1.4 (20 December 2026)
+
+**Letters.** `type` also takes `progress_letter`, `work_capacity_letter` (for an employer: no diagnosis, no clinical findings) and `insurer_report`.
+
+**Note formats.** Three more built-ins: `pelvic`, `hand`, `respiratory`.
+
+**Plan.** `patient_view` gains `dos` and `donts` (advice for between visits, only as recorded). The patient page answers them in `plan.dos` and `plan.donts`.
+
+**Routes added**
+
+| Route | Who | What |
+|---|---|---|
+| `POST /patients/:id/files` `{ name, content_type, size_bytes }`, `POST /files/:id/ready`, `DELETE /files/:id` | therapist, owner | files on a record (PDF, Word, JPEG, PNG, WebP; 15 MB; 30 a patient). `GET /patients/:id` lists them in `files` with one-hour links |
+| `GET /patients/:id/export` | therapist, owner | the whole record as one JSON document, transcripts included |
+| `POST /clinic/members/:id/reset` | owner | a one-hour, single-use link token for a new password |
+| `POST /auth/reset` `{ token, password }` | open | sets the new password (`403 bad_reset`) |
+| `PATCH /me/password` `{ current_password, new_password }` | all | change your own password (`403 bad_password`). Every open session of that person ends |
+| `POST /me/two-step`, `POST /me/two-step/confirm` `{ factor_id, code }`, `DELETE /me/two-step` | all | set up, confirm and turn off two-step sign-in with an authenticator app |
+| `POST /auth/mfa/verify` `{ code }` | the session from the password step | finishes a sign-in. `POST /auth/login` answers `mfa_required: true` when a code is needed; until then every route answers `401 mfa_required` |
+| `POST /clinic/members/:id/two-step-off` | owner | turns a person's two-step sign-in off (lost phone) |
+
+**Settings.** `transcript_days` (default 0: keep). When above 0, the transcript of a note signed more than that many days ago is deleted the next time someone of the clinic signs in; the session then carries `transcript_deleted_at`. Signed notes are never deleted.
+
+**Limits.** A whole-app ceiling for one day (1,000 audio hours, 50,000 drafts; `PHYSIO_APP_DAILY_AUDIO_HOURS`, `PHYSIO_APP_DAILY_GENERATIONS`) answers `429 daily_limit`.
+
+**Activity log.** Also records `session.edit` (at most once in ten minutes for each note), `file.create`, `file.delete`, `patient.export`, `password.reset`, `password.change`, `member.reset_link`, `two_step.on`, `two_step.off`.
+
+**Not copied into the mock backend:** files, export, password links, two-step sign-in, retention.
