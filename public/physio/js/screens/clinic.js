@@ -497,6 +497,22 @@ function People({ members, me, onChanged }) {
   const [handing, setHanding] = useState(null);
   const [reset, setReset] = useState(null);
 
+  /** For a person who lost the phone their codes are on. */
+  async function twoStepOff(member) {
+    if (busy) return;
+    setBusy(member.id);
+    setFailure("");
+    try {
+      await api.memberTwoStepOff(member.id);
+      toast("Two-step sign-in turned off for " + (member.name || member.email));
+      onChanged(null);
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function makeReset(member) {
     if (busy) return;
     setBusy(member.id);
@@ -540,6 +556,7 @@ function People({ members, me, onChanged }) {
             <th scope="col" class="num">Patients</th>
             <th scope="col" class="num">Notes to sign</th>
             <th scope="col">Last sign-in</th>
+            <th scope="col">Two-step</th>
             <th scope="col">Access</th>
           </tr>
         </thead>
@@ -567,6 +584,12 @@ function People({ members, me, onChanged }) {
               </td>
               <td class="num">${m.role === "front_desk" ? "None" : m.to_sign ?? 0}</td>
               <td>${lastSeen(m.last_login_at)}</td>
+              <td>
+                ${m.two_step ? html`<span class="og-chip signed">On</span>` : html`<span class="og-chip to_sign">Not set up</span>`}
+                ${m.two_step && !self
+                  ? html`<br /><button type="button" class="btn plain" disabled=${busy === m.id} onClick=${() => twoStepOff(m)}>Turn off</button>`
+                  : null}
+              </td>
               <td>
                 ${self
                   ? html`<span class="og-chip signed">On</span>`
@@ -803,6 +826,79 @@ function Activity() {
   </section>`;
 }
 
+function TwoStep({ me, onChanged }) {
+  const [setup, setSetup] = useState(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [asking, setAsking] = useState(false);
+
+  async function run(work) {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      await work();
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const start = () => run(async () => setSetup(await api.twoStepStart()));
+  const confirm = (e) => {
+    e.preventDefault();
+    const digits = code.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(digits)) return setFailure("Enter the 6-digit code from the app.");
+    return run(async () => {
+      onChanged(await api.twoStepConfirm(setup.factor_id, digits));
+      setSetup(null);
+      setCode("");
+      toast("Two-step sign-in is on");
+    });
+  };
+  const stop = () =>
+    run(async () => {
+      onChanged(await api.twoStepOff());
+      setAsking(false);
+      toast("Two-step sign-in is off");
+    });
+
+  return html`<section class="sheet stack" aria-label="Two-step sign-in">
+    <div class="sheet-head cl-head-flat"><h2>Two-step sign-in</h2></div>
+    ${me?.two_step
+      ? html`<p><span class="og-chip signed">On</span> Signing in asks for your password and a code from your authenticator app.</p>
+          <div><button type="button" class="btn quiet" disabled=${busy} onClick=${() => setAsking(true)}>Turn off</button></div>`
+      : setup
+        ? html`<form class="stack" onSubmit=${confirm} novalidate>
+            <p>1. In an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password), add an account by scanning this code, or type the key.</p>
+            ${setup.qr ? html`<img src=${setup.qr} alt="QR code for your authenticator app" width="180" height="180" />` : null}
+            <p class="og-link">${setup.secret}</p>
+            <${Field} label="2. Enter the 6-digit code the app shows">
+              ${(id) => html`<input id=${id} class="input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" value=${code} onInput=${(e) => setCode(e.target.value)} />`}
+            <//>
+            <div class="og-actions">
+              <button type="submit" class="btn" disabled=${busy}>${busy ? "Checking" : "Turn on"}</button>
+              <button type="button" class="btn quiet" onClick=${() => setSetup(null)}>Cancel</button>
+            </div>
+          </form>`
+        : html`<p class="muted">Adds a code from an app on your phone to your password, so a stolen password alone cannot open patient records.</p>
+            <div><button type="button" class="btn quiet" disabled=${busy} onClick=${start}>${busy ? "Starting" : "Set up"}</button></div>`}
+    ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+    <${Confirm}
+      open=${asking}
+      title="Turn two-step sign-in off?"
+      confirmLabel=${busy ? "Turning off" : "Turn off"}
+      danger=${true}
+      busy=${busy}
+      onConfirm=${stop}
+      onCancel=${() => setAsking(false)}
+    >
+      Your password alone will then open the app.
+    <//>
+  </section>`;
+}
+
 function ChangePassword() {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -913,6 +1009,7 @@ export default function Screen() {
             if (saved?.id) setData((d) => ({ ...d, members: (d.members || []).map((m) => (m.id === saved.id ? { ...m, name: saved.name } : m)) }));
           }}
         />
+        <${TwoStep} me=${auth.practitioner} onChanged=${() => reload()} />
         <${ChangePassword} />
       </div>
     </div>

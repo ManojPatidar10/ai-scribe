@@ -53,6 +53,11 @@ export function publicClient(): SupabaseClient {
   return createClient(projectUrl(), key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
 }
 
+/** Where the sign-in service is, and the publishable key it expects on every call. */
+export function authService(): { url: string; key: string } {
+  return { url: `${projectUrl()}/auth/v1`, key: keyFromEnv("SUPABASE_PUBLISHABLE_KEYS", "SUPABASE_ANON_KEY") || PUBLISHABLE_FALLBACK };
+}
+
 /** A failed query: log the Postgres code (never row data) and answer with a generic 500. */
 export function dbFail(where: string, error: { code?: string; message?: string } | null): HttpError {
   console.error(`db ${where} failed: ${error?.code ?? "?"}`);

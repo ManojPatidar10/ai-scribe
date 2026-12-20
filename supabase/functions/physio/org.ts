@@ -98,7 +98,7 @@ export function seesPatient(viewer: Viewer, therapistId: string | null | undefin
 export function frontDeskMay(method: string, route: string[]): boolean {
   const [a] = route;
   const n = route.length;
-  if (a === "me" && n <= 2) return true; // their own name and password
+  if (a === "me") return true; // their own name, password and two-step sign-in
   if (a === "clinic" && n === 1 && method === "GET") return true;
   if (a === "today" && n === 1 && method === "GET") return true;
   if (a === "appointments" && n <= 2) return true;

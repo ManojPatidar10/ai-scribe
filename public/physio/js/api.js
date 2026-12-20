@@ -84,13 +84,14 @@ async function refreshSession() {
   return refreshing;
 }
 
-async function send(method, path, { body, query, raw, open = false, signal } = {}) {
+async function send(method, path, { body, query, raw, open = false, signal, token } = {}) {
   const url = new URL(API_BASE + path);
   for (const [k, v] of Object.entries(query || {})) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   }
   const headers = {};
-  if (!open && memory.session?.access_token) headers.authorization = "Bearer " + memory.session.access_token;
+  if (token) headers.authorization = "Bearer " + token;
+  else if (!open && memory.session?.access_token) headers.authorization = "Bearer " + memory.session.access_token;
   if (window.__PHYSIO_FAKE_AI__) headers["x-fake-ai"] = "1";
   let payload;
   if (raw) {
@@ -134,6 +135,11 @@ async function call(method, path, opts = {}) {
     return await send(method, path, opts);
   } catch (err) {
     if (!(err instanceof ApiError) || err.status !== 401) throw err;
+    if (err.code === "mfa_required") {
+      // This session never gave the authenticator code. Only a fresh sign-in can.
+      auth.clear();
+      throw new ApiError(401, "unauthorised", "Sign in again and enter the code from your authenticator app.");
+    }
     try {
       await refreshSession();
     } catch (_) {
@@ -157,9 +163,28 @@ export const api = {
   },
   async login(email, password) {
     const data = await send("POST", "/auth/login", { body: { email, password }, open: true });
+    // Two-step sign-in: nothing is kept until the code is given.
+    if (data.mfa_required) return { needsCode: true, pending: data.session };
     auth.save(data.session, data.practitioner);
     return data.practitioner;
   },
+  async finishLogin(pending, code) {
+    const data = await send("POST", "/auth/mfa/verify", { body: { code }, open: true, token: pending.access_token });
+    auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  twoStepStart: () => call("POST", "/me/two-step"),
+  async twoStepConfirm(factor_id, code) {
+    const data = await call("POST", "/me/two-step/confirm", { body: { factor_id, code } });
+    auth.save(data.session, data.practitioner);
+    return data.practitioner;
+  },
+  async twoStepOff() {
+    const data = await call("DELETE", "/me/two-step");
+    auth.save(null, data.practitioner);
+    return data.practitioner;
+  },
+  memberTwoStepOff: (memberId) => call("POST", "/clinic/members/" + id(memberId) + "/two-step-off"),
   logout() {
     auth.clear();
   },

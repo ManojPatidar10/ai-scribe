@@ -9,7 +9,7 @@
 
 import { createRemoteJWKSet, decodeJwt, jwtVerify } from "npm:jose@5";
 import { HttpError, timingSafeEqual } from "../scribe/util.ts";
-import { audit, db, dbFail, getSecret, publicClient, type Row } from "./db.ts";
+import { audit, authService, db, dbFail, getSecret, publicClient, type Row } from "./db.ts";
 import { type ClinicSettings, hashToken, INVITE_TOKEN_RE, inviteProblem, normaliseSettings, type Role } from "./org.ts";
 
 export interface Practitioner {
@@ -20,6 +20,8 @@ export interface Practitioner {
   role: Role;
   /** The owner has turned this person's access off. */
   suspended: boolean;
+  /** Signs in with a code from an authenticator app as well as a password. */
+  two_step: boolean;
   clinic: { id: string; name: string; join_code: string; is_test: boolean; settings: ClinicSettings };
 }
 
@@ -35,6 +37,7 @@ export interface PractitionerAnswer {
   name: string;
   email: string;
   role: Role;
+  two_step: boolean;
   clinic: { id: string; name: string; join_code: string | null; settings: ClinicSettings };
 }
 
@@ -122,7 +125,7 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
   }
   const { data: row, error } = await db()
     .from("physio_practitioners")
-    .select("id,clinic_id,email,name,role,suspended_at")
+    .select("id,clinic_id,email,name,role,suspended_at,two_step_at")
     .eq("id", userId)
     .maybeSingle();
   if (error) throw dbFail("practitioner read", error);
@@ -147,6 +150,7 @@ export async function loadPractitioner(userId: string, fresh = false): Promise<P
     name: row.name,
     role: row.role === "owner" ? "owner" : row.role === "front_desk" ? "front_desk" : "member",
     suspended: Boolean(row.suspended_at),
+    two_step: Boolean(row.two_step_at),
     clinic: { id: clinic.id, name: clinic.name, join_code: clinic.join_code, is_test: clinic.is_test === true, settings: normaliseSettings(clinic.settings) },
   };
   if (practitionerCache.size > 2000) practitionerCache.clear();
@@ -161,6 +165,7 @@ export function practitionerAnswer(p: Practitioner): PractitionerAnswer {
     name: p.name,
     email: p.email,
     role: p.role,
+    two_step: p.two_step,
     clinic: { id: p.clinic.id, name: p.clinic.name, join_code: p.role === "owner" ? p.clinic.join_code : null, settings: p.clinic.settings },
   };
 }
@@ -192,10 +197,164 @@ export async function requirePractitioner(req: Request): Promise<Practitioner> {
     }
     throw signInAgain();
   }
+  // A person with two-step sign-in on must have given the code in this session.
+  if (verifiedFactor(data.user) && tokenLevel(token) !== "aal2") throw codeNeeded();
   const practitioner = await loadPractitioner(data.user.id);
   if (!practitioner) throw signInAgain();
   if (practitioner.suspended) throw accessOff();
   return practitioner;
+}
+
+// ---------------------------------------------------------------- two-step sign-in (authenticator app)
+
+function codeNeeded(): HttpError {
+  return new HttpError(401, "mfa_required", "Enter the code from your authenticator app to finish signing in.");
+}
+
+/** The id of the user's confirmed authenticator, or null. `user` is what the sign-in service says about them. */
+// deno-lint-ignore no-explicit-any
+function verifiedFactor(user: any): string | null {
+  const factors = Array.isArray(user?.factors) ? user.factors : [];
+  // deno-lint-ignore no-explicit-any
+  return factors.find((f: any) => f?.status === "verified" && (f?.factor_type ?? "totp") === "totp")?.id ?? null;
+}
+
+/** "aal2" once a code was given in this session. Read from a token the sign-in service has already checked. */
+function tokenLevel(token: string): string {
+  try {
+    const part = token.split(".")[1] ?? "";
+    const padded = part.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (part.length % 4)) % 4);
+    return String(JSON.parse(atob(padded)).aal ?? "");
+  } catch (_) {
+    return "";
+  }
+}
+
+/** One call to the sign-in service as the user. status 0 means it did not answer. */
+// deno-lint-ignore no-explicit-any
+async function asUser(token: string, method: string, path: string, body?: unknown): Promise<{ status: number; data: any }> {
+  const { url, key } = authService();
+  try {
+    const res = await fetch(url + path, {
+      method,
+      headers: { apikey: key, authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    return { status: res.status, data };
+  } catch (_) {
+    return { status: 0, data: null };
+  }
+}
+
+function sixDigits(v: unknown): string {
+  const code = typeof v === "string" ? v.replace(/\s+/g, "") : "";
+  if (!/^\d{6}$/.test(code)) throw new HttpError(400, "bad_request", "Enter the 6-digit code from your authenticator app.");
+  return code;
+}
+
+/** Checks a code against an authenticator. Answers the new, stronger session, or throws 403 `bad_code`. */
+async function checkCode(token: string, factorId: string, code: string): Promise<SessionTokens> {
+  const down = () => new HttpError(502, "upstream_error", "The sign-in service did not answer. Try again in a moment.");
+  const challenge = await asUser(token, "POST", `/factors/${encodeURIComponent(factorId)}/challenge`);
+  if (challenge.status === 0 || challenge.status >= 500) throw down();
+  if (challenge.status === 429) throw new HttpError(429, "rate_limited", "Too many attempts. Wait a minute, then try again.");
+  if (!challenge.data?.id) throw new HttpError(403, "bad_code", "That code could not be checked. Start again.");
+  const verify = await asUser(token, "POST", `/factors/${encodeURIComponent(factorId)}/verify`, { challenge_id: challenge.data.id, code });
+  if (verify.status === 0 || verify.status >= 500) throw down();
+  if (verify.status === 429) throw new HttpError(429, "rate_limited", "Too many attempts. Wait a minute, then try again.");
+  const session = toTokens(verify.data);
+  if (verify.status !== 200 || !session) {
+    await sleep(FAIL_DELAY_MS);
+    throw new HttpError(403, "bad_code", "That code is not right. Codes change every 30 seconds; enter the one showing now.");
+  }
+  return session;
+}
+
+async function userOf(req: Request): Promise<{ token: string; user: { id: string } }> {
+  const token = bearer(req);
+  if (!token || token.length > 4096) throw signInAgain();
+  const { data, error } = await db().auth.getUser(token);
+  if (error || !data?.user?.id) throw signInAgain();
+  return { token, user: data.user };
+}
+
+/** POST /auth/mfa/verify  { code }  The second step of signing in, with the session the password step gave. */
+export async function verifyTwoStep(req: Request, body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+  const { token, user } = await userOf(req);
+  const code = sixDigits(body.code);
+  const factor = verifiedFactor(user);
+  if (!factor) throw new HttpError(400, "bad_request", "Two-step sign-in is not set up for this account.");
+  const session = await checkCode(token, factor, code);
+  const practitioner = await loadPractitioner(user.id, true);
+  if (!practitioner) throw signInAgain();
+  if (practitioner.suspended) throw accessOff();
+  return { session, practitioner: practitionerAnswer(practitioner) };
+}
+
+async function removeFactors(userId: string, only?: (status: string) => boolean): Promise<void> {
+  const { data, error } = await db().auth.admin.mfa.listFactors({ userId });
+  if (error) {
+    console.error(`two-step: could not list factors: status ${(error as { status?: number }).status ?? "?"}`);
+    throw new HttpError(502, "upstream_error", "The sign-in service did not answer. Try again in a moment.");
+  }
+  for (const factor of data?.factors ?? []) {
+    if (only && !only(String(factor.status))) continue;
+    const { error: gone } = await db().auth.admin.mfa.deleteFactor({ id: factor.id, userId });
+    if (gone) console.error(`two-step: could not remove a factor: status ${(gone as { status?: number }).status ?? "?"}`);
+  }
+}
+
+async function markTwoStep(p: Practitioner, on: boolean, by: string): Promise<PractitionerAnswer> {
+  const { error } = await db().from("physio_practitioners").update({ two_step_at: on ? new Date().toISOString() : null }).eq("id", p.id);
+  if (error) throw dbFail("two-step flag", error);
+  forgetPractitioner(p.id);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: by, action: on ? "two_step.on" : "two_step.off", entity: "practitioner", entity_id: p.id });
+  return practitionerAnswer({ ...p, two_step: on });
+}
+
+/** POST /me/two-step  Starts setting up an authenticator app. Answers the key to put into it. */
+export async function startTwoStep(req: Request, p: Practitioner): Promise<{ factor_id: string; secret: string; uri: string; qr: string }> {
+  const { token, user } = await userOf(req);
+  if (verifiedFactor(user)) throw new HttpError(409, "already_on", "Two-step sign-in is already on.");
+  await removeFactors(p.id, (status) => status !== "verified"); // a set-up that was started and never finished
+  const made = await asUser(token, "POST", "/factors", { factor_type: "totp", issuer: "AI Scribe Physio", friendly_name: `app-${randomHex(4)}` });
+  if (made.status !== 200 || !made.data?.id || !made.data?.totp?.secret) {
+    console.error(`two-step enrol failed: status ${made.status}`);
+    throw new HttpError(502, "upstream_error", "Two-step sign-in could not be started. Try again in a moment.");
+  }
+  return { factor_id: made.data.id, secret: made.data.totp.secret, uri: String(made.data.totp.uri ?? ""), qr: String(made.data.totp.qr_code ?? "") };
+}
+
+/** POST /me/two-step/confirm  { factor_id, code }  Turns two-step sign-in on. Answers the stronger session to use from now on. */
+export async function confirmTwoStep(req: Request, p: Practitioner, body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+  const { token } = await userOf(req);
+  const factorId = typeof body.factor_id === "string" && UUID_RE.test(body.factor_id) ? body.factor_id : "";
+  if (!factorId) throw new HttpError(400, "bad_request", "Start setting up two-step sign-in again.");
+  const session = await checkCode(token, factorId, sixDigits(body.code));
+  return { session, practitioner: await markTwoStep(p, true, p.id) };
+}
+
+/** DELETE /me/two-step  Turns it off. Reached only with a session that gave the code. */
+export async function stopTwoStep(p: Practitioner): Promise<{ practitioner: PractitionerAnswer }> {
+  await removeFactors(p.id);
+  return { practitioner: await markTwoStep(p, false, p.id) };
+}
+
+/** The owner turns a person's two-step sign-in off, for a lost or replaced phone. */
+export async function ownerStopTwoStep(owner: Practitioner, memberId: string): Promise<{ ok: true }> {
+  requireOwner(owner);
+  const member = await loadPractitioner(memberId, true);
+  if (!member || member.clinic_id !== owner.clinic_id) throw new HttpError(404, "not_found", "That person does not exist. It may have been deleted.");
+  await removeFactors(member.id);
+  await markTwoStep(member, false, owner.id);
+  return { ok: true };
 }
 
 function accessOff(): HttpError {
@@ -215,14 +374,14 @@ function toTokens(session: any): SessionTokens | null {
   return { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: expires };
 }
 
-type SignIn = { ok: true; session: SessionTokens; userId: string } | { ok: false; status: number };
+type SignIn = { ok: true; session: SessionTokens; userId: string; twoStep: boolean } | { ok: false; status: number };
 
 async function passwordSignIn(email: string, password: string): Promise<SignIn> {
   try {
     const { data, error } = await publicClient().auth.signInWithPassword({ email, password });
     const session = toTokens(data?.session);
     if (error || !session || !data?.user?.id) return { ok: false, status: Number((error as { status?: number } | null)?.status ?? 400) || 0 };
-    return { ok: true, session, userId: data.user.id };
+    return { ok: true, session, userId: data.user.id, twoStep: Boolean(verifiedFactor(data.user)) };
   } catch (_) {
     return { ok: false, status: 0 };
   }
@@ -422,7 +581,7 @@ export async function signup(body: Row): Promise<{ session: SessionTokens; pract
 }
 
 /** POST /auth/login */
-export async function login(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer }> {
+export async function login(body: Row): Promise<{ session: SessionTokens; practitioner: PractitionerAnswer; mfa_required?: true }> {
   const email = cleanEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";
   const wrong = new HttpError(401, "bad_login", "That email address and password do not match an account.");
@@ -448,6 +607,8 @@ export async function login(body: Row): Promise<{ session: SessionTokens; practi
   const { error: seenError } = await db().from("physio_practitioners").update({ last_login_at: new Date().toISOString() }).eq("id", practitioner.id);
   if (seenError) console.error(`login: could not record the sign-in time: ${seenError.code ?? "?"}`);
   await audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id });
+  // With two-step sign-in on, this session opens nothing until the code is given at /auth/mfa/verify.
+  if (signedIn.twoStep) return { session: signedIn.session, practitioner: practitionerAnswer(practitioner), mfa_required: true };
   return { session: signedIn.session, practitioner: practitionerAnswer(practitioner) };
 }
 

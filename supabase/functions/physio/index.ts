@@ -59,7 +59,12 @@ import {
   refresh,
   requireAdmin,
   changePassword,
+  confirmTwoStep,
+  ownerStopTwoStep,
   resetPassword,
+  startTwoStep,
+  stopTwoStep,
+  verifyTwoStep,
   requireOwner,
   requirePractitioner,
   signup,
@@ -94,7 +99,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.2.0";
+const VERSION = "physio-1.3.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -614,7 +619,7 @@ async function getClinic(p: Practitioner) {
   const me = await freshPractitioner(p);
   const { data, error } = await db()
     .from("physio_practitioners")
-    .select("id,name,email,role,suspended_at,last_login_at,created_at")
+    .select("id,name,email,role,suspended_at,last_login_at,two_step_at,created_at")
     .eq("clinic_id", p.clinic_id)
     .order("created_at", { ascending: true })
     .limit(500);
@@ -634,6 +639,7 @@ async function getClinic(p: Practitioner) {
       email: m.email,
       role: m.role,
       suspended: Boolean(m.suspended_at),
+      two_step: Boolean(m.two_step_at),
       ...(me.role === "owner" ? { last_login_at: m.last_login_at ?? null, patients: stats.get(m.id)?.patients ?? 0, to_sign: stats.get(m.id)?.to_sign ?? 0 } : {}),
     })),
   };
@@ -2497,6 +2503,11 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (m === "PATCH") return (p) => patchMe(req, p);
   }
   if (a === "me" && n === 2 && b === "password" && m === "PATCH") return async (p) => changePassword(p, await readJson(req));
+  if (a === "me" && b === "two-step") {
+    if (n === 2 && m === "POST") return (p) => startTwoStep(req, p);
+    if (n === 2 && m === "DELETE") return (p) => stopTwoStep(p);
+    if (n === 3 && c === "confirm" && m === "POST") return async (p) => confirmTwoStep(req, p, await readJson(req));
+  }
   if (a === "clinic") {
     if (n === 1 && m === "GET") return (p) => getClinic(p);
     if (n === 1 && m === "PATCH") return (p) => patchClinic(req, p);
@@ -2508,6 +2519,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 3 && b === "members" && m === "PATCH") return (p) => patchMember(req, p, c);
     if (n === 4 && b === "members" && d === "handover" && m === "POST") return (p) => handOver(req, p, c);
     if (n === 4 && b === "members" && d === "reset" && m === "POST") return (p) => createReset(p, c);
+    if (n === 4 && b === "members" && d === "two-step-off" && m === "POST") return (p) => ownerStopTwoStep(p, c);
   }
   if (a === "appointments") {
     if (n === 1 && m === "GET") return (p) => listVisits(url, p);
@@ -2581,6 +2593,7 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
     if (b === "refresh") return json(await refresh(await readJson(req)));
     if (b === "reset") return json(await resetPassword(await readJson(req)));
   }
+  if (a === "auth" && n === 3 && b === "mfa" && route[2] === "verify" && m === "POST") return json(await verifyTwoStep(req, await readJson(req)));
   if (a === "portal" && n >= 2) return json(await portalRoute(req, route));
   if (a === "admin") return json(await adminRoute(req, route));
 

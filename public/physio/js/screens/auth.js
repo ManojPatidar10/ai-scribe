@@ -83,11 +83,31 @@ export default function Screen({ mode = "login", query }) {
   const [errors, setErrors] = useState({});
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
+  // Two-step sign-in: the password was right and the code is still to come.
+  const [pending, setPending] = useState(null);
+  const [code, setCode] = useState("");
 
   useEffect(() => {
     setErrors({});
     setFailure("");
+    setPending(null);
   }, [mode]);
+
+  async function giveCode(e) {
+    e.preventDefault();
+    if (busy) return;
+    if (!/^\d{6}$/.test(code.replace(/\s+/g, ""))) return setFailure("Enter the 6-digit code from your authenticator app.");
+    setBusy(true);
+    setFailure("");
+    try {
+      await api.finishLogin(pending, code.replace(/\s+/g, ""));
+      navigate("/", { replace: true });
+    } catch (err) {
+      setFailure(errorMessage(err));
+      setBusy(false);
+    }
+    return undefined;
+  }
 
   function check() {
     const found = {};
@@ -131,7 +151,13 @@ export default function Screen({ mode = "login", query }) {
         }
         await api.signup(details);
       } else {
-        await api.login(email.trim(), password);
+        const result = await api.login(email.trim(), password);
+        if (result?.needsCode) {
+          setPending(result.pending);
+          setCode("");
+          setBusy(false);
+          return;
+        }
       }
       navigate("/", { replace: true });
     } catch (err) {
@@ -150,7 +176,20 @@ export default function Screen({ mode = "login", query }) {
       </p>
     </div>
 
-    <form class="sheet cl-auth-form stack" onSubmit=${submit} novalidate>
+    ${pending
+      ? html`<form class="sheet cl-auth-form stack" onSubmit=${giveCode} novalidate>
+          <h1>Enter your code</h1>
+          <p class="muted">Open your authenticator app and enter the 6-digit code for AI Scribe Physio.</p>
+          <${Field} label="Code">
+            ${(id) =>
+              html`<input id=${id} class="input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" value=${code} onInput=${(e) => setCode(e.target.value)} />`}
+          <//>
+          ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+          <button class="btn large wide" type="submit" disabled=${busy}>${busy ? "Checking" : "Finish signing in"}</button>
+          <p class="small">Lost your phone? Your clinic owner can turn two-step sign-in off for you. <a href="#/login" onClick=${() => setPending(null)}>Start again</a></p>
+        </form>`
+      : null}
+    <form class="sheet cl-auth-form stack" onSubmit=${submit} novalidate hidden=${Boolean(pending)}>
       <h1>${signup ? "Create your account" : "Sign in"}</h1>
 
       ${signup

@@ -24,12 +24,13 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
+import { createHmac } from "node:crypto";
 import {
   adminAuthHeaders, AuthRateLimitError, cleanup, createClient, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
-  MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, tinyWebm, today, toneWav, UUID_RE,
+  MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, sleep, tinyWebm, today, toneWav, UUID_RE,
 } from "./lib.mjs";
 
-const AUTH_BUDGET = 22;
+const AUTH_BUDGET = 26;
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 let mock = null;
@@ -961,6 +962,19 @@ test("day summary: today's sessions, and an empty day", async () => {
 
 // ---------------------------------------------------------------- organisation
 
+/** The 6-digit code an authenticator app shows for a base32 key (RFC 6238: SHA-1, 30 seconds). */
+function totp(secret, at = Date.now()) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const ch of secret.replace(/=+$/, "").toUpperCase()) bits += alphabet.indexOf(ch).toString(2).padStart(5, "0");
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(at / 30_000)));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
+
 test("organisation: settings, invites, own patients, front desk, schedule, hand-over and access off", { skip: WILL_BE_LOCAL ? "runs against the deployed backend (the mock does not copy the access rules)" : false }, async () => {
   const tag = randomTag(10);
   const password = `Pw-${randomTag(12)}`;
@@ -1091,11 +1105,34 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   expectOk(await T2.patch("/me/password", { current_password: fresh, new_password: newest }), "A person can change their own password");
   const T3 = createClient({ base: BASE, token: expectOk(await anon.post("/auth/login", { email, password: newest }), "The changed password signs in").session.access_token, onResult: countAuth });
 
+  // Two-step sign-in with an authenticator app.
+  const setup = expectOk(await T3.post("/me/two-step"), "A person can start setting up two-step sign-in");
+  assert.match(setup.secret, /^[A-Z2-7]+=*$/, "The answer carries the key for the authenticator app");
+  assert.ok(setup.qr.startsWith("data:image/svg+xml"), "The answer carries a QR code");
+  const wrong = totp(setup.secret) === "000000" ? "111111" : "000000";
+  expectError(await T3.post("/me/two-step/confirm", { factor_id: setup.factor_id, code: wrong }), 403, "bad_code", "A wrong code does not turn it on");
+  const on = expectOk(await T3.post("/me/two-step/confirm", { factor_id: setup.factor_id, code: totp(setup.secret) }), "The right code turns two-step sign-in on");
+  assert.equal(on.practitioner.two_step, true, "The person is marked as having two-step sign-in");
+  expectOk(await createClient({ base: BASE, token: on.session.access_token }).get("/me"), "The session that gave the code keeps working");
+  assert.equal(expectOk(await A.client.get("/clinic"), "GET /clinic works").members.find((m) => m.id === therapistId).two_step, true, "The owner sees who has two-step sign-in on");
+  const half = expectOk(await anon.post("/auth/login", { email, password: newest }), "The password is accepted as the first step");
+  assert.equal(half.mfa_required, true, "The answer says a code is still needed");
+  const weak = createClient({ base: BASE, token: half.session.access_token });
+  expectError(await weak.get("/me"), 401, "mfa_required", "A session that has not given the code opens nothing");
+  expectError(await weak.post("/auth/mfa/verify", { code: "12" }), 400, "bad_request", "A code is six digits");
+  await sleep(30_000 - (Date.now() % 30_000) + 1_000); // a code is good once: wait for the next one
+  const full = expectOk(await weak.post("/auth/mfa/verify", { code: totp(setup.secret) }), "The code finishes the sign-in");
+  expectOk(await createClient({ base: BASE, token: full.session.access_token }).get("/me"), "After the code, the app opens");
+  expectOk(await A.client.post(`/clinic/members/${therapistId}/two-step-off`), "The owner can turn a person's two-step sign-in off, for a lost phone");
+  const plain = expectOk(await anon.post("/auth/login", { email, password: newest }), "With two-step off, the password signs in");
+  assert.equal(plain.mfa_required, undefined, "No code is asked for once it is off");
+  const T4 = createClient({ base: BASE, token: plain.session.access_token, onResult: countAuth });
+
   // Hand-over, then access off.
   expectError(await A.client.patch(`/clinic/members/${A.practitioner.id}`, { suspended: true }), 409, "own_access", "An owner cannot turn off their own access");
   expectError(await A.client.patch(`/clinic/members/${therapistId}`, { role: "front_desk" }), 409, "has_patients", "A therapist with patients cannot become front desk until they are handed over");
   assert.ok(expectOk(await A.client.post(`/clinic/members/${therapistId}/handover`, { to: A.practitioner.id }), "The owner can hand a therapist's patients to another").moved >= 2, "Hand-over says how many patients moved");
-  expectError(await T3.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
+  expectError(await T4.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
   const off = expectOk(await A.client.patch(`/clinic/members/${therapistId}`, { suspended: true }), "The owner can turn a person's access off");
   assert.equal(off.members.find((m) => m.id === therapistId).suspended, true, "The person is listed as off");
   // The sign-in service refuses a person whose access is off before this backend is asked, so the

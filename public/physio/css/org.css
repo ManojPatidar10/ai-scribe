@@ -397,7 +397,7 @@
 }
 .og-table {
   width: 100%;
-  min-width: 720px;
+  min-width: 840px;
   border-collapse: collapse;
   text-align: left;
 }
@@ -474,4 +474,9 @@
   gap: var(--s1) var(--s4);
   padding: var(--s3) var(--s4);
   border-top: 1px solid var(--line-2);
+}
+
+/* The hidden attribute wins over a layout class. */
+[hidden] {
+  display: none !important;
 }
