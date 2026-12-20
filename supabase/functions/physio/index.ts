@@ -31,6 +31,7 @@
 //   Money    speech and model calls are counted against a daily cap per practitioner.
 
 import { HttpError, parseWav, timingSafeEqual } from "../scribe/util.ts";
+import { drain, readBytes } from "./body.ts";
 import {
   addAudioUsage,
   audit,
@@ -118,33 +119,6 @@ const noRoute = () => new HttpError(404, "not_found", "There is nothing at this 
 const alreadySigned = () => new HttpError(409, "already_signed", "This note is signed and can no longer be changed.");
 
 // ---------------------------------------------------------------- reading requests
-
-/** Reads the body, stopping as soon as it passes `max` bytes. */
-async function readBytes(req: Request, max: number, tooLarge: () => HttpError): Promise<Uint8Array> {
-  const declared = Number(req.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > max) throw tooLarge();
-  if (!req.body) return new Uint8Array(0);
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => {});
-      throw tooLarge();
-    }
-    chunks.push(value);
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
 
 /** The JSON object in the body. No body at all is `{}`; anything that is not a JSON object is a 400. */
 async function readJson(req: Request): Promise<Row> {
@@ -1890,6 +1864,14 @@ function loggable(route: string[]): string {
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  const res = await answer(req);
+  // An answer sent while the caller is still uploading never arrives (see body.ts).
+  await drain(req);
+  return res;
+});
+
+/** Runs the route and turns whatever it throws into an answer. */
+async function answer(req: Request): Promise<Response> {
   let route: string[] = [];
   try {
     const url = new URL(req.url);
@@ -1911,4 +1893,4 @@ Deno.serve(async (req: Request) => {
     console.error(`${req.method} ${loggable(route)} -> 500 ${name} ${at}`);
     return fail(500, "server_error", "Something went wrong on the server. Try again.");
   }
-});
+}

@@ -1063,10 +1063,11 @@ test("admin: test routes refuse a wrong self-test token; key routes refuse the s
   }
 });
 
-test("admin: /admin/keys/check accepts this repository's GitHub identity token", { skip: !WILL_BE_LOCAL && process.env.ACTIONS_ID_TOKEN_REQUEST_URL ? false : "runs only in GitHub Actions against a deployment" }, async () => {
+// The key routes accept a GitHub identity token from the "Sync API keys" workflow only.
+// This suite runs in the "Physio live tests" workflow, so its own token must be refused.
+test("admin: /admin/keys/check refuses the live-test workflow's GitHub identity token", { skip: !WILL_BE_LOCAL && process.env.ACTIONS_ID_TOKEN_REQUEST_URL ? false : "runs only in GitHub Actions against a deployment" }, async () => {
   const headers = await adminAuthHeaders(BASE);
-  const r = expectOk(await anon.post("/admin/keys/check", {}, { headers }), "POST /admin/keys/check accepts a GitHub identity token for this repository's main branch");
-  for (const k of ["soniox", "anthropic"]) assert.ok(["same", "different", "missing"].includes(r[k]), `/admin/keys/check answers same|different|missing for ${k}; got ${r[k]}`);
+  expectError(await anon.post("/admin/keys/check", {}, { headers }), 401, "unauthorised", "POST /admin/keys/check refuses an identity token that does not come from the key-sync workflow");
 });
 
 // ---------------------------------------------------------------- real writing model (optional, costs money)
