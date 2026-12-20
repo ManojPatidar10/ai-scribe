@@ -317,6 +317,8 @@ function tidyModelPlan(plan: Plan): { plan: Plan; uncertainPatientText: boolean 
       what_is_going_on: plain(plan.patient_view.what_is_going_on),
       what_we_are_doing: list(plan.patient_view.what_we_are_doing).map(plain),
       what_you_do: list(plan.patient_view.what_you_do).map(plain),
+      dos: list(plan.patient_view.dos).map(plain),
+      donts: list(plan.patient_view.donts).map(plain),
       contact_us_if: list(plan.patient_view.contact_us_if).map(plain),
     },
     needs_review: list(plan.needs_review),

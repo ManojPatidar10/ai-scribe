@@ -9,6 +9,9 @@ const TYPE_WORDS = {
   imaging_request: "Imaging request",
   gp_letter: "Letter to the GP",
   surgeon_letter: "Letter to the surgeon",
+  progress_letter: "Progress update",
+  work_capacity_letter: "Work capacity letter",
+  insurer_report: "Report to an insurer",
   custom: "Document",
 };
 

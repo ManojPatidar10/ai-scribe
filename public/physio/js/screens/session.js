@@ -29,6 +29,9 @@ const DOC_TYPES = [
   ["imaging_request", "Imaging request", "Asks for imaging and gives the clinical reason."],
   ["gp_letter", "Letter to the GP", "Assessment, treatment so far and what happens next."],
   ["surgeon_letter", "Letter to the surgeon", "Progress to date and any questions for them."],
+  ["progress_letter", "Progress update", "For the referrer: where things started and where they are now."],
+  ["work_capacity_letter", "Work capacity letter", "For the employer: what the patient can do at work, without clinical detail."],
+  ["insurer_report", "Report to an insurer", "Workers compensation or motor accident: treatment, function and what is proposed."],
   ["custom", "Something else", "You say what to write."],
 ];
 

@@ -207,6 +207,8 @@ export function fakePlan(input: PlanInput): Plan {
         "The joint surfaces in your left knee have worn a little, which is called osteoarthritis. It can make the knee sore, puffy and stiff, most of all on stairs. Stronger thigh muscles take load off the joint and help it settle.",
       what_we_are_doing: ["Hands-on treatment to loosen the thigh and the kneecap", "Checking how far your knee bends and how strong your thigh is", "Building up your exercises as the knee settles"],
       what_you_do: ["Sit to stand: 3 sets of 10, twice a day", "Step ups: 2 sets of 10 on each leg, once a day", "Straight leg raise: 3 sets of 10, holding each for 5 seconds"],
+      dos: ["Ice your knee for 15 minutes after your exercises", "Keep up your daily walk on flat ground"],
+      donts: ["Do not kneel or squat deeply until your next visit"],
       contact_us_if: ["Your knee becomes hot or very swollen", "The pain jumps up and stays up for more than a day", "Your knee gives way or locks", "You notice new numbness, pins and needles or weakness"],
     },
     needs_review: [FAKE_PLAN_REVIEW_ITEM],
@@ -237,6 +239,9 @@ const ADDRESSEE: Record<DocumentType, string> = {
   imaging_request: "[GP's name]",
   surgeon_letter: "[Surgeon's name]",
   gp_letter: "[GP's name]",
+  progress_letter: "[Referrer's name]",
+  work_capacity_letter: "[Employer's name]",
+  insurer_report: "[Case manager's name]",
   custom: "[Recipient's name]",
 };
 
@@ -252,6 +257,9 @@ export function fakeDocument(input: DocumentInput): DocumentDraft {
     imaging_request: `${patient} is attending ${clinic} for physiotherapy for ${condition}. I would be grateful if you would consider arranging [Imaging requested] to help guide management.`,
     surgeon_letter: `I am writing to update you on the progress of ${patient}, who is attending ${clinic} for physiotherapy following [Operation] on [Date of surgery].`,
     gp_letter: `I am writing to update you on ${patient}, who is attending ${clinic} for physiotherapy for ${condition}.`,
+    progress_letter: `I am writing with an update on ${patient}, who has been attending ${clinic} for physiotherapy for ${condition}.`,
+    work_capacity_letter: `I am writing about the capacity for work of ${patient}, who is attending ${clinic} for physiotherapy. [Capacity and restrictions]`,
+    insurer_report: `I am writing to report on ${patient}, claim number [Claim number], who is attending ${clinic} for physiotherapy for ${condition}.`,
     custom: `I am writing about ${patient}, who is attending ${clinic} for physiotherapy for ${condition}.`,
   };
   const paragraphs = [

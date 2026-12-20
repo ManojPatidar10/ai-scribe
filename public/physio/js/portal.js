@@ -290,6 +290,8 @@ const GOAL_WORDS = { active: "Working on it", met: "Reached", dropped: "Set asid
 function PlanWords({ plan }) {
   const doing = arr(plan.what_we_are_doing).filter(Boolean);
   const yours = arr(plan.what_you_do).filter(Boolean);
+  const dos = arr(plan.dos).filter(Boolean);
+  const donts = arr(plan.donts).filter(Boolean);
   const goals = arr(plan.goals).filter((g) => str(g.text).trim());
   const phases = arr(plan.phases);
   return html`<section class="po-sheet po-plan">
@@ -297,6 +299,8 @@ function PlanWords({ plan }) {
       ${plan.what_is_going_on ? html`<div><h3>What is going on</h3><p>${plan.what_is_going_on}</p></div>` : null}
       ${doing.length ? html`<div><h3>What we are doing</h3><ul class="po-list">${doing.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
       ${yours.length ? html`<div><h3>What you do</h3><ul class="po-list">${yours.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
+      ${dos.length ? html`<div><h3>Do</h3><ul class="po-list">${dos.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
+      ${donts.length ? html`<div><h3>Don't</h3><ul class="po-list">${donts.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
     </section>
     ${goals.length
       ? html`<section class="po-sheet">

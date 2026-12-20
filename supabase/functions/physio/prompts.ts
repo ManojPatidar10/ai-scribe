@@ -79,6 +79,10 @@ export interface PatientView {
   what_is_going_on: string;
   what_we_are_doing: string[];
   what_you_do: string[];
+  /** Advice the physiotherapist gave for between visits: what to do... */
+  dos: string[];
+  /** ...and what to avoid. */
+  donts: string[];
   contact_us_if: string[];
 }
 
@@ -125,8 +129,25 @@ export interface PatientBrief {
 }
 
 export type SessionMode = "live" | "dictation";
-export type DocumentType = "referral_letter" | "imaging_request" | "surgeon_letter" | "gp_letter" | "custom";
-export const DOCUMENT_TYPES: DocumentType[] = ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter", "custom"];
+export type DocumentType =
+  | "referral_letter"
+  | "imaging_request"
+  | "surgeon_letter"
+  | "gp_letter"
+  | "progress_letter"
+  | "work_capacity_letter"
+  | "insurer_report"
+  | "custom";
+export const DOCUMENT_TYPES: DocumentType[] = [
+  "referral_letter",
+  "imaging_request",
+  "surgeon_letter",
+  "gp_letter",
+  "progress_letter",
+  "work_capacity_letter",
+  "insurer_report",
+  "custom",
+];
 
 export interface SessionNote {
   date: string;
@@ -471,7 +492,7 @@ export function emptyPlan(): Plan {
     frequency: "",
     exit_criteria: [],
     exercises: [],
-    patient_view: { headline: "", what_is_going_on: "", what_we_are_doing: [], what_you_do: [], contact_us_if: [] },
+    patient_view: { headline: "", what_is_going_on: "", what_we_are_doing: [], what_you_do: [], dos: [], donts: [], contact_us_if: [] },
     needs_review: [],
   };
 }
@@ -650,6 +671,8 @@ function buildPlan(raw: unknown, previous: Plan | null): Plan {
     what_is_going_on: text(own(pv, "what_is_going_on"), 1200),
     what_we_are_doing: lines(own(pv, "what_we_are_doing"), LIMITS.listItems, LIMITS.listItem),
     what_you_do: lines(own(pv, "what_you_do"), LIMITS.listItems, LIMITS.listItem),
+    dos: lines(own(pv, "dos"), LIMITS.listItems, LIMITS.listItem),
+    donts: lines(own(pv, "donts"), LIMITS.listItems, LIMITS.listItem),
     contact_us_if: lines(own(pv, "contact_us_if"), LIMITS.listItems, LIMITS.listItem),
   };
   return plan;
@@ -975,7 +998,8 @@ Rules for the plan
 8. Keeping what is already there: for a goal, phase or exercise that carries over from the current plan, copy its "id" exactly, and for an exercise also its "video_id", "instructions" and "cautions" unless a later note changes them. Drop a goal or exercise of the current plan only if a later note says it was stopped, replaced, met or changed. A new item gets an id the current plan does not use (for example "g4", "p3", "e5") and "video_id": null. Never give the id of a removed item to a different item.
 9. patient_view is what the patient reads. Write to the patient as "you", in everyday words at about a Year 8 reading level: short sentences, no abbreviations, no clinical terms without a plain explanation, no [?]. "headline" is one honest, encouraging sentence on where things are up to. "what_is_going_on" is two or three sentences about the problem; name the diagnosis only if the "diagnosis" field is filled, and explain it simply. "what_we_are_doing" lists what happens in the clinic sessions. "what_you_do" lists what the patient does at home, matching the exercises and the advice in the notes. Promise no recovery time unless the notes state one.
 10. patient_view.contact_us_if: three to six items. Only standard safety advice that fits what is being treated (for example pain that gets much worse and does not settle within a day; new numbness, pins and needles or weakness; a joint that becomes hot, red or very swollen; calf pain with swelling), plus anything the physiotherapist said to watch for. For a back or neck problem include: loss of bladder or bowel control, or numbness between the legs, means go to an emergency department straight away.
-11. needs_review: one plain sentence for each thing the physiotherapist should check: a missing dosage, no goals stated, no diagnosis stated, notes that contradict each other, anything marked [?] in the notes that you carried over.
+11. patient_view.dos and patient_view.donts: the advice for between visits that the notes or the current plan record, as short plain sentences to the patient. "dos" is what to do ("Ice the knee for 15 minutes after exercise"); "donts" is what to avoid ("Do not run until your next visit"). Only advice that is recorded: never add general advice of your own, and do not repeat the home exercises here. Keep the current plan's items unless a later note changes them. If none is recorded, [].
+12. needs_review: one plain sentence for each thing the physiotherapist should check: a missing dosage, no goals stated, no diagnosis stated, notes that contradict each other, anything marked [?] in the notes that you carried over.
 
 Reply in exactly this shape:
 {
@@ -986,7 +1010,7 @@ Reply in exactly this shape:
   "frequency": "",
   "exit_criteria": [],
   "exercises": [ { "id": "e1", "name": "", "sets": null, "reps": "", "hold_seconds": null, "frequency": "", "instructions": [], "cautions": "", "video_id": null } ],
-  "patient_view": { "headline": "", "what_is_going_on": "", "what_we_are_doing": [], "what_you_do": [], "contact_us_if": [] },
+  "patient_view": { "headline": "", "what_is_going_on": "", "what_we_are_doing": [], "what_you_do": [], "dos": [], "donts": [], "contact_us_if": [] },
   "needs_review": []
 }
 The entries shown inside "goals", "phases" and "exercises" show the keys of one item. Return as many items as the notes support, which may be none: [].`;
@@ -1029,6 +1053,9 @@ Document types
 - imaging_request: a request for imaging. Region and side, the imaging wanted only if the record says which, the clinical question, relevant findings and history. Report no result.
 - surgeon_letter: a progress report to the treating surgeon. The operation and its date only if recorded, current status, objective measures, progress, any concern or question.
 - gp_letter: an update to the patient's GP. Why the patient is attending, findings, the diagnosis as recorded, treatment and progress, the plan, and any request of the GP.
+- progress_letter: a progress update to the referrer or another clinician in the patient's care. Where things stood at the start, what has changed since (measures from the notes, with the session date), treatment given, and what is planned next. A time frame only if recorded.
+- work_capacity_letter: a letter to the patient's employer or return-to-work coordinator. The reader is not a clinician and should learn only what work needs: what the patient can do now, any restrictions on hours, lifting, postures or duties exactly as the physiotherapist recorded them, and the review date if recorded. Name no diagnosis and give no clinical findings; describe the problem in a few plain words ("a lower back injury"). Where no capacity or restriction is recorded, write the placeholder "[Capacity and restrictions]".
+- insurer_report: a report to a workers compensation or motor accident insurer or case manager. Claim number and date of injury only if recorded (otherwise placeholders), the injury as recorded, treatment to date and number of sessions if the notes show it, current function and measures, capacity for work as recorded, and the treatment proposed. This is a letter, not the insurer's own form.
 - custom: follow the physiotherapist's instructions for what the document is and who it is for.
 
 ${SHARED_RULES}
@@ -1299,6 +1326,9 @@ export const DOCUMENT_LABELS: Record<DocumentType, string> = {
   imaging_request: "Imaging request",
   surgeon_letter: "Letter to surgeon",
   gp_letter: "Letter to GP",
+  progress_letter: "Progress update",
+  work_capacity_letter: "Work capacity letter",
+  insurer_report: "Report to insurer",
   custom: "Document",
 };
 
@@ -1893,7 +1923,7 @@ export function planSourceText(input: PlanInput): string {
     for (const e of p.exercises) parts.push([e.name, e.sets !== null ? `${e.sets} sets` : "", e.reps ? `${e.reps} reps` : "", e.hold_seconds !== null ? `${e.hold_seconds} s hold` : "", e.frequency].filter(Boolean).join(", "));
     parts.push(p.frequency, ...p.exit_criteria);
     for (const ph of p.phases) parts.push([ph.name, ph.weeks, ph.focus, ...ph.treatments, ...ph.progress_when].filter(Boolean).join(", "));
-    parts.push(p.patient_view.headline, p.patient_view.what_is_going_on, ...p.patient_view.what_we_are_doing, ...p.patient_view.what_you_do, ...p.patient_view.contact_us_if);
+    parts.push(p.patient_view.headline, p.patient_view.what_is_going_on, ...p.patient_view.what_we_are_doing, ...p.patient_view.what_you_do, ...p.patient_view.dos, ...p.patient_view.donts, ...p.patient_view.contact_us_if);
   }
   const patient = input.patient;
   if (patient) {

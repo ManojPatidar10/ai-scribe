@@ -417,6 +417,9 @@ const DOC_TYPES = [
   ["imaging_request", "Imaging request"],
   ["gp_letter", "Letter to the GP"],
   ["surgeon_letter", "Letter to the surgeon"],
+  ["progress_letter", "Progress update"],
+  ["work_capacity_letter", "Work capacity letter"],
+  ["insurer_report", "Report to an insurer"],
   ["custom", "Something else"],
 ];
 const docLabel = (type) => DOC_TYPES.find(([value]) => value === type)?.[1] || "Document";
@@ -511,6 +514,92 @@ function Documents({ patient, documents }) {
           <div><button type="button" class="btn quiet" onClick=${() => setWriting(true)}>Write a document</button></div>
         </div>`}
     <${WriteDocument} open=${writing} patient=${patient} onClose=${() => setWriting(false)} />
+  </section>`;
+}
+
+// ---------------------------------------------------------------- files
+
+const FILE_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
+const MAX_FILE_BYTES = 15 * 1024 * 1024;
+
+function fileSize(bytes) {
+  if (!(bytes > 0)) return "";
+  return bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + " KB" : (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+/** Referrals, imaging reports and forms kept with the record. */
+function Files({ patient, files, onFiles }) {
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [removing, setRemoving] = useState(null);
+  const picker = useRef(null);
+
+  async function add(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || busy) return;
+    if (!FILE_TYPES.includes(file.type)) return setFailure("Files must be PDF, Word (.docx), JPEG, PNG or WebP.");
+    if (file.size > MAX_FILE_BYTES) return setFailure("That file is larger than 15 MB.");
+    setBusy(true);
+    setFailure("");
+    try {
+      onFiles(await api.addFile(patient.id, file));
+      toast("File added");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+    return undefined;
+  }
+
+  async function remove() {
+    if (busy || !removing) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      await api.deleteFile(removing.id);
+      onFiles(files.filter((f) => f.id !== removing.id));
+      setRemoving(null);
+      toast("File deleted");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`<section class="sheet flush" aria-label="Files">
+    <div class="cl-flush-head">
+      <h2>Files</h2>
+      <button type="button" class="btn quiet" disabled=${busy} onClick=${() => picker.current?.click()}>${busy ? "Adding" : "Add a file"}</button>
+      <input ref=${picker} type="file" hidden accept=${FILE_TYPES.join(",")} onChange=${add} aria-label="Choose a file to add" />
+    </div>
+    ${failure ? html`<div class="og-pad"><${Notice} kind="bad">${failure}<//></div>` : null}
+    ${files.length
+      ? html`<ul class="og-log">
+          ${files.map(
+            (f) => html`<li key=${f.id}>
+              <span>
+                ${f.url ? html`<a class="og-tap" href=${f.url} target="_blank" rel="noopener noreferrer">${f.name}</a>` : f.name}
+                <br /><span class="small muted">${[fileSize(f.size_bytes), fmtDate(f.created_at)].filter(Boolean).join(", ")}</span>
+              </span>
+              <button type="button" class="btn plain" onClick=${() => setRemoving(f)}>Delete</button>
+            </li>`,
+          )}
+        </ul>`
+      : html`<p class="og-pad muted">No files yet. Add a referral, an imaging report or a form: PDF, Word or a photo, up to 15 MB.</p>`}
+    <${Confirm}
+      open=${Boolean(removing)}
+      title=${"Delete " + (removing?.name || "this file") + "?"}
+      confirmLabel=${busy ? "Deleting" : "Delete file"}
+      danger=${true}
+      busy=${busy}
+      onConfirm=${remove}
+      onCancel=${() => setRemoving(null)}
+    >
+      The file is removed from this record for good.
+    <//>
   </section>`;
 }
 
@@ -800,6 +889,28 @@ export default function Screen({ params, query = {} }) {
   const about = [age ? age + " years old" : "", sexLabel(patient.sex).toLowerCase()].filter(Boolean).join(", ");
   const base = "#/patients/" + encodeURIComponent(patient.id);
 
+  /** The whole record as one file: for a patient who asks for their record, or to move to other software. */
+  async function downloadRecord() {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      const record = await api.exportPatient(patient.id);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(record, null, 2)], { type: "application/json" }));
+      link.download = (patient.name || "patient").replace(/[^A-Za-z0-9 _-]+/g, "").trim().replace(/\s+/g, "-") + "-record.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      toast("Record downloaded");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function setArchived(archived) {
     setBusy(true);
     setFailure("");
@@ -855,6 +966,7 @@ export default function Screen({ params, query = {} }) {
             ${patient.archived
               ? html`<button type="button" class="btn quiet" disabled=${busy} onClick=${() => setArchived(false)}>Restore</button>`
               : html`<button type="button" class="btn quiet" onClick=${() => setDialog("archive")}>Archive</button>`}
+            <button type="button" class="btn quiet" disabled=${busy} onClick=${downloadRecord}>Download record</button>
             <button type="button" class="btn danger" onClick=${() => setDialog("delete")}>Delete patient</button>
           </div>
         </details>
@@ -875,6 +987,7 @@ export default function Screen({ params, query = {} }) {
       <div class="cl-patient-wide">
         <div class="cl-order-visits"><${Visits} patient=${patient} sessions=${sessions} /></div>
         <div class="cl-order-documents"><${Documents} patient=${patient} documents=${documents} /></div>
+        <div class="cl-order-documents"><${Files} patient=${patient} files=${data.files || []} onFiles=${(files) => setData((d) => ({ ...d, files }))} /></div>
       </div>
       <div class="cl-patient-narrow">
         <div class="cl-order-know"><${Know} patient=${patient} onSaved=${setPatient} /></div>

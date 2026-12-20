@@ -243,7 +243,7 @@ export default function Screen({ mode = "login", query }) {
       <p class="small cl-auth-switch">
         ${signup
           ? html`Already have an account? <a href="#/login">Sign in</a>`
-          : html`New to AI Scribe Physio? <a href="#/signup">Create an account</a>`}
+          : html`New to AI Scribe Physio? <a href="#/signup">Create an account</a><br />Forgotten your password? Ask your clinic owner for a link to set a new one.`}
       </p>
     </form>
 

@@ -29,7 +29,7 @@ import {
   MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, tinyWebm, today, toneWav, UUID_RE,
 } from "./lib.mjs";
 
-const AUTH_BUDGET = 16;
+const AUTH_BUDGET = 20;
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 let mock = null;
@@ -175,12 +175,12 @@ const SHAPES = {
   goal: { id: "string", text: "string", measure: "string", target_weeks: "number|null", status: "string" },
   phase: { id: "string", name: "string", weeks: "string", focus: "string", treatments: "array", progress_when: "array" },
   exercise: { id: "string", name: "string", sets: "number|null", reps: "string", hold_seconds: "number|null", frequency: "string", instructions: "array", cautions: "string", video_id: "string|null" },
-  patientView: { headline: "string", what_is_going_on: "string", what_we_are_doing: "array", what_you_do: "array", contact_us_if: "array" },
+  patientView: { headline: "string", what_is_going_on: "string", what_we_are_doing: "array", what_you_do: "array", dos: "array", donts: "array", contact_us_if: "array" },
   assistant: { questions: "array", gaps: "array", goals: "array", at_seq: "number" },
   document: { id: "uuid", type: "string", title: "string", body: "string", created_at: "string" },
   daySummary: { headline: "string", sessions: "array", outstanding: "array" },
   portal: { patient_first_name: "string", clinic_name: "string", practitioner_name: "string", plan: "object|null", exercises: "array", timeline: "array", progress: "array" },
-  portalPlan: { headline: "string", what_is_going_on: "string", what_we_are_doing: "array", what_you_do: "array", contact_us_if: "array", goals: "array", phases: "array", current_phase: "string" },
+  portalPlan: { headline: "string", what_is_going_on: "string", what_we_are_doing: "array", what_you_do: "array", dos: "array", donts: "array", contact_us_if: "array", goals: "array", phases: "array", current_phase: "string" },
   portalExercise: { id: "string", name: "string", sets: "number|null", reps: "string", hold_seconds: "number|null", frequency: "string", instructions: "array", cautions: "string", videos: "array" },
 };
 
@@ -773,7 +773,7 @@ test("plan: describe an exercise (not saved)", async () => {
 // ---------------------------------------------------------------- documents
 
 test("documents: each type, custom needs instructions, get, update, delete", async () => {
-  for (const type of ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter"]) {
+  for (const type of ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter", "progress_letter", "work_capacity_letter", "insurer_report"]) {
     const r = expectOk(await A.client.post(`/patients/${ids.patientA}/documents`, { type, session_id: ids.liveA }), `POST /patients/:id/documents drafts a ${type}`);
     expectShape(r.document, SHAPES.document, `${type} document`);
     assert.equal(r.document.type, type, "The document has the type asked for");
@@ -798,7 +798,7 @@ test("documents: each type, custom needs instructions, get, update, delete", asy
 
   const detail = expectOk(await A.client.patient(ids.patientA), "GET /patients/:id works");
   detail.documents.forEach((d) => expectShape(d, { id: "uuid", type: "string", title: "string", created_at: "string" }, "PatientDetail.documents[]"));
-  assert.equal(detail.documents.length, 5, "PatientDetail lists the patient's documents");
+  assert.equal(detail.documents.length, 8, "PatientDetail lists the patient's documents");
 
   expectOk(await A.client.del(`/documents/${ids.doc_imaging_request}`), "DELETE /documents/:id deletes it");
   expectNotFound(await A.client.get(`/documents/${ids.doc_imaging_request}`), "A deleted document answers 404");
@@ -1049,10 +1049,45 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   assert.equal(booked.practitioner.id, therapistId, "The visit is in the chosen therapist's diary");
   expectOk(await D.del(`/appointments/${booked.id}`), "The front desk can remove a visit");
 
+  // Files on a record, and the whole record as one document.
+  const pdf = new TextEncoder().encode("%PDF-1.4\n% a test file\n");
+  expectError(await A.client.post(`/patients/${ids.patientA}/files`, { name: "setup.exe", content_type: "application/x-msdownload", size_bytes: 10 }), 400, "bad_request", "Only PDF, Word and image files are accepted");
+  expectError(await D.post(`/patients/${ids.patientA}/files`, { name: "x.pdf", content_type: "application/pdf", size_bytes: 10 }), 403, "forbidden", "The front desk cannot add files to a record");
+  const slot = expectOk(await A.client.post(`/patients/${ids.patientA}/files`, { name: "MRI report.pdf", content_type: "application/pdf", size_bytes: pdf.length }), "An upload address is given for a file").file;
+  expectError(await A.client.post(`/files/${slot.id}/ready`), 400, null, "Confirming a file before it arrived answers 400");
+  const put = await rawFetch(slot.upload_url, { method: "PUT", headers: { "content-type": "application/pdf" }, body: pdf });
+  assert.ok(put.status >= 200 && put.status < 300, `A PUT of the file to its upload address must succeed; got ${put.status}`);
+  const listed = expectOk(await A.client.post(`/files/${slot.id}/ready`), "Confirming an uploaded file works").files.find((f) => f.id === slot.id);
+  assert.ok(listed && listed.name === "MRI report.pdf" && /^https:\/\//.test(listed.url), "The file is listed with its name and a link");
+  assert.equal((await rawFetch(listed.url)).status, 200, "The file's link downloads it");
+  assert.ok(expectOk(await A.client.patient(ids.patientA), "GET /patients/:id works").files.some((f) => f.id === slot.id), "PatientDetail lists the file");
+  expectError(await T.del(`/files/${slot.id}`), 404, "not_found", "Another therapist cannot reach the file");
+  const record = expectOk(await A.client.get(`/patients/${ids.patientA}/export`), "The owner can download a patient's whole record");
+  expectShape(record, { exported_at: "string", patient: "object", sessions: "array", documents: "array", files: "array", visits: "array" }, "exported record");
+  assert.ok(record.sessions.length >= 1 && record.sessions.every((x) => typeof x.transcript === "string"), "The record holds each session with its transcript");
+  assert.equal(record.patient.share_token, undefined, "The exported record does not carry the patient link");
+  expectError(await T.get(`/patients/${ids.patientA}/export`), 404, "not_found", "A therapist cannot export another therapist's patient");
+  expectOk(await A.client.del(`/files/${slot.id}`), "A file can be deleted");
+
   // Activity log.
   const log = expectOk(await A.client.get("/clinic/activity"), "The owner can read the activity log");
-  for (const action of ["invite.create", "patient.view", "visit.create"]) assert.ok(log.entries.some((e) => e.action === action), `The activity log records ${action}`);
+  for (const action of ["invite.create", "patient.view", "visit.create", "file.create", "patient.export"]) assert.ok(log.entries.some((e) => e.action === action), `The activity log records ${action}`);
   assert.ok(log.entries.every((e) => typeof e.at === "string" && "who" in e), "Each entry says when and who");
+
+  // Passwords: a one-hour link from the owner, and changing your own.
+  const fresh = `Pw-${randomTag(12)}`;
+  const newest = `Pw-${randomTag(12)}`;
+  expectError(await T.post(`/clinic/members/${A.practitioner.id}/reset`), 403, "forbidden", "Only the owner makes reset links");
+  expectError(await A.client.post(`/clinic/members/${A.practitioner.id}/reset`), 400, "bad_request", "An owner changes their own password in their profile");
+  const reset = expectOk(await A.client.post(`/clinic/members/${therapistId}/reset`), "The owner can make a reset link for a person");
+  expectError(await anon.post("/auth/reset", { token: "x".repeat(32), password: fresh }), 403, "bad_reset", "An unknown reset link is refused");
+  expectError(await anon.post("/auth/reset", { token: reset.token, password: "short" }), 400, "bad_request", "A short new password answers 400");
+  expectOk(await anon.post("/auth/reset", { token: reset.token, password: fresh }), "The link sets a new password");
+  expectError(await anon.post("/auth/reset", { token: reset.token, password: newest }), 403, "bad_reset", "A reset link works once");
+  const again = expectOk(await anon.post("/auth/login", { email, password: fresh }), "The new password signs in");
+  const T2 = createClient({ base: BASE, token: again.session.access_token, onResult: countAuth });
+  expectError(await T2.patch("/me/password", { current_password: "not-the-password", new_password: newest }), 403, "bad_password", "Changing a password needs the current one");
+  expectOk(await T2.patch("/me/password", { current_password: fresh, new_password: newest }), "A person can change their own password");
 
   // Hand-over, then access off.
   expectError(await A.client.patch(`/clinic/members/${A.practitioner.id}`, { suspended: true }), 409, "own_access", "An owner cannot turn off their own access");
@@ -1063,7 +1098,7 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   assert.equal(off.members.find((m) => m.id === therapistId).suspended, true, "The person is listed as off");
   // The sign-in service refuses a person whose access is off before this backend is asked, so the
   // answer is the same as for a wrong password and tells a stranger nothing about the account.
-  const refused = await anon.post("/auth/login", { email, password });
+  const refused = await anon.post("/auth/login", { email, password: newest });
   expectStatus(refused, [401, 403], "A person whose access is off cannot sign in");
   assert.ok(!refused.body?.session, "A refused sign-in must not answer a session");
 });

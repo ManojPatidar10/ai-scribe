@@ -451,6 +451,63 @@ export async function login(body: Row): Promise<{ session: SessionTokens; practi
   return { session: signedIn.session, practitioner: practitionerAnswer(practitioner) };
 }
 
+/** A new password that meets the length rules, or a 400. */
+function newPassword(v: unknown): string {
+  const password = typeof v === "string" ? v : "";
+  if (password.length < MIN_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of at least ${MIN_PASSWORD} characters.`);
+  if (password.length > MAX_PASSWORD) throw new HttpError(400, "bad_request", `Use a password of ${MAX_PASSWORD} characters or fewer.`);
+  return password;
+}
+
+async function storePassword(userId: string, password: string): Promise<void> {
+  const { error } = await db().auth.admin.updateUserById(userId, { password });
+  if (!error) return;
+  const status = Number((error as { status?: number }).status ?? 0);
+  const code = String((error as { code?: string }).code ?? "");
+  if (code === "weak_password" || code === "same_password" || status === 422) {
+    throw new HttpError(400, "bad_request", "Choose a different, stronger password: at least 10 characters, and not one that is easy to guess.");
+  }
+  console.error(`password update failed: status ${status} code ${code || "?"}`);
+  throw new HttpError(502, "upstream_error", "The password could not be changed. Try again in a moment.");
+}
+
+/** POST /auth/reset  { token, password }  Sets a new password with a link the clinic owner made. The link works once. */
+export async function resetPassword(body: Row): Promise<{ ok: true }> {
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  const stale = async () => {
+    await sleep(FAIL_DELAY_MS); // slows down guessing
+    return new HttpError(403, "bad_reset", "This link no longer works. Ask the clinic owner for a new one.");
+  };
+  if (!INVITE_TOKEN_RE.test(token)) throw await stale();
+  const { data: row, error } = await db().from("physio_resets").select("id,clinic_id,practitioner_id,used_at,expires_at").eq("token_hash", await hashToken(token)).maybeSingle();
+  if (error) throw dbFail("reset lookup", error);
+  if (!row || row.used_at || !(Date.parse(row.expires_at) > Date.now())) throw await stale();
+  const password = newPassword(body.password);
+  // Claimed before the password changes, so two requests with one link cannot both succeed.
+  const { data: claimed, error: claimError } = await db().from("physio_resets").update({ used_at: new Date().toISOString() }).eq("id", row.id).is("used_at", null).select("id");
+  if (claimError) throw dbFail("reset claim", claimError);
+  if (!claimed?.length) throw await stale();
+  await storePassword(row.practitioner_id, password);
+  await audit({ clinic_id: row.clinic_id, practitioner_id: row.practitioner_id, action: "password.reset", entity: "practitioner", entity_id: row.practitioner_id });
+  return { ok: true };
+}
+
+/** PATCH /me/password  { current_password, new_password }  A signed-in person changes their own password. */
+export async function changePassword(p: Practitioner, body: Row): Promise<{ ok: true }> {
+  const current = typeof body.current_password === "string" ? body.current_password : "";
+  const password = newPassword(body.new_password);
+  const check = current && current.length <= 200 ? await passwordSignIn(p.email, current) : { ok: false as const, status: 400 };
+  if (!check.ok) {
+    const unavailable = authServiceError(check.status);
+    if (unavailable) throw unavailable;
+    await sleep(FAIL_DELAY_MS);
+    throw new HttpError(403, "bad_password", "Your current password is not correct.");
+  }
+  await storePassword(p.id, password);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "password.change", entity: "practitioner", entity_id: p.id });
+  return { ok: true };
+}
+
 /** POST /auth/refresh */
 export async function refresh(body: Row): Promise<{ session: SessionTokens }> {
   const token = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";

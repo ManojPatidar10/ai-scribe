@@ -98,7 +98,7 @@ export function seesPatient(viewer: Viewer, therapistId: string | null | undefin
 export function frontDeskMay(method: string, route: string[]): boolean {
   const [a] = route;
   const n = route.length;
-  if (a === "me" && n === 1) return true;
+  if (a === "me" && n <= 2) return true; // their own name and password
   if (a === "clinic" && n === 1 && method === "GET") return true;
   if (a === "today" && n === 1 && method === "GET") return true;
   if (a === "appointments" && n <= 2) return true;
@@ -113,6 +113,8 @@ export const FRONT_DESK_PATIENT_FIELDS: readonly string[] = ["name", "dob", "sex
 // ---------------------------------------------------------------- invites
 
 export const INVITE_DAYS = 7;
+/** A password reset link from the owner works for this long. */
+export const RESET_MINUTES = 60;
 export const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
 /** SHA-256 of a link token, as hex. Only this is stored, never the token. */

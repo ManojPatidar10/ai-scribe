@@ -3,6 +3,7 @@
 // Route #/patients/:id/plan. Shapes: docs/physio/SPEC.md (Plan, PatientDetail).
 import { html, useEffect, useMemo, useRef, useState } from "/vendor/preact-htm.js";
 import { api, auth, MAX_VIDEO_BYTES, VIDEO_TYPES } from "/physio/js/api.js";
+import { EXERCISE_LIBRARY } from "/physio/js/exercise-library.js";
 import { ageFrom, Arc, AutoText, Busy, Confirm, Dialog, errorMessage, Field, fmtDate, fmtDay, fmtTime, Marked, navigate, Notice, toast, today, useAsync } from "/physio/js/ui.js";
 
 // ---------------------------------------------------------------- shapes and small helpers
@@ -75,6 +76,8 @@ function tidy(raw) {
       what_is_going_on: str(view.what_is_going_on),
       what_we_are_doing: list(view.what_we_are_doing),
       what_you_do: list(view.what_you_do),
+      dos: list(view.dos),
+      donts: list(view.donts),
       contact_us_if: list(view.contact_us_if),
     },
     needs_review: list(p.needs_review),
@@ -114,6 +117,8 @@ function forSave(plan) {
   view.what_is_going_on = text(view.what_is_going_on);
   view.what_we_are_doing = lines(view.what_we_are_doing);
   view.what_you_do = lines(view.what_you_do);
+  view.dos = lines(view.dos);
+  view.donts = lines(view.donts);
   view.contact_us_if = lines(view.contact_us_if);
   p.needs_review = lines(p.needs_review);
   return p;
@@ -652,6 +657,17 @@ function AddExercise({ busy, error, onWrite, onBlank }) {
           onKeyDown=${(e) => e.key === "Enter" && clean && !busy && write()}
         />`}
     <//>
+    <${Field} label="Or pick a common exercise" hint="Names only. Check the instructions, and film your own video if the patient needs one.">
+      ${(fid) =>
+        html`<select id=${fid} class="select" value="" disabled=${Boolean(busy)} onChange=${(e) => e.target.value && setName(e.target.value)}>
+          <option value="">Choose from the list</option>
+          ${EXERCISE_LIBRARY.map(
+            (group) => html`<optgroup key=${group.region} label=${group.region}>
+              ${group.names.map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+            </optgroup>`,
+          )}
+        </select>`}
+    <//>
     ${busy
       ? html`<${Busy}>Writing the instructions for ${busy}<//>`
       : html`<div class="cluster">
@@ -722,6 +738,8 @@ function PatientPreview({ plan, edit, patient }) {
           />
           <${Lines} title="What we are doing" label="Point" add="Add a point" items=${view.what_we_are_doing} onChange=${(v) => set((x) => (x.what_we_are_doing = v))} />
           <${Lines} title="What you do" label="Point" add="Add a point" items=${view.what_you_do} onChange=${(v) => set((x) => (x.what_you_do = v))} />
+          <${Lines} title="Do" label="Advice" add="Add something to do" items=${view.dos} onChange=${(v) => set((x) => (x.dos = v))} />
+          <${Lines} title="Don't" label="Advice" add="Add something to avoid" items=${view.donts} onChange=${(v) => set((x) => (x.donts = v))} />
         </div>
         <div class="pl-pv-sheet pl-pv-contact">
           <${Lines} title="Contact us if" label="Reason" add="Add a reason" items=${view.contact_us_if} onChange=${(v) => set((x) => (x.contact_us_if = v))} />
@@ -792,7 +810,7 @@ function Status({ id, plan, patient, pub, dirty, newer, busy, error, hasNotes, o
       ${error ? html`<${Notice} kind="bad">${error}<//>` : null}
       <hr class="rule" />
       <div class="pl-status-actions">
-        <button type="button" class="btn quiet wide" disabled=${working} onClick=${onPrint}>Print</button>
+        <button type="button" class="btn quiet wide" disabled=${working} onClick=${onPrint}>Print or save as PDF</button>
         <button type="button" class="btn quiet wide" disabled=${working || !hasNotes} onClick=${onRewrite}>Rewrite from the notes</button>
       </div>
       ${!hasNotes ? html`<p class="tiny muted">Rewriting needs at least one visit with a note.</p>` : null}
@@ -837,6 +855,12 @@ function PrintSheet({ layout, plan, patient, pub }) {
                 </div>
               </div>`,
             )}
+          </section>`
+        : null}
+      ${(view.dos || []).length || (view.donts || []).length
+        ? html`<section class="pl-pr-advice">
+            ${(view.dos || []).length ? html`<div><h2>Do</h2><${Bullets} items=${view.dos} /></div>` : null}
+            ${(view.donts || []).length ? html`<div><h2>Don't</h2><${Bullets} items=${view.donts} /></div>` : null}
           </section>`
         : null}
       <section class="pl-pr-contact">
@@ -920,6 +944,8 @@ function PrintSheet({ layout, plan, patient, pub }) {
         <div><h4>What we are doing</h4><${Bullets} items=${view.what_we_are_doing} empty="Nothing written" /></div>
         <div><h4>What you do</h4><${Bullets} items=${view.what_you_do} empty="Nothing written" /></div>
       </div>
+      ${(view.dos || []).length ? html`<h4>Do</h4><${Bullets} items=${view.dos} />` : null}
+      ${(view.donts || []).length ? html`<h4>Don't</h4><${Bullets} items=${view.donts} />` : null}
       <h4>Contact us if</h4>
       <${Bullets} items=${view.contact_us_if} empty="Nothing written" />
     </section>

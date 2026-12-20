@@ -495,6 +495,21 @@ function People({ members, me, onChanged }) {
   const [busy, setBusy] = useState("");
   const [failure, setFailure] = useState("");
   const [handing, setHanding] = useState(null);
+  const [reset, setReset] = useState(null);
+
+  async function makeReset(member) {
+    if (busy) return;
+    setBusy(member.id);
+    setFailure("");
+    try {
+      const { token } = await api.resetLink(member.id);
+      setReset({ name: member.name || member.email, link: location.origin + "/physio/#/reset?token=" + encodeURIComponent(token) });
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy("");
+    }
+  }
 
   async function change(member, changes, done) {
     if (busy) return;
@@ -558,6 +573,7 @@ function People({ members, me, onChanged }) {
                   : m.suspended
                     ? html`<button type="button" class="btn quiet" disabled=${busy === m.id} onClick=${() => change(m, { suspended: false }, "Access turned on")}>Turn on</button>`
                     : html`<button type="button" class="btn quiet" disabled=${busy === m.id} onClick=${() => change(m, { suspended: true }, "Access turned off")}>Turn off</button>`}
+                ${self ? null : html`<br /><button type="button" class="btn plain" disabled=${busy === m.id} onClick=${() => makeReset(m)}>Reset password</button>`}
               </td>
             </tr>`;
           })}
@@ -567,6 +583,18 @@ function People({ members, me, onChanged }) {
     <p class="cl-flush-foot small muted">
       Turning a person's access off signs them out within a minute. Their patients and notes stay with the clinic; hand the patients to another therapist.
     </p>
+    <${Dialog}
+      open=${Boolean(reset)}
+      title=${"New password for " + (reset?.name || "")}
+      onClose=${() => setReset(null)}
+      actions=${html`<button type="button" class="btn quiet" onClick=${() => setReset(null)}>Done</button>`}
+    >
+      <p>Send this link to them yourself. It works once, for one hour, and lets them choose a new password.</p>
+      <p class="og-link">${reset?.link}</p>
+      <div>
+        <button type="button" class="btn" onClick=${async () => toast((await copyText(reset.link)) ? "Link copied" : "Could not copy. Select the link and copy it.")}>Copy link</button>
+      </div>
+    <//>
     <${HandOver}
       from=${handing}
       members=${members}
@@ -775,6 +803,48 @@ function Activity() {
   </section>`;
 }
 
+function ChangePassword() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+
+  async function save(e) {
+    e.preventDefault();
+    if (busy) return;
+    if (!current) return setFailure("Enter your current password.");
+    if (next.length < 10) return setFailure("Use at least 10 characters for the new password.");
+    setBusy(true);
+    setFailure("");
+    try {
+      await api.changePassword(current, next);
+      setCurrent("");
+      setNext("");
+      toast("Password changed");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+    return undefined;
+  }
+
+  return html`<section class="sheet" aria-label="Change password">
+    <form class="stack" onSubmit=${save} novalidate>
+      <div class="sheet-head cl-head-flat"><h2>Change password</h2></div>
+      <${Field} label="Current password">
+        ${(id) => html`<input id=${id} class="input" type="password" autocomplete="current-password" value=${current} onInput=${(e) => setCurrent(e.target.value)} />`}
+      <//>
+      <${Field} label="New password" hint="At least 10 characters.">
+        ${(id) => html`<input id=${id} class="input" type="password" autocomplete="new-password" value=${next} onInput=${(e) => setNext(e.target.value)} />`}
+      <//>
+      ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+      <div><button type="submit" class="btn quiet" disabled=${busy}>${busy ? "Changing" : "Change password"}</button></div>
+      <p class="small muted">Forgotten it? The clinic owner can make you a link to set a new one.</p>
+    </form>
+  </section>`;
+}
+
 export default function Screen() {
   const { data, error, loading, reload, setData } = useAsync(() => api.clinic(), []);
   const [renaming, setRenaming] = useState(false);
@@ -841,6 +911,7 @@ export default function Screen() {
             if (saved?.id) setData((d) => ({ ...d, members: (d.members || []).map((m) => (m.id === saved.id ? { ...m, name: saved.name } : m)) }));
           }}
         />
+        <${ChangePassword} />
       </div>
     </div>
 

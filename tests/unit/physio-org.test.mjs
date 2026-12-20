@@ -54,7 +54,7 @@ test("seesPatient: the front desk never opens a clinical record, whatever the se
 
 test("frontDeskMay: the schedule and contact details, nothing clinical", () => {
   const yes = [
-    ["GET", ["me"]], ["PATCH", ["me"]], ["GET", ["clinic"]], ["GET", ["today"]],
+    ["GET", ["me"]], ["PATCH", ["me"]], ["PATCH", ["me", "password"]], ["GET", ["clinic"]], ["GET", ["today"]],
     ["GET", ["appointments"]], ["POST", ["appointments"]], ["PATCH", ["appointments", A]], ["DELETE", ["appointments", A]],
     ["GET", ["patients"]], ["POST", ["patients"]], ["PATCH", ["patients", A]],
   ];

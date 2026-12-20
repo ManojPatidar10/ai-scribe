@@ -153,8 +153,42 @@ async function addUsage(practitionerId: string, audioSeconds: number, generation
   return { audio_seconds: Number(row.audio_seconds ?? 0), generations: Number(row.generations ?? 0) };
 }
 
+// A ceiling for the whole app in one day: a brake on runaway cost, not a plan limit.
+// Change it with PHYSIO_APP_DAILY_AUDIO_HOURS and PHYSIO_APP_DAILY_GENERATIONS.
+const APP_DAILY_AUDIO_HOURS = 1000;
+const APP_DAILY_GENERATIONS = 50_000;
+
+function appLimit(name: string, fallback: number): number {
+  const n = Number(Deno.env.get(name));
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+let appTotals: { at: number; day: string; audio: number; generations: number } | null = null;
+
+/** Throws 429 `daily_limit` when the whole app has used its day. Read at most once a minute; a failed read never blocks work. */
+async function checkAppCap(): Promise<void> {
+  const day = utcDay();
+  if (!appTotals || appTotals.day !== day || Date.now() - appTotals.at > 60_000) {
+    const { data, error } = await db().rpc("physio_usage_day", { p_day: day });
+    if (error) {
+      console.error(`physio_usage_day failed: ${error.code ?? "?"}`);
+      return;
+    }
+    const row: Row = (Array.isArray(data) ? data[0] : data) ?? {};
+    appTotals = { at: Date.now(), day, audio: Number(row.audio_seconds ?? 0), generations: Number(row.generations ?? 0) };
+  }
+  const over =
+    appTotals.audio >= appLimit("PHYSIO_APP_DAILY_AUDIO_HOURS", APP_DAILY_AUDIO_HOURS) * 3600 ||
+    appTotals.generations >= appLimit("PHYSIO_APP_DAILY_GENERATIONS", APP_DAILY_GENERATIONS);
+  if (over) {
+    console.error("app daily ceiling reached");
+    throw new HttpError(429, "daily_limit", "The service has reached its limit for today. It resets at midnight UTC. Tell the clinic owner.");
+  }
+}
+
 /** Call before sending audio to the speech service. Throws 429 `daily_limit` at the cap. */
 export async function checkAudioCap(practitionerId: string): Promise<void> {
+  await checkAppCap();
   const { data, error } = await db()
     .from("physio_usage")
     .select("audio_seconds")
@@ -181,6 +215,7 @@ export async function addAudioUsage(practitionerId: string, seconds: number): Pr
  * arrive together cannot slip past the cap.
  */
 export async function countGeneration(practitionerId: string): Promise<void> {
+  await checkAppCap();
   const totals = await addUsage(practitionerId, 0, 1);
   if (totals.generations > DAILY_GENERATIONS) throw dailyLimit("drafting (400 a day)");
 }

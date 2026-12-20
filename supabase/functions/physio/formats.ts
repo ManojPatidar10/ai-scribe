@@ -1,4 +1,5 @@
-// Note formats for the physio app: the four built-in formats and the validation of a
+// Note formats for the physio app: the built-in formats (four general, three for special
+// areas of practice) and the validation of a
 // clinic's own formats. Pure: no network, no database, no Deno APIs.
 //
 // A format is an ordered list of sections. Each section has a `key` (stable, used to
@@ -211,6 +212,171 @@ export const BUILTIN_FORMATS: NoteFormat[] = [
         heading: "Recommendations and follow-up",
         guidance:
           "When to come back or seek review, referral on, advice on return to work or sport, and any letter to the GP or referrer the practitioner mentioned.",
+      },
+    ],
+  },
+  {
+    id: "pelvic",
+    name: "Pelvic health assessment",
+    builtin: true,
+    sections: [
+      {
+        key: "presenting_concern",
+        heading: "Presenting concern",
+        guidance:
+          "The main concern in the patient's words, when it began, what brought it on (pregnancy, birth, surgery, menopause, other), how it affects daily life, and what the patient hopes to achieve.",
+      },
+      {
+        key: "bladder",
+        heading: "Bladder",
+        guidance:
+          "Bladder symptoms as reported: leakage and what triggers it, urgency, frequency by day and night, pad use, fluid intake, emptying, pain or infections. Only what was said.",
+      },
+      {
+        key: "bowel",
+        heading: "Bowel",
+        guidance:
+          "Bowel symptoms as reported: frequency, stool type if stated, straining, urgency, leakage of stool or wind, incomplete emptying, pain.",
+      },
+      {
+        key: "pelvic_symptoms",
+        heading: "Prolapse, pain and sexual function",
+        guidance:
+          "Heaviness, bulge or dragging; pelvic, abdominal or back pain (site, x/10, triggers); pain with intercourse or other sexual concerns, as the patient chose to report them.",
+      },
+      {
+        key: "history",
+        heading: "Obstetric, gynaecological and medical history",
+        guidance:
+          "Pregnancies and births (mode, tears, instruments, birth weights), surgery, menopause status, relevant medical conditions and medicines with doses as stated, exercise and occupation.",
+      },
+      {
+        key: "objective",
+        heading: "Examination",
+        guidance:
+          "Findings as the practitioner stated them: posture, abdominal wall and separation (cm), breathing pattern, pelvic floor findings (strength grade, endurance, coordination, tone, tenderness, descent). Record that consent was given for any internal examination if it was said.",
+      },
+      {
+        key: "assessment",
+        heading: "Assessment",
+        guidance:
+          "The practitioner's impression as they said it. A diagnosis only if the practitioner said it, in their words. Leave empty if no impression was given.",
+      },
+      {
+        key: "treatment",
+        heading: "Treatment and education",
+        guidance:
+          "What was done and taught today: pelvic floor training (cue, holds, repetitions), bladder or bowel advice, positions, devices, pacing and load advice, and how the patient responded.",
+      },
+      {
+        key: "plan",
+        heading: "Plan",
+        guidance:
+          "The home programme (exercise, holds, repetitions, frequency as stated), advice to follow, diary or chart to keep, referral or letter needed, and when the patient is to return.",
+      },
+    ],
+  },
+  {
+    id: "hand",
+    name: "Hand therapy assessment",
+    builtin: true,
+    sections: [
+      {
+        key: "history",
+        heading: "History",
+        guidance:
+          "Injury or operation and its date, mechanism, surgeon and protocol if stated, hand dominance, occupation and hobbies, treatment so far, and what the patient needs the hand for.",
+      },
+      {
+        key: "symptoms",
+        heading: "Pain and sensation",
+        guidance:
+          "Pain (site, x/10, at rest and with use), night pain, numbness or pins and needles and where, cold intolerance, stiffness, as the patient reported them.",
+      },
+      {
+        key: "wound",
+        heading: "Wound, scar and swelling",
+        guidance:
+          "Wound or scar state, sutures or wires, signs of infection, scar mobility and sensitivity, swelling with measurements (circumference in cm or volume) as stated.",
+      },
+      {
+        key: "objective",
+        heading: "Movement and strength",
+        guidance:
+          "Range of motion for each joint measured, in degrees, active and passive, with the side; composite fist or distance to palm (cm); grip and pinch strength (kg) both sides; tendon glide and special tests, as stated.",
+      },
+      {
+        key: "function",
+        heading: "Function",
+        guidance:
+          "What the patient can and cannot do with the hand: self-care, work tasks, driving, writing, lifting; any outcome measure and its score as stated.",
+      },
+      {
+        key: "assessment",
+        heading: "Assessment",
+        guidance:
+          "The practitioner's impression as they said it. A diagnosis only if the practitioner said it, in their words. Leave empty if no impression was given.",
+      },
+      {
+        key: "treatment",
+        heading: "Treatment and splinting",
+        guidance:
+          "What was done today: splint or orthosis made or adjusted (type, position, wearing schedule), wound or scar care, oedema management, exercises performed, education, and the response.",
+      },
+      {
+        key: "plan",
+        heading: "Plan",
+        guidance:
+          "The home programme (exercise, repetitions, frequency as stated), splint wear, precautions and load limits, what to progress next, letters needed and when the patient is to return.",
+      },
+    ],
+  },
+  {
+    id: "respiratory",
+    name: "Respiratory assessment",
+    builtin: true,
+    sections: [
+      {
+        key: "subjective",
+        heading: "Subjective",
+        guidance:
+          "Breathlessness (at rest, on exertion, any scale score stated), cough, sputum (amount, colour), wheeze, chest pain, sleep, exercise tolerance, recent infections or admissions, inhalers and oxygen used, smoking history, as reported.",
+      },
+      {
+        key: "observations",
+        heading: "Observations",
+        guidance:
+          "Values as the practitioner stated them: oxygen saturation (%), respiratory rate, heart rate, blood pressure, temperature, oxygen flow or device, work of breathing, breathing pattern, colour, posture.",
+      },
+      {
+        key: "chest",
+        heading: "Chest examination",
+        guidance:
+          "Auscultation findings by zone and side, chest expansion, percussion note, cough strength and effectiveness, sputum seen, as stated. Imaging or test results only if the practitioner read them out.",
+      },
+      {
+        key: "exercise_tolerance",
+        heading: "Exercise tolerance",
+        guidance:
+          "Any walk or sit-to-stand test with distance or count, time, saturation and heart rate before and after, rests taken and breathlessness or exertion scores, exactly as stated.",
+      },
+      {
+        key: "assessment",
+        heading: "Assessment",
+        guidance:
+          "The practitioner's impression as they said it. A diagnosis only if the practitioner said it, in their words. Leave empty if no impression was given.",
+      },
+      {
+        key: "treatment",
+        heading: "Treatment",
+        guidance:
+          "What was done today: airway clearance technique and device, positioning, breathing exercises, mobilisation or exercise performed (distance, sets, time), oxygen used, education, and the response with any re-measured values.",
+      },
+      {
+        key: "plan",
+        heading: "Plan",
+        guidance:
+          "The home programme (airway clearance, breathing and exercise with frequency as stated), action plan advice, equipment, referral or letter needed, and when the patient is to return.",
       },
     ],
   },

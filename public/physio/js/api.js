@@ -237,6 +237,20 @@ export const api = {
   },
   deleteVideo: (videoId) => call("DELETE", "/videos/" + id(videoId)),
 
+  // Files on a patient's record: ask for an upload address, send the file, then confirm.
+  async addFile(patientId, file) {
+    const made = await call("POST", "/patients/" + id(patientId) + "/files", { body: { name: file.name, content_type: file.type, size_bytes: file.size } });
+    await putFile(made.file.upload_url, file, "file");
+    return call("POST", "/files/" + id(made.file.id) + "/ready").then((d) => d.files);
+  },
+  deleteFile: (fileId) => call("DELETE", "/files/" + id(fileId)),
+  exportPatient: (patientId) => call("GET", "/patients/" + id(patientId) + "/export"),
+
+  // Passwords
+  resetLink: (memberId) => call("POST", "/clinic/members/" + id(memberId) + "/reset"),
+  resetPassword: (token, password) => send("POST", "/auth/reset", { body: { token, password }, open: true }),
+  changePassword: (current_password, new_password) => call("PATCH", "/me/password", { body: { current_password, new_password } }),
+
   daySummary: (date) => call("POST", "/day-summary", { body: { date } }),
 
   // Organisation (owner): people, invites, settings, activity log
@@ -273,14 +287,14 @@ export const api = {
 export const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
 export const VIDEO_TYPES = ["video/mp4", "video/quicktime", "video/webm"];
 
-async function putFile(url, file) {
+async function putFile(url, file, what = "video") {
   let res;
   try {
     res = await fetch(url, { method: "PUT", headers: { "content-type": file.type }, body: file });
   } catch (_) {
-    throw new ApiError(0, "offline", "The video did not upload. Check the internet connection and try again.");
+    throw new ApiError(0, "offline", "The " + what + " did not upload. Check the internet connection and try again.");
   }
-  if (!res.ok) throw new ApiError(res.status, "upload_failed", "The video did not upload (" + res.status + "). Try again.");
+  if (!res.ok) throw new ApiError(res.status, "upload_failed", "The " + what + " did not upload (" + res.status + "). Try again.");
 }
 
 /** The link a patient opens. */

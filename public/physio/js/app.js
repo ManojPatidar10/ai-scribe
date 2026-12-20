@@ -9,6 +9,7 @@ const screen = (name) => () => import("/physio/js/screens/" + name + ".js");
 const ROUTES = [
   { re: /^\/login$/, load: screen("auth"), open: true, props: { mode: "login" } },
   { re: /^\/signup$/, load: screen("auth"), open: true, props: { mode: "signup" } },
+  { re: /^\/reset$/, load: screen("reset"), open: true },
   { re: /^\/$/, load: screen("home"), nav: "today" },
   { re: /^\/clinic$/, load: screen("clinic"), nav: "clinic" },
   { re: /^\/schedule$/, load: screen("schedule"), nav: "schedule" },

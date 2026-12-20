@@ -43,7 +43,7 @@ const MAX_CLINIC_FORMATS = 50;
 const MAX_DOCUMENT_CHARS = 40_000;
 const KEEP_VIDEO_BYTES = 8 * 1024 * 1024; // larger uploads are counted but not held in memory
 const VIDEO_EXTENSIONS = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" };
-const DOCUMENT_TYPES = ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter", "custom"];
+const DOCUMENT_TYPES = ["referral_letter", "imaging_request", "surgeon_letter", "gp_letter", "progress_letter", "work_capacity_letter", "insurer_report", "custom"];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -283,7 +283,7 @@ const standin = {
         id, name: line(x.name, 120), sets: wholeOrNull(x.sets), reps: line(x.reps, 40), hold_seconds: wholeOrNull(x.hold_seconds), frequency: line(x.frequency, 120),
         instructions: lines(x.instructions, 12, 400), cautions: line(x.cautions, 400), video_id: typeof x.video_id === "string" && x.video_id ? x.video_id : null,
       }), reserved(previous?.exercises)),
-      patient_view: { headline: line(view.headline, 240), what_is_going_on: line(view.what_is_going_on, 1200), what_we_are_doing: lines(view.what_we_are_doing, 12, 400), what_you_do: lines(view.what_you_do, 12, 400), contact_us_if: lines(view.contact_us_if, 12, 400) },
+      patient_view: { headline: line(view.headline, 240), what_is_going_on: line(view.what_is_going_on, 1200), what_we_are_doing: lines(view.what_we_are_doing, 12, 400), what_you_do: lines(view.what_you_do, 12, 400), dos: lines(view.dos, 12, 400), donts: lines(view.donts, 12, 400), contact_us_if: lines(view.contact_us_if, 12, 400) },
       needs_review: lines(p.needs_review, 30, 400),
     };
   },
@@ -303,7 +303,7 @@ const standin = {
   }),
   fakeExercise: ({ name }) => ({ id: "e1", name, sets: 3, reps: "10", hold_seconds: null, frequency: "Twice a day", instructions: ["Move slowly and with control through the movement.", "Return slowly to the start, then repeat."], cautions: "Stop if you feel sharp pain or pins and needles.", video_id: null }),
   fakeDocument: ({ type, instructions, patient, practitioner_name, clinic_name, date }) => ({
-    title: { referral_letter: "Referral letter", imaging_request: "Imaging request", surgeon_letter: "Letter to surgeon", gp_letter: "Letter to GP" }[type] ?? "Letter",
+    title: { referral_letter: "Referral letter", imaging_request: "Imaging request", surgeon_letter: "Letter to surgeon", gp_letter: "Letter to GP", progress_letter: "Progress update", work_capacity_letter: "Work capacity letter", insurer_report: "Report to insurer" }[type] ?? "Letter",
     body: [date, "Dear colleague,", `Re: ${patient.name}`, `I am writing about ${patient.name}, who is attending ${clinic_name} for physiotherapy.`, instructions ? `As requested: ${instructions}` : "", `Yours sincerely,\n${practitioner_name}\nPhysiotherapist\n${clinic_name}`].filter(Boolean).join("\n\n"),
   }),
   fakeAssist: () => ({ questions: ["Any pins and needles or numbness?", "Does the knee give way or lock?"], gaps: ["Plan not covered yet"], goals: [] }),
@@ -1331,7 +1331,7 @@ export async function startMock(options = {}) {
     const view = isObject(plan.patient_view) ? plan.patient_view : {};
     answer.plan = {
       headline: str(view.headline), what_is_going_on: str(view.what_is_going_on), what_we_are_doing: strList(view.what_we_are_doing),
-      what_you_do: strList(view.what_you_do), contact_us_if: strList(view.contact_us_if),
+      what_you_do: strList(view.what_you_do), dos: strList(view.dos), donts: strList(view.donts), contact_us_if: strList(view.contact_us_if),
       goals: objects(plan.goals).filter((g) => str(g.text).trim()).map((g) => ({ text: str(g.text), status: str(g.status) || "active" })),
       phases: objects(plan.phases).map((ph) => ({ id: str(ph.id), name: str(ph.name), weeks: str(ph.weeks) })),
       current_phase: str(plan.current_phase),

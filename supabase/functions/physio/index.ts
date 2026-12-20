@@ -58,6 +58,8 @@ import {
   randomToken,
   refresh,
   requireAdmin,
+  changePassword,
+  resetPassword,
   requireOwner,
   requirePractitioner,
   signup,
@@ -70,6 +72,7 @@ import {
   hashToken,
   INVITE_DAYS,
   isRole,
+  RESET_MINUTES,
   overlaps,
   seesPatient,
   settingsChange,
@@ -91,7 +94,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.1.0";
+const VERSION = "physio-1.2.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -871,10 +874,13 @@ async function deletePatient(p: Practitioner, id: string) {
   const existing = await loadPatient(p, id);
   const { data: videos, error: videoError } = await db().from("physio_videos").select("storage_path").eq("clinic_id", p.clinic_id).eq("patient_id", existing.id);
   if (videoError) throw dbFail("patient videos read", videoError);
-  // Sessions, segments, plan, documents, video rows and progress go with the patient (cascade).
+  const { data: files, error: fileError } = await db().from("physio_files").select("storage_path").eq("clinic_id", p.clinic_id).eq("patient_id", existing.id);
+  if (fileError) throw dbFail("patient files read", fileError);
+  // Sessions, segments, plan, documents, video and file rows and progress go with the patient (cascade).
   const { error } = await db().from("physio_patients").delete().eq("id", existing.id).eq("clinic_id", p.clinic_id);
   if (error) throw dbFail("patient delete", error);
   await removeStoredVideos((videos ?? []).map((v) => v.storage_path));
+  await removeStoredFiles((files ?? []).map((f) => f.storage_path));
   await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "patient.delete", entity: "patient", entity_id: existing.id, meta: { videos: videos?.length ?? 0 } });
   return { ok: true };
 }
@@ -898,9 +904,11 @@ async function patientDetail(p: Practitioner, id: string) {
   if (videos.error) throw dbFail("patient videos read", videos.error);
   if (progress.error) throw dbFail("patient progress read", progress.error);
   const urls = await signedVideoUrls(videos.data ?? []);
+  const files = await patientFiles(clinicId, patient.id);
   await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.view", entity: "patient", entity_id: patient.id });
   return {
     patient: patientShape(patient),
+    files,
     sessions: (sessions.data ?? []).map((s: Row) => summaryShape(s, patient.name)),
     ...planAnswer(planRow),
     documents: (documents.data ?? []).map((d) => ({ id: d.id, type: d.type, title: d.title ?? "", created_at: d.created_at })),
@@ -1066,6 +1074,7 @@ async function patchSession(req: Request, p: Practitioner, id: string) {
     patch.duration_seconds = Math.round(seconds * 10) / 10;
   }
   const updated = Object.keys(patch).length ? await updateSession(p.clinic_id, s.id, patch) : s;
+  if (patch.note !== undefined) await logNoteEdit(p, s.id, s.patient_id);
   return { session: await sessionAnswer(p.clinic_id, updated) };
 }
 
@@ -1348,7 +1357,7 @@ async function createDocument(req: Request, p: Practitioner, id: string) {
   const patient = await loadPatient(p, id);
   const body = await readJson(req);
   const type = body.type;
-  if (!isDocumentType(type)) throw bad("type must be one of: referral_letter, imaging_request, surgeon_letter, gp_letter, custom.");
+  if (!isDocumentType(type)) throw bad("type must be one of: referral_letter, imaging_request, surgeon_letter, gp_letter, progress_letter, work_capacity_letter, insurer_report, custom.");
   const instructions = optText(body, "instructions", 2000, "The instructions", true) ?? "";
   if (type === "custom" && !instructions) throw bad("Say what the document should be. A custom document needs instructions.");
 
@@ -1529,6 +1538,222 @@ async function daySummary(req: Request, p: Practitioner) {
     .upsert({ practitioner_id: p.id, day: date, summary: out.value, created_at: new Date().toISOString() }, { onConflict: "practitioner_id,day" });
   if (saveError) console.error(`day summary save failed: ${saveError.code ?? "?"}`);
   return { date, summary: out.value, sessions_count: rows.length };
+}
+
+// ---------------------------------------------------------------- files on a patient's record
+
+const FILE_BUCKET = "physio-files";
+const MAX_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_FILES_PER_PATIENT = 30;
+const FILE_EXTENSIONS: Record<string, string> = {
+  "application/pdf": "pdf",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+};
+
+const fileStore = () => db().storage.from(FILE_BUCKET);
+const loadFile = (who: Who, id: string) => loadOne("physio_files", "file", who, id);
+
+/** Download links (1 hour) for file rows that have arrived. */
+async function signedFileUrls(rows: Row[]): Promise<Map<string, string>> {
+  const urls = new Map<string, string>();
+  if (!rows.length) return urls;
+  const { data, error } = await fileStore().createSignedUrls(rows.map((r) => r.storage_path), SIGNED_URL_SECONDS);
+  if (error) {
+    console.error("file links failed: storage error");
+    return urls; // the list still shows; the links are missing until the next load
+  }
+  (data ?? []).forEach((entry, i) => {
+    if (entry?.signedUrl) urls.set(rows[i].id as string, entry.signedUrl);
+  });
+  return urls;
+}
+
+async function removeStoredFiles(paths: string[]): Promise<void> {
+  for (let i = 0; i < paths.length; i += 100) {
+    const { error } = await fileStore().remove(paths.slice(i, i + 100));
+    if (error) console.error("file removal failed: storage error");
+  }
+}
+
+/** The files of one patient that have arrived, oldest first, with download links. */
+async function patientFiles(clinicId: string, patientId: string): Promise<Row[]> {
+  const { data, error } = await db().from("physio_files").select("id,name,content_type,size_bytes,storage_path,created_at")
+    .eq("clinic_id", clinicId).eq("patient_id", patientId).eq("status", "ready").order("created_at", { ascending: true });
+  if (error) throw dbFail("patient files read", error);
+  const rows: Row[] = data ?? [];
+  const urls = await signedFileUrls(rows);
+  return rows.map((f) => ({ id: f.id, name: f.name, content_type: f.content_type, size_bytes: Number(f.size_bytes), url: urls.get(f.id as string) ?? "", created_at: f.created_at }));
+}
+
+/** POST /patients/:id/files  { name, content_type, size_bytes }  Answers where to send the file. */
+async function createFile(req: Request, p: Practitioner, id: string) {
+  const patient = await loadPatient(p, id);
+  const body = await readJson(req);
+  const name = reqText(body, "name", 160, "The file's name").replace(/[\\/]/g, " ");
+  const contentType = typeof body.content_type === "string" ? body.content_type.trim().toLowerCase().split(";")[0].trim() : "";
+  const ext = FILE_EXTENSIONS[contentType];
+  if (!ext) throw bad("Files must be PDF, Word (.docx), JPEG, PNG or WebP.");
+  const size = Number(body.size_bytes);
+  if (!Number.isInteger(size) || size < 1) throw bad("size_bytes must be the size of the file in bytes.");
+  if (size > MAX_FILE_BYTES) throw new HttpError(413, "too_large", "That file is larger than 15 MB.");
+
+  // Upload slots that were never used stop counting after a few hours.
+  const stale = new Date(Date.now() - STALE_UPLOAD_MS).toISOString();
+  const { error: purgeError } = await db().from("physio_files").delete().eq("clinic_id", p.clinic_id).eq("patient_id", patient.id).eq("status", "pending").lt("created_at", stale);
+  if (purgeError) throw dbFail("file purge", purgeError);
+  const { count, error: countError } = await db().from("physio_files").select("id", { count: "exact", head: true }).eq("clinic_id", p.clinic_id).eq("patient_id", patient.id);
+  if (countError) throw dbFail("file count", countError);
+  if ((count ?? 0) >= MAX_FILES_PER_PATIENT) throw new HttpError(409, "file_limit", `This record already has ${MAX_FILES_PER_PATIENT} files. Delete one to add another.`);
+
+  const fileId = crypto.randomUUID();
+  const path = `${p.clinic_id}/${patient.id}/${fileId}.${ext}`;
+  const { error: insertError } = await db().from("physio_files").insert({
+    id: fileId,
+    clinic_id: p.clinic_id,
+    patient_id: patient.id,
+    name,
+    content_type: contentType,
+    size_bytes: size,
+    storage_path: path,
+    uploaded_by: p.id,
+    status: "pending",
+  });
+  if (insertError) throw dbFail("file insert", insertError);
+  const { data: signed, error: signError } = await fileStore().createSignedUploadUrl(path);
+  if (signError || !signed?.signedUrl) {
+    console.error("file upload address failed: storage error");
+    await db().from("physio_files").delete().eq("id", fileId).eq("clinic_id", p.clinic_id);
+    throw new HttpError(502, "upstream_error", "The file could not be accepted just now. Try again in a moment.");
+  }
+  return { file: { id: fileId, upload_url: signed.signedUrl } };
+}
+
+/** POST /files/:id/ready  Call after the file has been sent to its upload address. */
+async function readyFile(p: Practitioner, id: string) {
+  const file = await loadFile(p, id);
+  if (file.status !== "ready") {
+    const path = String(file.storage_path);
+    const cut = path.lastIndexOf("/");
+    const { data, error } = await fileStore().list(path.slice(0, cut), { limit: 20, search: path.slice(cut + 1) });
+    if (error) {
+      console.error("file check failed: storage error");
+      throw new HttpError(502, "upstream_error", "The upload could not be checked. Try again in a moment.");
+    }
+    const hit = (data ?? []).find((o) => o.name === path.slice(cut + 1));
+    if (!hit) throw bad("The file has not arrived yet. Send it to the upload address first.");
+    const size = Number((hit.metadata as Row | null)?.size);
+    const patch: Row = { status: "ready" };
+    if (Number.isFinite(size)) patch.size_bytes = size;
+    const { error: updateError } = await db().from("physio_files").update(patch).eq("id", file.id).eq("clinic_id", p.clinic_id);
+    if (updateError) throw dbFail("file update", updateError);
+    await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "file.create", entity: "patient", entity_id: file.patient_id as string, meta: { file: file.id } });
+  }
+  return { files: await patientFiles(p.clinic_id, file.patient_id as string) };
+}
+
+/** DELETE /files/:id */
+async function deleteFile(p: Practitioner, id: string) {
+  const file = await loadFile(p, id);
+  const { error } = await db().from("physio_files").delete().eq("id", file.id).eq("clinic_id", p.clinic_id);
+  if (error) throw dbFail("file delete", error);
+  await removeStoredFiles([file.storage_path as string]);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "file.delete", entity: "patient", entity_id: file.patient_id as string, meta: { file: file.id } });
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------- a patient's whole record
+
+/**
+ * GET /patients/:id/export
+ * Everything the clinic holds about one patient as one JSON document: for a patient's
+ * request for their record, or to move to other software. Video and file contents are
+ * not included; they are listed by name.
+ */
+async function exportPatient(p: Practitioner, id: string) {
+  const patient = await loadPatient(p, id);
+  const clinicId = p.clinic_id;
+  const [sessions, planRow, documents, videos, files, progress, visits, people] = await Promise.all([
+    db().from("physio_sessions").select("*").eq("clinic_id", clinicId).eq("patient_id", patient.id).order("session_date", { ascending: true }).order("created_at", { ascending: true }).limit(500),
+    loadPlanRow(clinicId, patient.id),
+    db().from("physio_documents").select("id,type,title,body,session_id,created_at,updated_at").eq("clinic_id", clinicId).eq("patient_id", patient.id).order("created_at", { ascending: true }).limit(500),
+    db().from("physio_videos").select("id,exercise_id,title,uploaded_by,created_at").eq("clinic_id", clinicId).eq("patient_id", patient.id).eq("status", "ready"),
+    db().from("physio_files").select("id,name,content_type,size_bytes,created_at").eq("clinic_id", clinicId).eq("patient_id", patient.id).eq("status", "ready"),
+    db().from("physio_progress").select("exercise_id,day,done,pain,comment").eq("clinic_id", clinicId).eq("patient_id", patient.id).order("day", { ascending: true }).limit(5000),
+    db().from("physio_appointments").select("starts_at,minutes,kind,status,practitioner_id").eq("clinic_id", clinicId).eq("patient_id", patient.id).order("starts_at", { ascending: true }).limit(1000),
+    memberNames(clinicId),
+  ]);
+  for (const [what, r] of [["sessions", sessions], ["documents", documents], ["videos", videos], ["files", files], ["progress", progress], ["visits", visits]] as const) {
+    if (r.error) throw dbFail(`export ${what} read`, r.error);
+  }
+  const sessionRows: Row[] = sessions.data ?? [];
+  const transcripts = await Promise.all(sessionRows.map((s) => loadSegments(s.id as string).then(transcriptOf)));
+  await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.export", entity: "patient", entity_id: patient.id });
+  return {
+    exported_at: new Date().toISOString(),
+    exported_by: p.name,
+    clinic: p.clinic.name,
+    patient: { ...patientShape(patient), share_token: undefined, therapist: people.get(patient.practitioner_id as string) ?? null },
+    sessions: sessionRows.map((s, i) => ({
+      id: s.id,
+      date: s.session_date,
+      mode: s.mode,
+      status: s.status,
+      format: (s.format as Row | null)?.name ?? s.format_id,
+      practitioner: people.get(s.practitioner_id as string) ?? null,
+      consent: s.consent ?? null,
+      duration_seconds: Number(s.duration_seconds ?? 0),
+      note: s.note ?? null,
+      needs_review: s.needs_review ?? [],
+      visit_summary: s.visit_summary ?? null,
+      signed_at: s.signed_at ?? null,
+      transcript: transcripts[i],
+    })),
+    plan: planRow?.plan ?? null,
+    published_plan: planRow?.published ? planRow.published_plan ?? null : null,
+    documents: documents.data ?? [],
+    videos: videos.data ?? [],
+    files: files.data ?? [],
+    exercise_progress: progress.data ?? [],
+    visits: (visits.data ?? []).map((v: Row) => ({ starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, status: v.status, practitioner: people.get(v.practitioner_id as string) ?? null })),
+  };
+}
+
+// ---------------------------------------------------------------- password reset link
+
+/** POST /clinic/members/:id/reset  The owner makes a one-hour link with which a person sets a new password. */
+async function createReset(p: Practitioner, id: string) {
+  requireOwner(p);
+  if (!isUuid(id)) throw notFound("person");
+  const { data: member, error } = await db().from("physio_practitioners").select("id").eq("id", id).eq("clinic_id", p.clinic_id).maybeSingle();
+  if (error) throw dbFail("member read", error);
+  if (!member) throw notFound("person");
+  if (member.id === p.id) throw bad("To change your own password, use Your profile.");
+  // Only the newest link works.
+  const { error: clearError } = await db().from("physio_resets").delete().eq("practitioner_id", member.id).is("used_at", null);
+  if (clearError) throw dbFail("reset replace", clearError);
+  const token = randomToken(24);
+  const expires = new Date(Date.now() + RESET_MINUTES * 60_000).toISOString();
+  const { error: insertError } = await db().from("physio_resets").insert({ clinic_id: p.clinic_id, practitioner_id: member.id, token_hash: await hashToken(token), created_by: p.id, expires_at: expires });
+  if (insertError) throw dbFail("reset insert", insertError);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "member.reset_link", entity: "practitioner", entity_id: member.id });
+  return { token, expires_at: expires };
+}
+
+// ---------------------------------------------------------------- note edits in the activity log
+
+const editLogged = new Map<string, number>();
+const EDIT_LOG_GAP_MS = 10 * 60_000;
+
+/** Records that a note was edited, at most once in ten minutes for each note, so autosave does not flood the log. */
+async function logNoteEdit(p: Practitioner, sessionId: string, patientId: string): Promise<void> {
+  const last = editLogged.get(sessionId) ?? 0;
+  if (Date.now() - last < EDIT_LOG_GAP_MS) return;
+  if (editLogged.size > 5000) editLogged.clear();
+  editLogged.set(sessionId, Date.now());
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "session.edit", entity: "patient", entity_id: patientId, meta: { session: sessionId } });
 }
 
 // ---------------------------------------------------------------- organisation: people
@@ -2009,6 +2234,8 @@ async function portalView(patient: Row) {
     what_is_going_on: str(view.what_is_going_on),
     what_we_are_doing: strList(view.what_we_are_doing),
     what_you_do: strList(view.what_you_do),
+    dos: strList(view.dos),
+    donts: strList(view.donts),
     contact_us_if: strList(view.contact_us_if),
     goals: list(plan.goals).filter((g) => str(g.text).trim()).map((g) => ({ text: str(g.text), status: str(g.status) || "active" })),
     phases: list(plan.phases).map((ph) => ({ id: str(ph.id), name: str(ph.name), weeks: str(ph.weeks) })),
@@ -2182,6 +2409,8 @@ async function deleteTestClinic(clinicId: string): Promise<boolean> {
     return false;
   }
   await removeStoredVideos((videos.data ?? []).map((v) => v.storage_path));
+  const { data: clinicFiles } = await db().from("physio_files").select("storage_path").eq("clinic_id", clinicId);
+  await removeStoredFiles((clinicFiles ?? []).map((f) => f.storage_path));
   const ids = (members.data ?? []).map((m) => m.id);
   if (ids.length) {
     await db().from("physio_usage").delete().in("practitioner_id", ids);
@@ -2267,6 +2496,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (m === "GET") return (p) => getMe(p);
     if (m === "PATCH") return (p) => patchMe(req, p);
   }
+  if (a === "me" && n === 2 && b === "password" && m === "PATCH") return async (p) => changePassword(p, await readJson(req));
   if (a === "clinic") {
     if (n === 1 && m === "GET") return (p) => getClinic(p);
     if (n === 1 && m === "PATCH") return (p) => patchClinic(req, p);
@@ -2277,6 +2507,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 3 && b === "invites" && m === "DELETE") return (p) => deleteInvite(p, c);
     if (n === 3 && b === "members" && m === "PATCH") return (p) => patchMember(req, p, c);
     if (n === 4 && b === "members" && d === "handover" && m === "POST") return (p) => handOver(req, p, c);
+    if (n === 4 && b === "members" && d === "reset" && m === "POST") return (p) => createReset(p, c);
   }
   if (a === "appointments") {
     if (n === 1 && m === "GET") return (p) => listVisits(url, p);
@@ -2305,6 +2536,8 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 3 && c === "share" && m === "POST") return (p) => createShare(p, b);
     if (n === 3 && c === "share" && m === "DELETE") return (p) => revokeShare(p, b);
     if (n === 3 && c === "videos" && m === "POST") return (p) => createVideo(req, p, b);
+    if (n === 3 && c === "files" && m === "POST") return (p) => createFile(req, p, b);
+    if (n === 3 && c === "export" && m === "GET") return (p) => exportPatient(p, b);
   }
   if (a === "sessions") {
     if (n === 1 && m === "GET") return (p) => listSessions(url, p);
@@ -2324,6 +2557,10 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (m === "PATCH") return (p) => patchDocument(req, p, b);
     if (m === "DELETE") return (p) => deleteDocument(p, b);
   }
+  if (a === "files") {
+    if (n === 3 && c === "ready" && m === "POST") return (p) => readyFile(p, b);
+    if (n === 2 && m === "DELETE") return (p) => deleteFile(p, b);
+  }
   if (a === "videos") {
     if (n === 3 && c === "ready" && m === "POST") return (p) => readyVideo(p, b);
     if (n === 2 && m === "DELETE") return (p) => deleteVideo(p, b);
@@ -2342,6 +2579,7 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
     if (b === "signup") return json(await signup(await readJson(req)));
     if (b === "login") return json(await login(await readJson(req)));
     if (b === "refresh") return json(await refresh(await readJson(req)));
+    if (b === "reset") return json(await resetPassword(await readJson(req)));
   }
   if (a === "portal" && n >= 2) return json(await portalRoute(req, route));
   if (a === "admin") return json(await adminRoute(req, route));

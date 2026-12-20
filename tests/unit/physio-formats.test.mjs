@@ -24,12 +24,15 @@ function rejects(input) {
 
 // ---- built-in formats -------------------------------------------------------------------
 
-test("the four built-in formats have the ids and names in the spec", () => {
+test("the built-in formats have the ids and names in the spec: four general, three for special areas", () => {
   assert.deepEqual(BUILTIN_FORMATS.map((f) => [f.id, f.name]), [
     ["initial", "Initial assessment"],
     ["followup", "Follow-up (SOAP)"],
     ["progress", "Progress review"],
     ["discharge", "Discharge summary"],
+    ["pelvic", "Pelvic health assessment"],
+    ["hand", "Hand therapy assessment"],
+    ["respiratory", "Respiratory assessment"],
   ]);
   for (const f of BUILTIN_FORMATS) {
     assert.equal(f.builtin, true);
