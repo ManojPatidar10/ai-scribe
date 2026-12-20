@@ -507,3 +507,33 @@
 .og-set > h2 {
   margin: 0;
 }
+
+/* ---------------------------------------------------------------- outcome measures */
+
+.og-measure + .og-measure {
+  border-top: 1px solid var(--line, #d5dee0);
+}
+.og-score {
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
+.og-trend {
+  flex: none;
+  color: #0b6b6b;
+}
+.og-score-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6.5rem;
+  gap: var(--s2);
+}
+.og-history > summary {
+  cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+}
+.og-history .og-log {
+  margin: 0;
+}

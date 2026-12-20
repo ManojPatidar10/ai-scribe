@@ -30,6 +30,7 @@
 //            and upstream status numbers only.
 //   Money    speech and model calls are counted against a daily cap per practitioner.
 
+import { outcomeFields, outcomeScore, patientScores } from "./outcomes.ts";
 import { HttpError, parseWav, timingSafeEqual } from "../scribe/util.ts";
 import { drain, readBytes } from "./body.ts";
 import {
@@ -79,6 +80,7 @@ import {
   INVITE_DAYS,
   isRole,
   localDay,
+  normaliseSettings,
   RESET_MINUTES,
   overlaps,
   seesPatient,
@@ -102,7 +104,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.6.0";
+const VERSION = "physio-1.7.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -920,10 +922,12 @@ async function patientDetail(p: Practitioner, id: string) {
   if (progress.error) throw dbFail("patient progress read", progress.error);
   const urls = await signedVideoUrls(videos.data ?? []);
   const files = await patientFiles(clinicId, patient.id);
+  const outcomes = await patientOutcomes(clinicId, patient.id);
   await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.view", entity: "patient", entity_id: patient.id });
   return {
     patient: patientShape(patient),
     files,
+    outcomes,
     sessions: (sessions.data ?? []).map((s: Row) => summaryShape(s, patient.name)),
     ...planAnswer(planRow),
     documents: (documents.data ?? []).map((d) => ({ id: d.id, type: d.type, title: d.title ?? "", created_at: d.created_at })),
@@ -1684,6 +1688,87 @@ async function deleteFile(p: Practitioner, id: string) {
   return { ok: true };
 }
 
+// ---------------------------------------------------------------- outcome measures
+
+const OUTCOME_COLUMNS = "id,measure,items,score,recorded_on,source,created_at";
+
+const outcomeShape = (r: Row) => ({ id: r.id, measure: r.measure, items: r.items ?? [], score: Number(r.score), recorded_on: r.recorded_on, source: r.source });
+
+/** A patient's outcome records, oldest first. */
+async function patientOutcomes(clinicId: string, patientId: string): Promise<Row[]> {
+  const { data, error } = await db().from("physio_outcomes").select(OUTCOME_COLUMNS).eq("clinic_id", clinicId).eq("patient_id", patientId)
+    .order("recorded_on", { ascending: true }).order("created_at", { ascending: true }).limit(300);
+  if (error) throw dbFail("outcomes read", error);
+  return (data ?? []).map(outcomeShape);
+}
+
+function checkedOutcome<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (err) {
+    throw bad(err instanceof Error ? err.message : "That outcome record is not valid.");
+  }
+}
+
+/** POST /patients/:id/outcomes  { measure, items | score, recorded_on? } */
+async function createOutcome(req: Request, p: Practitioner, id: string) {
+  const patient = await loadPatient(p, id);
+  const body = await readJson(req);
+  const fields = checkedOutcome(() => outcomeFields(body));
+  const today = localDay(p.clinic.settings.timezone);
+  let day = today;
+  if (body.recorded_on !== undefined && body.recorded_on !== null && body.recorded_on !== "") {
+    if (!isDate(body.recorded_on) || body.recorded_on > dayOffset(1) || body.recorded_on < "2000-01-01") throw bad("Enter the date as YYYY-MM-DD, today or earlier.");
+    day = body.recorded_on;
+  }
+  const { data, error } = await db().from("physio_outcomes")
+    .insert({ clinic_id: p.clinic_id, patient_id: patient.id, measure: fields.measure, items: fields.items, score: fields.score, recorded_on: day, source: "clinic", recorded_by: p.id })
+    .select("id").single();
+  if (error) throw dbFail("outcome insert", error);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "outcome.create", entity: "patient", entity_id: patient.id, meta: { outcome: data.id, measure: fields.measure } });
+  return { outcomes: await patientOutcomes(p.clinic_id, patient.id as string) };
+}
+
+/** DELETE /outcomes/:id */
+async function deleteOutcome(p: Practitioner, id: string) {
+  const row = await loadOne("physio_outcomes", "outcome record", p, id);
+  const { error } = await db().from("physio_outcomes").delete().eq("id", row.id).eq("clinic_id", p.clinic_id);
+  if (error) throw dbFail("outcome delete", error);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "outcome.delete", entity: "patient", entity_id: row.patient_id as string, meta: { outcome: row.id } });
+  return { ok: true };
+}
+
+/** The activities the clinic last recorded for a patient: what the patient is asked to score on their page. */
+async function activityLabels(clinicId: string, patientId: string): Promise<string[]> {
+  const { data, error } = await db().from("physio_outcomes").select("items").eq("clinic_id", clinicId).eq("patient_id", patientId).eq("measure", "activities").eq("source", "clinic")
+    .order("recorded_on", { ascending: false }).order("created_at", { ascending: false }).limit(1);
+  if (error) throw dbFail("outcome activities read", error);
+  const items = Array.isArray(data?.[0]?.items) ? (data![0].items as Row[]) : [];
+  return items.map((item) => str(item.label)).filter(Boolean);
+}
+
+/**
+ * POST /portal/:token/outcomes  { scores: [0..10, ...] }  The patient scores their activities, once a day.
+ * The record is dated by the clinic's own day, not the patient's device, so it lines up with records made in clinic.
+ */
+async function portalOutcome(req: Request, patient: Row) {
+  if (!(await publishedPlan(patient))) throw bad("There is nothing to score yet.");
+  const body = await readJson(req);
+  const labels = await activityLabels(patient.clinic_id as string, patient.id as string);
+  const items = checkedOutcome(() => patientScores(labels, body.scores));
+  const { data: clinic, error: clinicError } = await db().from("physio_clinics").select("settings").eq("id", patient.clinic_id).maybeSingle();
+  if (clinicError) throw dbFail("outcome clinic read", clinicError);
+  const day = localDay(normaliseSettings(clinic?.settings).timezone);
+  const score = outcomeScore(items);
+  const { data: existing, error: readError } = await db().from("physio_outcomes").select("id").eq("patient_id", patient.id).eq("measure", "activities").eq("source", "patient").eq("recorded_on", day).maybeSingle();
+  if (readError) throw dbFail("outcome read", readError);
+  const write = existing
+    ? await db().from("physio_outcomes").update({ items, score }).eq("id", existing.id)
+    : await db().from("physio_outcomes").insert({ clinic_id: patient.clinic_id, patient_id: patient.id, measure: "activities", items, score, recorded_on: day, source: "patient" });
+  if (write.error) throw dbFail("outcome write", write.error);
+  return { ok: true, score };
+}
+
 // ---------------------------------------------------------------- a patient's whole record
 
 /**
@@ -1737,6 +1822,7 @@ async function exportPatient(p: Practitioner, id: string) {
     videos: videos.data ?? [],
     files: files.data ?? [],
     exercise_progress: progress.data ?? [],
+    outcomes: await patientOutcomes(clinicId, patient.id as string),
     visits: (visits.data ?? []).map((v: Row) => ({ starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, status: v.status, practitioner: people.get(v.practitioner_id as string) ?? null })),
   };
 }
@@ -2227,6 +2313,8 @@ async function portalView(patient: Row) {
     exercises: [] as Row[],
     timeline: [] as Row[],
     progress: [] as Row[],
+    // The activities the patient is asked to score, and the scores they gave before.
+    activities: { labels: [] as string[], history: [] as Row[] },
   };
   // Nothing reaches the patient until the practitioner publishes.
   if (!plan) return answer;
@@ -2242,6 +2330,12 @@ async function portalView(patient: Row) {
   if (videos.error) throw dbFail("portal videos read", videos.error);
   if (visits.error) throw dbFail("portal visits read", visits.error);
   if (progress.error) throw dbFail("portal progress read", progress.error);
+
+  const labels = await activityLabels(patient.clinic_id as string, patient.id as string);
+  if (labels.length) {
+    const scored = (await patientOutcomes(patient.clinic_id as string, patient.id as string)).filter((o) => o.measure === "activities");
+    answer.activities = { labels, history: scored.slice(-12).map((o) => ({ recorded_on: o.recorded_on, score: o.score, source: o.source })) };
+  }
 
   const exercises = list(plan.exercises).filter((e) => typeof e.id === "string" && e.id);
   const shown = new Set(exercises.map((e) => e.id as string));
@@ -2328,6 +2422,7 @@ async function portalRoute(req: Request, route: string[]): Promise<unknown> {
   let run: ((patient: Row) => Promise<unknown>) | null = null;
   if (n === 2 && m === "GET") run = (patient) => portalView(patient);
   else if (n === 3 && c === "progress" && m === "POST") run = (patient) => portalProgress(req, patient);
+  else if (n === 3 && c === "outcomes" && m === "POST") run = (patient) => portalOutcome(req, patient);
   else if (n === 3 && c === "videos" && m === "POST") run = (patient) => portalCreateVideo(req, patient);
   else if (n === 5 && c === "videos" && e === "ready" && m === "POST") run = (patient) => portalReadyVideo(patient, d);
   if (!run) throw noRoute();
@@ -2563,6 +2658,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 3 && c === "share" && m === "DELETE") return (p) => revokeShare(p, b);
     if (n === 3 && c === "videos" && m === "POST") return (p) => createVideo(req, p, b);
     if (n === 3 && c === "files" && m === "POST") return (p) => createFile(req, p, b);
+    if (n === 3 && c === "outcomes" && m === "POST") return (p) => createOutcome(req, p, b);
     if (n === 3 && c === "export" && m === "GET") return (p) => exportPatient(p, b);
   }
   if (a === "sessions") {
@@ -2583,6 +2679,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (m === "PATCH") return (p) => patchDocument(req, p, b);
     if (m === "DELETE") return (p) => deleteDocument(p, b);
   }
+  if (a === "outcomes" && n === 2 && m === "DELETE") return (p) => deleteOutcome(p, b);
   if (a === "files") {
     if (n === 3 && c === "ready" && m === "POST") return (p) => readyFile(p, b);
     if (n === 2 && m === "DELETE") return (p) => deleteFile(p, b);

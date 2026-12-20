@@ -1055,6 +1055,58 @@ async function runSize(size) {
     ok("and then removes it from the device", (await waiting()) === 0, `${await waiting()} waiting`);
   });
 
+  // ------------------------------------------------------------------ 18. outcome measures
+  await step("18 outcome measures, in clinic and on the patient's page", async () => {
+    await page.goto(`${base}/physio/#/patients/${patientId}`);
+    await heading(patientName).waitFor();
+    const card = page.locator('section[aria-label="Outcome measures"]');
+    await card.waitFor();
+    ok("the record starts with no measures", (await card.innerText()).includes("Nothing recorded yet"));
+    await card.getByRole("button", { name: "Record a measure" }).click();
+    await dialog().waitFor();
+    await dialog().getByRole("button", { name: "Save measure" }).click();
+    await dialog().locator(".notice.bad").waitFor();
+    ok("an empty measure is not saved", true);
+    await dialog().getByLabel("Activity 1", { exact: true }).fill("Walking the dog for 30 minutes");
+    await dialog().getByLabel("Score for activity 1").selectOption("3");
+    await dialog().getByLabel("Activity 2", { exact: true }).fill("Stairs without the rail");
+    await dialog().getByLabel("Score for activity 2").selectOption("4");
+    await screen("outcome-dialog");
+    await dialog().getByRole("button", { name: "Save measure" }).click();
+    await toast("Measure recorded");
+    await card.locator(".og-score").first().waitFor();
+    ok("activities scored in clinic show their average", (await card.locator(".og-score").first().innerText()).trim() === "3.5", await card.locator(".og-score").first().innerText());
+
+    // The patient scores the same activities on their page.
+    const token = (await apiGet(`/patients/${patientId}`)).patient.share_token;
+    await portal.goto(`${base}/physio/portal/#${token}`);
+    await portal.reload();
+    const mine = portal.locator('section[aria-label="How your activities are going"]');
+    await mine.waitFor();
+    ok("the patient is asked about the activities the clinic recorded", (await mine.innerText()).includes("Walking the dog for 30 minutes") && (await mine.locator("fieldset").count()) === 2);
+    await mine.getByRole("button", { name: "Send my scores" }).click();
+    await mine.locator(".po-problem").waitFor();
+    ok("the patient must score every activity", true);
+    await mine.locator("fieldset").nth(0).locator(".po-pain-grid label", { hasText: /^7$/ }).click();
+    await mine.locator("fieldset").nth(1).locator(".po-pain-grid label", { hasText: /^8$/ }).click();
+    await screen("portal-activities", { scope: portal });
+    await mine.getByRole("button", { name: "Send my scores" }).click();
+    await mine.locator(".po-sent").waitFor();
+    ok("the patient's scores are sent", (await mine.innerText()).includes("Thank you"));
+
+    await page.reload();
+    await card.locator(".og-score").first().waitFor();
+    const text = await card.innerText();
+    ok("the clinic sees the patient's scores and the change", (await card.locator(".og-score").first().innerText()).trim() === "7.5" && text.includes("Better") && /up 4/.test(text), text.slice(0, 200).replace(/\s+/g, " "));
+    await card.locator("details.og-history > summary").click();
+    ok("each record says who scored it", (await card.locator(".og-log").innerText()).includes("scored by the patient") && (await card.locator(".og-log").innerText()).includes("recorded in clinic"));
+    await screen("patient-outcomes");
+    await card.getByRole("button", { name: /^Delete the activities that matter record/ }).first().click();
+    await dialog().getByRole("button", { name: "Delete record" }).click();
+    await toast("Record deleted");
+    ok("a record can be deleted", (await card.locator(".og-score").first().innerText()).trim() === "3.5");
+  });
+
   for (const c of contexts) await c.close().catch(() => {});
   await mock.close();
 }

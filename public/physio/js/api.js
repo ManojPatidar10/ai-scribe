@@ -288,6 +288,10 @@ export const api = {
     return call("POST", "/files/" + id(made.file.id) + "/ready").then((d) => d.files);
   },
   deleteFile: (fileId) => call("DELETE", "/files/" + id(fileId)),
+
+  // Outcome measures: a pain score, or the patient's own activities scored 0 to 10.
+  addOutcome: (patientId, record) => call("POST", "/patients/" + id(patientId) + "/outcomes", { body: record }).then((d) => d.outcomes),
+  deleteOutcome: (outcomeId) => call("DELETE", "/outcomes/" + id(outcomeId)),
   exportPatient: (patientId) => call("GET", "/patients/" + id(patientId) + "/export"),
 
   // Passwords
@@ -317,6 +321,7 @@ export const api = {
   portal: {
     get: (token) => send("GET", "/portal/" + id(token), { open: true }),
     progress: (token, entry) => send("POST", "/portal/" + id(token) + "/progress", { body: entry, open: true }),
+    scoreActivities: (token, scores) => send("POST", "/portal/" + id(token) + "/outcomes", { body: { scores }, open: true }),
     async addVideo(token, { exercise_id, title, file }) {
       const made = await send("POST", "/portal/" + id(token) + "/videos", {
         body: { exercise_id, title: title || "", content_type: file.type, size_bytes: file.size },

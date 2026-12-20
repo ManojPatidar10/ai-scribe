@@ -128,6 +128,64 @@ function useProgress(token, data) {
   };
 }
 
+// ---------------------------------------------------------------- how the activities are going
+
+/** The patient scores the activities their physiotherapist listed with them, at most once a day. */
+function Activities({ token, activities }) {
+  const labels = arr(activities?.labels);
+  const history = arr(activities?.history);
+  const [scores, setScores] = useState(() => labels.map(() => null));
+  const [state, setState] = useState("idle"); // idle | saving | saved
+  const [problem, setProblem] = useState("");
+  if (!labels.length) return null;
+  const mine = history.filter((h) => h.source === "patient");
+  const last = mine[mine.length - 1];
+
+  async function send(e) {
+    e.preventDefault();
+    if (state === "saving") return;
+    if (scores.some((s) => s === null)) return setProblem("Choose a number for each activity.");
+    setState("saving");
+    setProblem("");
+    try {
+      await api.portal.scoreActivities(token, scores);
+      setState("saved");
+    } catch (err) {
+      setState("idle");
+      setProblem(err instanceof ApiError ? err.message : "That did not send. Check your connection and try again.");
+    }
+    return undefined;
+  }
+
+  return html`<section class="po-sheet po-activities" aria-label="How your activities are going">
+    <h2>How are these going?</h2>
+    <p>You told us these are hard at the moment. Score each one today: 0 means you cannot do it, 10 means you can do it as you did before.</p>
+    ${state === "saved"
+      ? html`<p class="po-sent" role="status"><${Tick} /> Thank you. Your scores were sent.</p>`
+      : html`<form onSubmit=${send} novalidate>
+          ${labels.map(
+            (label, i) => html`<fieldset key=${i} class="po-pain">
+              <legend>${label}</legend>
+              <span class="po-pain-end" aria-hidden="true">Cannot do it</span>
+              <div class="po-pain-grid">
+                ${Array.from({ length: 11 }, (_, n) => {
+                  const words = n === 0 ? "0, cannot do it" : n === 10 ? "10, as before" : String(n);
+                  return html`<label key=${n}>
+                    <input type="radio" class="sr-only" name=${"po-act-" + i} checked=${scores[i] === n} aria-label=${words} onChange=${() => setScores((all) => all.map((s, j) => (j === i ? n : s)))} />
+                    <span aria-hidden="true">${n}</span>
+                  </label>`;
+                })}
+              </div>
+              <span class="po-pain-end is-worst" aria-hidden="true">As before</span>
+            </fieldset>`,
+          )}
+          ${problem ? html`<p class="po-problem" role="alert">${problem}</p>` : null}
+          <div><button type="submit" class="btn" disabled=${state === "saving"}>${state === "saving" ? "Sending" : "Send my scores"}</button></div>
+          ${last ? html`<p class="po-quiet">You last scored these on ${fmtDate(last.recorded_on)}.</p>` : null}
+        </form>`}
+  </section>`;
+}
+
 // ---------------------------------------------------------------- one exercise
 
 function PainScale({ id, value, onPick }) {
@@ -440,6 +498,7 @@ function Page({ token, data, onReload }) {
           </section>`}
     </main>
     <div class="po-aside">
+      <${Activities} token=${token} activities=${data.activities} />
       <${PlanWords} plan=${data.plan} />
       <${Contact} reasons=${data.plan.contact_us_if} clinic=${clinic} />
       <${Visits} timeline=${data.timeline} />

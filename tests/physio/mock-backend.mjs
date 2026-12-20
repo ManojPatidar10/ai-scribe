@@ -21,8 +21,9 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64, totp } from "./lib.mjs";
+import { outcomeFields, outcomeScore, patientScores } from "../../supabase/functions/physio/outcomes.ts";
 import {
-  DEFAULT_SETTINGS, FRONT_DESK_PATIENT_FIELDS, frontDeskMay, INVITE_TOKEN_RE, inviteProblem, overlaps, RESET_MINUTES, seesPatient, settingsChange,
+  DEFAULT_SETTINGS, FRONT_DESK_PATIENT_FIELDS, frontDeskMay, INVITE_TOKEN_RE, inviteProblem, localDay, overlaps, RESET_MINUTES, seesPatient, settingsChange,
   twoStepSetupRoute, visitFields, visitRange, visitState,
 } from "../../supabase/functions/physio/org.ts";
 
@@ -359,7 +360,7 @@ function newState() {
     clinics: new Map(), practitioners: new Map(), tokens: new Map(), refreshTokens: new Map(), formats: new Map(),
     patients: new Map(), sessions: new Map(), plans: new Map(), documents: new Map(), videos: new Map(),
     progress: new Map(), usage: new Map(), daySummaries: new Map(), audit: [],
-    visits: new Map(), invites: new Map(), files: new Map(), resets: new Map(),
+    visits: new Map(), invites: new Map(), files: new Map(), resets: new Map(), outcomes: new Map(),
     calls: [],                 // the last 500 requests: { at, method, path, route, status, ms }
     callCounts: new Map(),     // "METHOD /pattern" -> how many times it was called
     chunks: [],                // the last 200 transcribe uploads, as inspected
@@ -513,6 +514,7 @@ export async function startMock(options = {}) {
     for (const [k, p] of [...state.progress]) if (p.patient_id === id) state.progress.delete(k);
     for (const v of [...state.visits.values()]) if (v.patient_id === id) state.visits.delete(v.id);
     for (const f of [...state.files.values()]) if (f.patient_id === id) state.files.delete(f.id);
+    for (const o of [...state.outcomes.values()]) if (o.patient_id === id) state.outcomes.delete(o.id);
   }
   function removeClinic(id) {
     for (const p of [...state.patients.values()]) if (p.clinic_id === id) removePatient(p.id);
@@ -1177,6 +1179,39 @@ export async function startMock(options = {}) {
     return { ok: true };
   });
 
+  // ---- outcome measures
+
+  const outcomeShape = (o) => ({ id: o.id, measure: o.measure, items: clone(o.items), score: o.score, recorded_on: o.recorded_on, source: o.source });
+  const outcomesOf = (patientId) =>
+    [...state.outcomes.values()].filter((o) => o.patient_id === patientId).sort((a, b) => a.recorded_on.localeCompare(b.recorded_on) || a.created_at.localeCompare(b.created_at)).map(outcomeShape);
+  const activityLabels = (patientId) => {
+    const rows = [...state.outcomes.values()].filter((o) => o.patient_id === patientId && o.measure === "activities" && o.source === "clinic");
+    rows.sort((a, b) => b.recorded_on.localeCompare(a.recorded_on) || b.created_at.localeCompare(a.created_at));
+    return rows[0] ? rows[0].items.map((item) => item.label) : [];
+  };
+  let outcomeSeq = 0;
+  const stamp = () => nowIso() + String(++outcomeSeq).padStart(6, "0"); // keeps the order of records made in the same millisecond
+  route("POST", "/patients/:id/outcomes", "user", (c) => {
+    const patient = loadPatient(c.who, c.params.id);
+    const body = c.json();
+    const fields = checked(() => outcomeFields(body));
+    let day = localDay(settingsOf(c.who).timezone);
+    if (body.recorded_on !== undefined && body.recorded_on !== null && body.recorded_on !== "") {
+      if (!isDate(body.recorded_on) || body.recorded_on > dayOffset(1) || body.recorded_on < "2000-01-01") throw bad("Enter the date as YYYY-MM-DD, today or earlier.");
+      day = body.recorded_on;
+    }
+    const row = { id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: patient.id, ...fields, recorded_on: day, source: "clinic", recorded_by: c.who.id, created_at: stamp() };
+    state.outcomes.set(row.id, row);
+    audit(c.who, "outcome.create", "patient", patient.id, { outcome: row.id, measure: row.measure });
+    return { outcomes: outcomesOf(patient.id) };
+  });
+  route("DELETE", "/outcomes/:id", "user", (c) => {
+    const row = loadSeen(state.outcomes, "outcome record", c.who, c.params.id);
+    state.outcomes.delete(row.id);
+    audit(c.who, "outcome.delete", "patient", row.patient_id, { outcome: row.id });
+    return { ok: true };
+  });
+
   // ---- a patient's whole record as one document
 
   route("GET", "/patients/:id/export", "user", (c) => {
@@ -1200,6 +1235,7 @@ export async function startMock(options = {}) {
       videos: readyVideos(patient.id).map((v) => ({ id: v.id, exercise_id: v.exercise_id, title: v.title ?? null, uploaded_by: v.uploaded_by ?? null, created_at: v.created_at })),
       files: [...state.files.values()].filter((f) => f.patient_id === patient.id && f.status === "ready").map((f) => ({ id: f.id, name: f.name, content_type: f.content_type, size_bytes: f.size_bytes, created_at: f.created_at })),
       exercise_progress: progressSince(patient.id, "0000-00-00").map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null, comment: g.comment ?? "" })),
+      outcomes: outcomesOf(patient.id),
       visits: [...state.visits.values()].filter((v) => v.patient_id === patient.id).sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map((v) => ({ starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, status: v.status, practitioner: person(v.practitioner_id) })),
     };
   });
@@ -1298,6 +1334,7 @@ export async function startMock(options = {}) {
       documents: [...state.documents.values()].filter((d) => d.patient_id === p.id).sort((a, b) => b.created_at.localeCompare(a.created_at)).map((d) => ({ id: d.id, type: d.type, title: d.title ?? "", created_at: d.created_at })),
       videos: readyVideos(p.id).map((v) => videoShape(v, c.origin)),
       files: readyFiles(p.id, c.origin),
+      outcomes: outcomesOf(p.id),
       progress: progressSince(p.id, dayOffset(-27)).map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null, comment: g.comment ?? "" })),
     };
   });
@@ -1355,7 +1392,7 @@ export async function startMock(options = {}) {
   // -- sessions
 
   route("GET", "/sessions", "user", (c) => {
-    const date = c.query.get("date") || utcDay();
+    const date = c.query.get("date") || localDay(settingsOf(c.who).timezone);
     if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
     const mine = (s) => (s.clinic_id === c.who.clinic_id && s.practitioner_id === c.who.id) || fault("tenancy");
     return { sessions: [...state.sessions.values()].filter((s) => mine(s) && s.session_date === date).sort(oldestCreated).slice(0, 200).map(summaryShape) };
@@ -1364,7 +1401,7 @@ export async function startMock(options = {}) {
     const body = c.json();
     const mode = body.mode;
     if (mode !== "live" && mode !== "dictation") throw bad("mode must be live or dictation.");
-    let sessionDate = utcDay();
+    let sessionDate = localDay(settingsOf(c.who).timezone);
     if (body.session_date !== undefined && body.session_date !== null && body.session_date !== "") {
       if (!isDate(body.session_date)) throw bad("Enter the session date as YYYY-MM-DD.");
       sessionDate = body.session_date;
@@ -1605,7 +1642,7 @@ export async function startMock(options = {}) {
     countGeneration(c.who);
     const out = fake.fakeDocument({
       type, instructions, patient: briefOf(patient), sessions: noted.map((s) => ({ date: s.session_date, note: clone(s.note) })),
-      plan: row && !isEmptyPlan(row.plan) ? clone(row.plan) : null, practitioner_name: c.who.name, clinic_name: c.clinic.name, date: utcDay(),
+      plan: row && !isEmptyPlan(row.plan) ? clone(row.plan) : null, practitioner_name: c.who.name, clinic_name: c.clinic.name, date: localDay(settingsOf(c.who).timezone),
     });
     const d = {
       id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: patient.id, session_id: session?.id ?? null, type,
@@ -1658,7 +1695,7 @@ export async function startMock(options = {}) {
 
   route("POST", "/day-summary", "user", (c) => {
     const body = c.json();
-    const date = body.date === undefined || body.date === null || body.date === "" ? utcDay() : body.date;
+    const date = body.date === undefined || body.date === null || body.date === "" ? localDay(settingsOf(c.who).timezone) : body.date;
     if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
     const rows = [...state.sessions.values()].filter((s) => s.clinic_id === c.who.clinic_id && s.practitioner_id === c.who.id && s.session_date === date).sort(oldestCreated).slice(0, 100);
     if (!rows.length) return { date, summary: { headline: "No sessions on this day.", sessions: [], outstanding: [] }, sessions_count: 0 };
@@ -1685,6 +1722,7 @@ export async function startMock(options = {}) {
       clinic_name: state.clinics.get(patient.clinic_id)?.name ?? "",
       practitioner_name: state.practitioners.get(lastSession?.practitioner_id)?.name ?? owner?.name ?? "",
       plan: null, exercises: [], timeline: [], progress: [],
+      activities: { labels: [], history: [] },
     };
     const plan = publishedPlan(patient);
     if (fault("portal-leak")) {
@@ -1697,6 +1735,10 @@ export async function startMock(options = {}) {
     }
     // Nothing reaches the patient until the practitioner publishes.
     if (!plan) return answer;
+    const labels = activityLabels(patient.id);
+    if (labels.length) {
+      answer.activities = { labels, history: outcomesOf(patient.id).filter((o) => o.measure === "activities").slice(-12).map((o) => ({ recorded_on: o.recorded_on, score: o.score, source: o.source })) };
+    }
     const exercises = objects(plan.exercises).filter((e) => typeof e.id === "string" && e.id);
     const shown = new Set(exercises.map((e) => e.id));
     const videos = readyVideos(patient.id).filter((v) => shown.has(v.exercise_id));
@@ -1719,6 +1761,22 @@ export async function startMock(options = {}) {
     }
     answer.progress = progressSince(patient.id, dayOffset(-13)).filter((g) => shown.has(g.exercise_id)).map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null }));
     return answer;
+  });
+  route("POST", "/portal/:token/outcomes", "public", async (c) => {
+    const patient = await portalPatient(c.params.token);
+    if (!publishedPlan(patient)) throw bad("There is nothing to score yet.");
+    const body = c.json();
+    const items = checked(() => patientScores(activityLabels(patient.id), body.scores));
+    // Dated by the clinic's own day, not the patient's device.
+    const day = localDay((state.clinics.get(patient.clinic_id)?.settings ?? DEFAULT_SETTINGS).timezone);
+    const score = outcomeScore(items);
+    const existing = [...state.outcomes.values()].find((o) => o.patient_id === patient.id && o.measure === "activities" && o.source === "patient" && o.recorded_on === day);
+    if (existing) Object.assign(existing, { items, score });
+    else {
+      const row = { id: randomUUID(), clinic_id: patient.clinic_id, patient_id: patient.id, measure: "activities", items, score, recorded_on: day, source: "patient", recorded_by: null, created_at: stamp() };
+      state.outcomes.set(row.id, row);
+    }
+    return { ok: true, score };
   });
   route("POST", "/portal/:token/progress", "public", async (c) => {
     const patient = await portalPatient(c.params.token);

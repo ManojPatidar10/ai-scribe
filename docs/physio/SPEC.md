@@ -487,3 +487,23 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 
 **Tests.** The organisation tests run against the mock as well. The browser suite adds: schedule (book, clash, did not come, Today's next visit), roles and access (front desk, access off, reset link), settings, activity log, plan summary, files, record download, two-step sign-in for one person and for everyone, and unsent audio surviving a closed page.
 
+## Version 1.7 (20 December 2026)
+
+**Outcome measures.** Rules in `supabase/functions/physio/outcomes.ts`, table `physio_outcomes` (migration 0009). Two measures, in our own wording (no licensed questionnaire is reproduced):
+
+- `pain`: one whole number, 0 to 10. Lower is better.
+- `activities`: one to five activities in the patient's words, each 0 (cannot do it) to 10 (as before the problem). The score is their average to one decimal. Higher is better.
+
+| Route | Who | What |
+|---|---|---|
+| `POST /patients/:id/outcomes` `{ measure, score }` or `{ measure, items: [{ label, score }], recorded_on? }` | therapist, owner | records a measure; answers `{ outcomes }`, the patient's records oldest first |
+| `DELETE /outcomes/:id` | therapist, owner | deletes one record |
+| `GET /patients/:id` | therapist, owner | now also `outcomes` |
+| `GET /patients/:id/export` | therapist, owner | now also `outcomes` |
+| `GET /portal/:token` | the patient's link | now also `activities: { labels, history }`: the activities the clinic last recorded, once the plan is shared |
+| `POST /portal/:token/outcomes` `{ scores: [..] }` | the patient's link | the patient scores those activities. One record a day; a second go replaces the first. Dated by the clinic's day |
+
+**Home screen.** `public/physio/manifest.webmanifest` and icons make the app installable on a phone or computer. There is no service worker: the app still needs a connection.
+
+**Tests.** `tests/physio/api.test.mjs` asserts session dates against the clinic's day (`clinicToday()` in `lib.mjs`), not UTC.
+

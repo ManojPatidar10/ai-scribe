@@ -25,7 +25,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import {
-  adminAuthHeaders, AuthRateLimitError, cleanup, createClient, createSignedInAccount, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
+  adminAuthHeaders, AuthRateLimitError, cleanup, clinicToday, createClient, createSignedInAccount, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
   MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, sleep, tinyWebm, today, toneWav, totp, UUID_RE,
 } from "./lib.mjs";
 
@@ -179,7 +179,7 @@ const SHAPES = {
   assistant: { questions: "array", gaps: "array", goals: "array", at_seq: "number" },
   document: { id: "uuid", type: "string", title: "string", body: "string", created_at: "string" },
   daySummary: { headline: "string", sessions: "array", outstanding: "array" },
-  portal: { patient_first_name: "string", clinic_name: "string", practitioner_name: "string", plan: "object|null", exercises: "array", timeline: "array", progress: "array" },
+  portal: { patient_first_name: "string", clinic_name: "string", practitioner_name: "string", plan: "object|null", exercises: "array", timeline: "array", progress: "array", activities: "object" },
   portalPlan: { headline: "string", what_is_going_on: "string", what_we_are_doing: "array", what_you_do: "array", dos: "array", donts: "array", contact_us_if: "array", goals: "array", phases: "array", current_phase: "string" },
   portalExercise: { id: "string", name: "string", sets: "number|null", reps: "string", hold_seconds: "number|null", frequency: "string", instructions: "array", cautions: "string", videos: "array" },
 };
@@ -532,7 +532,7 @@ test("sessions: a live session needs consent; dictation does not", async () => {
   assert.equal(live.session.status, "open", "A new session is open");
   assert.equal(live.session.consent?.given, true, "The session keeps the consent (given: true)");
   assert.equal(typeof live.session.consent?.at, "string", "The backend stamps when consent was recorded (consent.at)");
-  assert.equal(live.session.session_date, today(), "session_date defaults to today (UTC)");
+  assert.equal(live.session.session_date, clinicToday(), "session_date defaults to today where the clinic is");
   assert.equal(live.session.format_id, "followup", "The session uses the chosen format");
   assert.equal(live.session.note, null, "A new session has no note");
   ids.liveA = live.session.id;
@@ -660,10 +660,10 @@ test("sessions: a custom format is used for the note; list by date; delete", asy
   assert.equal(switched.format_id, "progress", "POST /note { format_id } changes the session's format");
   expectNote(switched.note, switched.format, "switched note");
 
-  const todayList = expectOk(await A.client.sessionsOn(today()), "GET /sessions?date= works");
+  const todayList = expectOk(await A.client.sessionsOn(clinicToday()), "GET /sessions?date= works");
   todayList.sessions.forEach((s) => {
     expectShape(s, SHAPES.sessionSummary, "SessionSummary");
-    assert.equal(s.session_date, today(), "GET /sessions?date= lists only that day's sessions");
+    assert.equal(s.session_date, clinicToday(), "GET /sessions?date= lists only that day's sessions");
   });
   assert.ok(todayList.sessions.some((s) => s.id === ids.liveA) && todayList.sessions.some((s) => s.id === ids.dictA), "Today's list has today's sessions");
   assert.ok(!todayList.sessions.some((s) => s.id === ids.yesterdayA), "Today's list does not have yesterday's session");
@@ -681,7 +681,7 @@ test("sessions: a custom format is used for the note; list by date; delete", asy
   assert.deepEqual(order, [...order].sort().reverse(), "PatientDetail.sessions are newest first");
   const listed = expectOk(await A.client.patients("Harriet"), "GET /patients works").patients[0];
   assert.equal(listed.sessions_count, 3, "GET /patients sessions_count counts the patient's sessions");
-  assert.equal(listed.last_session_date, today(), "GET /patients last_session_date is the latest session's date");
+  assert.equal(listed.last_session_date, clinicToday(), "GET /patients last_session_date is the latest session's date");
 
   const temp = expectOk(await A.client.createSession({ patient_id: ids.patientA2, mode: "dictation", format_id: "followup" }), "POST /sessions works").session;
   expectOk(await A.client.del(`/sessions/${temp.id}`), "DELETE /sessions/:id deletes the session");
@@ -946,13 +946,13 @@ test("videos: the patient uploads through the portal; 6 from the portal, 12 per 
 // ---------------------------------------------------------------- day summary
 
 test("day summary: today's sessions, and an empty day", async () => {
-  const r = expectOk(await A.client.post("/day-summary", { date: today() }), "POST /day-summary works");
+  const r = expectOk(await A.client.post("/day-summary", { date: clinicToday() }), "POST /day-summary works");
   expectShape(r, { date: "date", summary: "object", sessions_count: "number" }, "day summary answer", { exact: true });
   expectShape(r.summary, SHAPES.daySummary, "DaySummary");
   r.summary.sessions.forEach((s) => expectShape(s, { patient_name: "string", one_line: "string" }, "DaySummary.sessions[]"));
-  const mine = expectOk(await A.client.sessionsOn(today()), "GET /sessions works").sessions.length;
+  const mine = expectOk(await A.client.sessionsOn(clinicToday()), "GET /sessions works").sessions.length;
   assert.equal(r.sessions_count, mine, "sessions_count is the number of the caller's sessions that day");
-  assert.equal(r.date, today(), "The answer names the date");
+  assert.equal(r.date, clinicToday(), "The answer names the date");
   const empty = expectOk(await A.client.post("/day-summary", { date: "2020-01-01" }), "POST /day-summary works for a day without sessions");
   assert.equal(empty.sessions_count, 0, "A day without sessions has sessions_count 0");
   expectShape(empty.summary, SHAPES.daySummary, "empty DaySummary");
@@ -1149,6 +1149,50 @@ test("two-step sign-in can be required of everyone in a clinic", async () => {
   const theirs = expectOk(await fresh.post("/me/two-step"), "Setting it up stays open");
   const done = expectOk(await fresh.post("/me/two-step/confirm", { factor_id: theirs.factor_id, code: totp(theirs.secret) }), "The therapist sets it up");
   expectOk(await createClient({ base: BASE, token: done.session.access_token }).get("/patients"), "After setting it up, the app opens");
+});
+
+test("outcome measures: recorded in clinic, scored by the patient, kept with the record", async () => {
+  const C = await createSignedInAccount(BASE, { onResult: countAuth });
+  const patient = expectOk(await C.client.post("/patients", { name: `Outcome Patient ${randomTag(6)}` }), "A patient can be added").patient;
+  const at = `/patients/${patient.id}/outcomes`;
+  expectError(await C.client.post(at, { measure: "mood", score: 3 }), 400, "bad_request", "An unknown measure answers 400");
+  expectError(await C.client.post(at, { measure: "pain", score: 11 }), 400, "bad_request", "Pain is 0 to 10");
+  expectError(await C.client.post(at, { measure: "activities", items: [] }), 400, "bad_request", "Activities need at least one item");
+  expectError(await C.client.post(at, { measure: "activities", items: Array.from({ length: 6 }, (_, i) => ({ label: `Activity ${i}`, score: 5 })) }), 400, "bad_request", "At most five activities");
+  expectError(await C.client.post(at, { measure: "pain", score: 4, recorded_on: today(30) }), 400, "bad_request", "A record cannot be dated in the future");
+  const first = expectOk(await C.client.post(at, { measure: "activities", recorded_on: today(-14), items: [{ label: "Walking the dog for 30 minutes", score: 3 }, { label: "Stairs without the rail", score: 4 }] }), "Activities can be recorded").outcomes;
+  assert.equal(first.length, 1, "The answer lists the patient's records");
+  assert.equal(first[0].score, 3.5, "The score is the average of the activities");
+  assert.equal(first[0].source, "clinic", "A record made by the therapist says so");
+  const withPain = expectOk(await C.client.post(at, { measure: "pain", score: 6 }), "A pain score can be recorded").outcomes;
+  assert.equal(withPain.find((o) => o.measure === "pain").recorded_on, clinicToday(), "A record with no date is dated today where the clinic is");
+  assert.equal(expectOk(await C.client.get(`/patients/${patient.id}`), "GET /patients/:id works").outcomes.length, 2, "PatientDetail lists the outcome records");
+
+  // The patient scores the same activities on their page, once the plan is shared.
+  const link = expectOk(await C.client.post(`/patients/${patient.id}/share`), "A patient link can be made").share_token;
+  assert.deepEqual(expectOk(await anon.get(`/portal/${link}`), "The patient page opens").activities, { labels: [], history: [] }, "Nothing is asked of the patient before the plan is shared");
+  expectError(await anon.post(`/portal/${link}/outcomes`, { scores: [5, 5] }), 400, "bad_request", "Scores are refused before the plan is shared");
+  expectOk(await C.client.put(`/patients/${patient.id}/plan`, { plan: { diagnosis: "Knee pain", goals: [{ text: "Walk the dog", status: "active" }], exercises: [] } }), "A plan can be saved");
+  expectOk(await C.client.post(`/patients/${patient.id}/plan/publish`, { published: true }), "The plan can be shared");
+  const page = expectOk(await anon.get(`/portal/${link}`), "The patient page opens").activities;
+  assert.deepEqual(page.labels, ["Walking the dog for 30 minutes", "Stairs without the rail"], "The patient is asked about the activities the clinic recorded");
+  expectError(await anon.post(`/portal/${link}/outcomes`, { scores: [5] }), 400, "bad_request", "Every activity must be scored");
+  expectError(await anon.post(`/portal/${link}/outcomes`, { scores: [5, 12] }), 400, "bad_request", "Scores are 0 to 10");
+  assert.equal(expectOk(await anon.post(`/portal/${link}/outcomes`, { scores: [6, 7] }), "The patient can send their scores").score, 6.5, "The answer gives the average");
+  expectOk(await anon.post(`/portal/${link}/outcomes`, { scores: [7, 8] }), "A second go the same day replaces the first");
+  const all = expectOk(await C.client.get(`/patients/${patient.id}`), "GET /patients/:id works").outcomes;
+  const fromPatient = all.filter((o) => o.source === "patient");
+  assert.equal(fromPatient.length, 1, "The patient has one record a day");
+  assert.equal(fromPatient[0].score, 7.5, "The later scores replaced the earlier ones");
+  assert.equal(fromPatient[0].recorded_on, clinicToday(), "The patient's record is dated by the clinic's day, not the device's");
+  assert.deepEqual(fromPatient[0].items.map((i) => i.label), page.labels, "The patient's record carries the clinic's activity names");
+  assert.equal(expectOk(await C.client.get(`/patients/${patient.id}/export`), "The record can be downloaded").outcomes.length, 3, "The downloaded record holds the outcome records");
+
+  // Another clinic cannot reach them.
+  expectError(await B.client.del(`/outcomes/${fromPatient[0].id}`), 404, "not_found", "Another clinic cannot delete the record");
+  expectError(await B.client.post(at, { measure: "pain", score: 1 }), 404, "not_found", "Another clinic cannot add a record");
+  expectOk(await C.client.del(`/outcomes/${fromPatient[0].id}`), "A record can be deleted");
+  assert.equal(expectOk(await C.client.get(`/patients/${patient.id}`), "GET /patients/:id works").outcomes.length, 2, "The deleted record is gone");
 });
 
 // ---------------------------------------------------------------- tenancy

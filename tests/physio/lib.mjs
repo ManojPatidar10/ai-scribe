@@ -45,6 +45,11 @@ export function totp(secret, at = Date.now()) {
   return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
+/** Today's date where a new clinic is (its default time zone), as YYYY-MM-DD. The backend dates a session this way when no date is sent. */
+export function clinicToday(timeZone = "Australia/Sydney") {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+
 /** `const lap = stopwatch(); ...; lap()` gives the milliseconds since it was started. */
 export function stopwatch() {
   const started = performance.now();

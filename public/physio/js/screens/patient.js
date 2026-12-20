@@ -585,6 +585,193 @@ function PlanSummary({ patient, plan, published }) {
   </section>`;
 }
 
+// ---------------------------------------------------------------- outcome measures
+
+const MEASURE_WORDS = {
+  pain: { name: "Pain", scale: "0 is no pain, 10 is the worst imaginable. Lower is better.", better: "down" },
+  activities: { name: "Activities that matter", scale: "Each activity from 0, cannot do it, to 10, as before the problem. Higher is better.", better: "up" },
+};
+const ZERO_TO_TEN = Array.from({ length: 11 }, (_, n) => n);
+
+/** A small line of the scores over time. Decorative: the numbers are in the text beside it. */
+function Trend({ scores }) {
+  if (scores.length < 2) return null;
+  const w = 120;
+  const h = 36;
+  const x = (i) => 4 + (i * (w - 8)) / (scores.length - 1);
+  const y = (v) => h - 4 - (v / 10) * (h - 8);
+  const points = scores.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" ");
+  return html`<svg class="og-trend" viewBox=${"0 0 " + w + " " + h} width=${w} height=${h} aria-hidden="true">
+    <polyline points=${points} fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+    <circle cx=${x(scores.length - 1)} cy=${y(scores[scores.length - 1])} r="3.5" fill="currentColor" />
+  </svg>`;
+}
+
+function OutcomeForm({ open, patient, outcomes, onSaved, onClose }) {
+  const lastActivities = [...outcomes].reverse().find((o) => o.measure === "activities")?.items || [];
+  const [measure, setMeasure] = useState("activities");
+  const [pain, setPain] = useState("");
+  const [rows, setRows] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setFailure("");
+    setPain("");
+    // The same activities as last time, to be scored again; or three empty lines the first time.
+    setRows(lastActivities.length ? lastActivities.map((item) => ({ label: item.label, score: "" })) : [1, 2, 3].map(() => ({ label: "", score: "" })));
+  }, [open]);
+
+  const setRow = (i, change) => setRows((all) => all.map((r, j) => (j === i ? { ...r, ...change } : r)));
+
+  async function save(e) {
+    e.preventDefault();
+    if (busy) return;
+    let record;
+    if (measure === "pain") {
+      if (pain === "") return setFailure("Choose the pain score.");
+      record = { measure, score: Number(pain) };
+    } else {
+      const used = rows.filter((r) => r.label.trim() || r.score !== "");
+      if (!used.length) return setFailure("Add at least one activity and its score.");
+      if (used.some((r) => !r.label.trim() || r.score === "")) return setFailure("Give each activity a few words and a score.");
+      record = { measure, items: used.map((r) => ({ label: r.label.trim(), score: Number(r.score) })) };
+    }
+    setBusy(true);
+    setFailure("");
+    try {
+      onSaved(await api.addOutcome(patient.id, record));
+      toast("Measure recorded");
+      onClose();
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+    return undefined;
+  }
+
+  return html`<${Dialog} open=${open} title="Record a measure" onClose=${busy ? null : onClose}>
+    <form class="stack" onSubmit=${save} novalidate>
+      <${Field} label="Measure" hint=${MEASURE_WORDS[measure].scale}>
+        ${(id) => html`<select id=${id} class="select" value=${measure} onChange=${(e) => setMeasure(e.target.value)}>
+          <option value="activities">Activities that matter</option>
+          <option value="pain">Pain</option>
+        </select>`}
+      <//>
+      ${measure === "pain"
+        ? html`<${Field} label="Pain score today">
+            ${(id) => html`<select id=${id} class="select" value=${pain} onChange=${(e) => setPain(e.target.value)}>
+              <option value="">Choose</option>
+              ${ZERO_TO_TEN.map((n) => html`<option key=${n} value=${String(n)}>${n}</option>`)}
+            </select>`}
+          <//>`
+        : html`<div class="stack tight">
+            <p class="small muted">Ask the patient for up to five things they find hard because of this problem, in their own words. They can score the same list on their page.</p>
+            ${rows.map(
+              (row, i) => html`<div key=${i} class="og-score-row">
+                <input class="input" aria-label=${"Activity " + (i + 1)} placeholder=${i === 0 ? "For example, walking the dog for 30 minutes" : ""} maxlength="120" value=${row.label} onInput=${(e) => setRow(i, { label: e.target.value })} />
+                <select class="select" aria-label=${"Score for activity " + (i + 1)} value=${row.score} onChange=${(e) => setRow(i, { score: e.target.value })}>
+                  <option value="">Score</option>
+                  ${ZERO_TO_TEN.map((n) => html`<option key=${n} value=${String(n)}>${n}</option>`)}
+                </select>
+              </div>`,
+            )}
+            ${rows.length < 5 ? html`<div><button type="button" class="btn quiet" onClick=${() => setRows((all) => [...all, { label: "", score: "" }])}>Add an activity</button></div>` : null}
+          </div>`}
+      ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+      <div class="og-actions">
+        <button type="button" class="btn quiet" onClick=${onClose} disabled=${busy}>Cancel</button>
+        <button type="submit" class="btn" disabled=${busy}>${busy ? "Saving" : "Save measure"}</button>
+      </div>
+    </form>
+  <//>`;
+}
+
+/** Numbers that show whether the patient is getting better, recorded in clinic or by the patient on their page. */
+function Outcomes({ patient, outcomes, onOutcomes }) {
+  const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+
+  async function remove() {
+    if (busy || !removing) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      await api.deleteOutcome(removing.id);
+      onOutcomes(outcomes.filter((o) => o.id !== removing.id));
+      setRemoving(null);
+      toast("Record deleted");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const groups = Object.keys(MEASURE_WORDS).map((measure) => ({ measure, rows: outcomes.filter((o) => o.measure === measure) })).filter((g) => g.rows.length);
+  return html`<section class="sheet flush" aria-label="Outcome measures">
+    <div class="cl-flush-head">
+      <h2>Outcome measures</h2>
+      <button type="button" class="btn quiet" onClick=${() => setAdding(true)}>Record a measure</button>
+    </div>
+    ${failure ? html`<div class="og-pad"><${Notice} kind="bad">${failure}<//></div>` : null}
+    ${groups.length
+      ? groups.map(({ measure, rows }) => {
+          const words = MEASURE_WORDS[measure];
+          const first = rows[0];
+          const latest = rows[rows.length - 1];
+          const change = Math.round((latest.score - first.score) * 10) / 10;
+          const better = change === 0 ? null : words.better === "up" ? change > 0 : change < 0;
+          return html`<div key=${measure} class="og-pad stack tight og-measure">
+            <div class="og-set">
+              <span>
+                <strong>${words.name}</strong><br />
+                <span class="og-score">${latest.score}</span> <span class="small muted">out of 10, ${fmtDate(latest.recorded_on)}</span>
+              </span>
+              <${Trend} scores=${rows.map((r) => r.score)} />
+            </div>
+            ${rows.length > 1
+              ? html`<p class="small">
+                  <span class=${"og-chip " + (better === null ? "booked" : better ? "signed" : "to_sign")}>${better === null ? "No change" : better ? "Better" : "Worse"}</span>
+                  ${" "}From ${first.score} on ${fmtDate(first.recorded_on)} to ${latest.score}${change ? ", " + (change > 0 ? "up " : "down ") + Math.abs(change) : ""}.
+                </p>`
+              : html`<p class="small muted">First record. Record it again at a later visit to see the change.</p>`}
+            ${measure === "activities"
+              ? html`<ul class="og-plain small">${latest.items.map((item, i) => html`<li key=${i}>${item.label}: <strong>${item.score}</strong></li>`)}</ul>`
+              : null}
+            <details class="og-history">
+              <summary>All ${rows.length === 1 ? "1 record" : rows.length + " records"}</summary>
+              <ul class="og-log">
+                ${[...rows].reverse().map(
+                  (o) => html`<li key=${o.id}>
+                    <span>${fmtDate(o.recorded_on)}: <strong>${o.score}</strong> <span class="small muted">${o.source === "patient" ? "scored by the patient" : "recorded in clinic"}</span></span>
+                    <button type="button" class="btn plain" aria-label=${"Delete the " + words.name.toLowerCase() + " record of " + fmtDate(o.recorded_on)} onClick=${() => setRemoving(o)}>Delete</button>
+                  </li>`,
+                )}
+              </ul>
+            </details>
+          </div>`;
+        })
+      : html`<p class="og-pad muted">Nothing recorded yet. A pain score, or a few activities the patient finds hard, scored now and again later, shows whether treatment is working.</p>`}
+    <${OutcomeForm} open=${adding} patient=${patient} outcomes=${outcomes} onSaved=${onOutcomes} onClose=${() => setAdding(false)} />
+    <${Confirm}
+      open=${Boolean(removing)}
+      title="Delete this record?"
+      confirmLabel=${busy ? "Deleting" : "Delete record"}
+      danger=${true}
+      busy=${busy}
+      onConfirm=${remove}
+      onCancel=${() => setRemoving(null)}
+    >
+      The score of ${removing ? fmtDate(removing.recorded_on) : ""} is removed for good.
+    <//>
+  </section>`;
+}
+
 // ---------------------------------------------------------------- files
 
 const FILE_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
@@ -1060,6 +1247,7 @@ export default function Screen({ params, query = {} }) {
         <div class="cl-order-visits"><${PlanSummary} patient=${patient} plan=${data.plan} published=${Boolean(data.published)} /></div>
         <div class="cl-order-visits"><${Visits} patient=${patient} sessions=${sessions} /></div>
         <div class="cl-order-documents"><${Documents} patient=${patient} documents=${documents} /></div>
+        <div class="cl-order-documents"><${Outcomes} patient=${patient} outcomes=${data.outcomes || []} onOutcomes=${(outcomes) => setData((d) => ({ ...d, outcomes }))} /></div>
         <div class="cl-order-documents"><${Files} patient=${patient} files=${data.files || []} onFiles=${(files) => setData((d) => ({ ...d, files }))} /></div>
       </div>
       <div class="cl-patient-narrow">
