@@ -29,7 +29,7 @@ import {
   MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, tinyWebm, today, toneWav, UUID_RE,
 } from "./lib.mjs";
 
-const AUTH_BUDGET = 20;
+const AUTH_BUDGET = 22;
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 let mock = null;
@@ -1084,16 +1084,18 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   expectError(await anon.post("/auth/reset", { token: reset.token, password: "short" }), 400, "bad_request", "A short new password answers 400");
   expectOk(await anon.post("/auth/reset", { token: reset.token, password: fresh }), "The link sets a new password");
   expectError(await anon.post("/auth/reset", { token: reset.token, password: newest }), 403, "bad_reset", "A reset link works once");
+  expectError(await T.get("/me"), 401, "unauthorised", "A new password ends the sessions that were open under the old one");
   const again = expectOk(await anon.post("/auth/login", { email, password: fresh }), "The new password signs in");
   const T2 = createClient({ base: BASE, token: again.session.access_token, onResult: countAuth });
   expectError(await T2.patch("/me/password", { current_password: "not-the-password", new_password: newest }), 403, "bad_password", "Changing a password needs the current one");
   expectOk(await T2.patch("/me/password", { current_password: fresh, new_password: newest }), "A person can change their own password");
+  const T3 = createClient({ base: BASE, token: expectOk(await anon.post("/auth/login", { email, password: newest }), "The changed password signs in").session.access_token, onResult: countAuth });
 
   // Hand-over, then access off.
   expectError(await A.client.patch(`/clinic/members/${A.practitioner.id}`, { suspended: true }), 409, "own_access", "An owner cannot turn off their own access");
   expectError(await A.client.patch(`/clinic/members/${therapistId}`, { role: "front_desk" }), 409, "has_patients", "A therapist with patients cannot become front desk until they are handed over");
   assert.ok(expectOk(await A.client.post(`/clinic/members/${therapistId}/handover`, { to: A.practitioner.id }), "The owner can hand a therapist's patients to another").moved >= 2, "Hand-over says how many patients moved");
-  expectError(await T.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
+  expectError(await T3.get(`/patients/${own.id}`), 404, "not_found", "After a hand-over the first therapist no longer sees the patient");
   const off = expectOk(await A.client.patch(`/clinic/members/${therapistId}`, { suspended: true }), "The owner can turn a person's access off");
   assert.equal(off.members.find((m) => m.id === therapistId).suspended, true, "The person is listed as off");
   // The sign-in service refuses a person whose access is off before this backend is asked, so the

@@ -1,7 +1,7 @@
 // Clinic: the team, the join code, note formats and your own profile.
 import { html, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
-import { AutoText, Busy, Confirm, copyText, Dialog, errorMessage, Field, Notice, toast, useAsync } from "/physio/js/ui.js";
+import { AutoText, Busy, Confirm, copyText, Dialog, errorMessage, Field, navigate, Notice, toast, useAsync } from "/physio/js/ui.js";
 
 const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
 const ROLE_WORDS = { owner: "Owner", member: "Therapist", front_desk: "Front desk" };
@@ -818,9 +818,11 @@ function ChangePassword() {
     setFailure("");
     try {
       await api.changePassword(current, next);
-      setCurrent("");
-      setNext("");
-      toast("Password changed");
+      // A new password ends every open session, this one included.
+      api.logout();
+      navigate("/login");
+      toast("Password changed. Sign in with the new one.");
+      return undefined;
     } catch (err) {
       setFailure(errorMessage(err));
     } finally {
