@@ -130,7 +130,7 @@ Vault secrets used: `sarvam_api_key`, `soniox_api_key` (may be absent),
 ## 4. Backend
 
 Supabase Edge Function `physio` (Deno). Base URL:
-`https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio`. Deployed with
+`https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio`. Deployed with
 `verify_jwt: false`; the function does its own authentication.
 
 It is deployed through a one-line loader that imports

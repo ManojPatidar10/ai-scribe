@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
 export const API_PREFIX = "/functions/v1/physio";
-export const DEPLOYED_BASE = "https://tqrzsbzvcqfmpoyqnhlp.supabase.co" + API_PREFIX;
+export const DEPLOYED_BASE = "https://ikqkelvxelclsrsyngez.supabase.co" + API_PREFIX;
 export const MOCK_PORT = 4720;
 export const MOCK_BASE = `http://127.0.0.1:${MOCK_PORT}${API_PREFIX}`;
 /** The mock's fixed credentials. They open nothing but the mock. */

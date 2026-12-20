@@ -41,7 +41,7 @@ budget with real users.
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `PHYSIO_API_BASE` | both | Backend, e.g. `https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio`. Unset: a mock is started. |
+| `PHYSIO_API_BASE` | both | Backend, e.g. `https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio`. Unset: a mock is started. |
 | `PHYSIO_SELFTEST_TOKEN` | both | Admin token for `/admin/test-account` and `/admin/test-cleanup` outside GitHub Actions. The mock's is `mock-selftest-token`. |
 | `ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | both | Set by GitHub Actions with `id-token: write`. Then `adminAuthHeaders()` asks for a fresh identity token (audience `physio-admin`) on every call instead. |
 | `PHYSIO_INVITE_CODE` | API | Runs the sign-up cases. They create real, non-test clinics that test cleanup cannot remove, so leave it unset on production. On the mock it is `TEST-INVITE-0001` and always on. |
@@ -156,7 +156,7 @@ API test.
 
 ## Workflow (`physio-live-tests.yml`)
 
-Runs against `https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio`, on main only
+Runs against `https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio`, on main only
 (the backend accepts GitHub identity tokens from main only). Start it from the Actions
 tab (options: load test yes/no, virtual practitioners, duration, real AI yes/no), or by
 committing a change to `tests/physio/RUN-LIVE` on main, whose `key=value` lines set the

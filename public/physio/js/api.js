@@ -1,7 +1,7 @@
 // Every call the physio app makes to its backend. Screens import `api` and `auth`
 // from here and never call fetch themselves. Paths and shapes: docs/physio/SPEC.md.
 
-export const API_BASE = window.__PHYSIO_API_BASE__ || "https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio";
+export const API_BASE = window.__PHYSIO_API_BASE__ || "https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio";
 
 export class ApiError extends Error {
   /**

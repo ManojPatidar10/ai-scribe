@@ -52,7 +52,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PHYSIO_API_BASE: https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio
+  PHYSIO_API_BASE: https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio
 
 jobs:
   options:

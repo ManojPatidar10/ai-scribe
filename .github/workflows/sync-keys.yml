@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      API: https://tqrzsbzvcqfmpoyqnhlp.supabase.co/functions/v1/physio
+      API: https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio
       SONIOX_RAW: ${{ secrets.SONIOX_API_KEY }}
       ANTHROPIC_RAW: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
