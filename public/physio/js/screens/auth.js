@@ -1,6 +1,6 @@
 // Sign in and create account. One screen, two modes: #/login and #/signup.
 import { html, useEffect, useState } from "/vendor/preact-htm.js";
-import { api } from "/physio/js/api.js";
+import { api, auth } from "/physio/js/api.js";
 import { errorMessage, Field, navigate, Notice } from "/physio/js/ui.js";
 
 const MIN_PASSWORD = 10;
@@ -83,6 +83,8 @@ export default function Screen({ mode = "login", query }) {
   const [errors, setErrors] = useState({});
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
+  // Why the person was signed out, when they did not choose to be (access turned off by the owner).
+  const [why] = useState(() => auth.takeWhy());
   // Two-step sign-in: the password was right and the code is still to come.
   const [pending, setPending] = useState(null);
   const [code, setCode] = useState("");
@@ -191,6 +193,7 @@ export default function Screen({ mode = "login", query }) {
       : null}
     <form class="sheet cl-auth-form stack" onSubmit=${submit} novalidate hidden=${Boolean(pending)}>
       <h1>${signup ? "Create your account" : "Sign in"}</h1>
+      ${why && !signup ? html`<${Notice} kind="warn">${why}<//>` : null}
 
       ${signup
         ? html`<${Field} label="Your name" hint="As it should appear on notes and letters." error=${errors.name}>

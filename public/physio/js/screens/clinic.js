@@ -707,6 +707,19 @@ function Invites() {
   </section>`;
 }
 
+const TIME_ZONES = [
+  ["Australia/Sydney", "Sydney, Canberra"],
+  ["Australia/Melbourne", "Melbourne"],
+  ["Australia/Brisbane", "Brisbane"],
+  ["Australia/Adelaide", "Adelaide"],
+  ["Australia/Darwin", "Darwin"],
+  ["Australia/Perth", "Perth"],
+  ["Australia/Hobart", "Hobart"],
+  ["Pacific/Auckland", "Auckland"],
+  ["Asia/Kolkata", "India"],
+  ["UTC", "UTC"],
+];
+
 function Safety({ settings, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
@@ -733,6 +746,10 @@ function Safety({ settings, onSaved }) {
       <span>Therapists see only their own patients</span>
     </label>
     <label class="og-check">
+      <input type="checkbox" checked=${s.require_two_step === true} disabled=${busy} onChange=${(e) => save({ require_two_step: e.target.checked })} />
+      <span>Everyone must use two-step sign-in<br /><span class="small muted">Set it up for yourself first. Others are then asked to set it up before they can open anything.</span></span>
+    </label>
+    <label class="og-check">
       <input type="checkbox" checked=${s.join_code_on === true} disabled=${busy} onChange=${(e) => save({ join_code_on: e.target.checked })} />
       <span>Let people join with a shared clinic code<br /><span class="small muted">Off is safer: each person then needs an invite for their own address.</span></span>
     </label>
@@ -749,13 +766,28 @@ function Safety({ settings, onSaved }) {
       </select>
     </label>
     <label class="og-set">
+      <span>The clinic's time zone<br /><span class="small muted">Daily limits run from midnight to midnight here.</span></span>
+      <select class="select" value=${s.timezone || "Australia/Sydney"} disabled=${busy} onChange=${(e) => save({ timezone: e.target.value })}>
+        ${TIME_ZONES.map(([zone, words]) => html`<option key=${zone} value=${zone}>${words}</option>`)}
+      </select>
+    </label>
+    <label class="og-set">
+      <span>Most recording in one day, whole clinic</span>
+      <select class="select" value=${String(s.daily_audio_hours ?? 0)} disabled=${busy} onChange=${(e) => save({ daily_audio_hours: Number(e.target.value) })}>
+        ${[[0, "No clinic limit"], [20, "20 hours"], [50, "50 hours"], [100, "100 hours"], [200, "200 hours"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
+      </select>
+    </label>
+    <label class="og-set">
       <span>Keep the transcript of a signed note for</span>
       <select class="select" value=${String(s.transcript_days ?? 0)} disabled=${busy} onChange=${(e) => save({ transcript_days: Number(e.target.value) })}>
         ${[[0, "As long as the note"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
       </select>
     </label>
     ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
-    <p class="small muted">Recorded audio is never stored. Only the transcript and the note are kept. Signed notes are never deleted by these settings.</p>
+    <p class="small muted">
+      Recorded audio is turned into text and discarded: the server never stores it. A part that could not be sent waits on the recording device, for a week at most, and is
+      removed once it is sent or the person signs out. Only the transcript and the note are kept. Signed notes are never deleted by these settings.
+    </p>
   </section>`;
 }
 
@@ -968,6 +1000,15 @@ export default function Screen() {
 
   const clinic = data.clinic || {};
   const members = data.members || [];
+
+  // The clinic requires two-step sign-in and this person has not set it up: nothing else opens until they do.
+  if (clinic.settings?.require_two_step && !me?.two_step) {
+    return html`<div class="page narrow stack">
+      <h1 class="cl-name">${clinic.name}</h1>
+      <${Notice} kind="warn"><strong>Your clinic requires two-step sign-in.</strong> Set it up here to open the rest of the app.<//>
+      <${TwoStep} me=${me} onChanged=${() => reload()} />
+    </div>`;
+  }
   const mine = members.find((m) => m.id === me?.id);
   const owner = (mine?.role || me?.role) === "owner";
   const ownerName = members.find((m) => m.role === "owner")?.name;

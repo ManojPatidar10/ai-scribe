@@ -1,11 +1,13 @@
 // Record or dictate a session. The microphone is cut into short chunks, each chunk is
-// sent for transcription and then dropped: only the text is kept. The recorder and the
-// upload queue are the ones the original AI Scribe app uses, unchanged.
+// sent for transcription and then dropped: only the text is kept. Until the server has a
+// chunk it is also kept on this device (outbox.js), so a closed page mid-visit loses nothing.
+// The recorder and the upload queue are the ones the original AI Scribe app uses, unchanged.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.js";
 import { api, ApiError } from "/physio/js/api.js";
 import { Busy, errorMessage, fmtDay, fmtDuration, fmtTime, navigate, Notice } from "/physio/js/ui.js";
 import { UploadQueue } from "/js/lib/queue.js";
 import { Recorder } from "/js/recorder.js";
+import { outbox } from "/physio/js/outbox.js";
 
 const ASSIST_EVERY_MS = 90000; // the assistant refreshes by itself at most this often
 const ASSIST_NEW_LINES = 3; // and only after this many new transcript lines
@@ -87,6 +89,7 @@ function RecordScreen({ id }) {
   const [mic, setMic] = useState(null); // { title, body } when the microphone would not start
   const [note, setNote] = useState(null); // { kind: "nothing" | "failed", message }
   const [interrupted, setInterrupted] = useState("");
+  const [recovered, setRecovered] = useState(0); // parts found on this device from an earlier, cut-off recording
   const [assist, setAssist] = useState({ data: null, busy: false, error: "", at: null });
   const [, setTick] = useState(0);
 
@@ -119,15 +122,29 @@ function RecordScreen({ id }) {
         const q = new UploadQueue({
           onUpdate: onQueueUpdate,
           send: (item) =>
-            api.transcribe(id, { seq: item.seq, start: item.start, duration: item.duration, wav: item.payload }).catch((err) => {
-              throw forQueue(err);
-            }),
+            api.transcribe(id, { seq: item.seq, start: item.start, duration: item.duration, wav: item.payload }).then(
+              (answer) => {
+                outbox.remove(id, item.seq); // the server has it
+                return answer;
+              },
+              (err) => {
+                throw forQueue(err);
+              },
+            ),
         });
         for (const seg of s.segments || []) {
           q.addDone({ seq: seg.seq, start: (Number(seg.start_ms) || 0) / 1000, duration: (Number(seg.dur_ms) || 0) / 1000, text: seg.text || "" });
         }
         queue.current = q;
         sessionRef.current = s;
+        // Audio recorded here earlier that never reached the server: send it now.
+        outbox.list(id).then((saved) => {
+          if (!alive.current || queue.current !== q) return;
+          const waiting = saved.filter((part) => part.wav && !q.items.has(part.seq));
+          for (const part of saved) if (q.items.has(part.seq)) outbox.remove(id, part.seq);
+          for (const part of waiting) q.add({ seq: part.seq, start: part.start, duration: part.duration, payload: part.wav });
+          if (waiting.length) setRecovered(waiting.length);
+        });
         if (s.assistant) {
           const upTo = Number(s.assistant.at_seq);
           assistRef.current.lines = (s.segments || []).filter((seg) => seg.text && (!Number.isFinite(upTo) || seg.seq <= upTo)).length;
@@ -254,7 +271,10 @@ function RecordScreen({ id }) {
     const rec = new Recorder({
       firstSeq: q.nextSeq,
       startOffset: totalSeconds(),
-      onChunk: (c) => q.add({ seq: c.seq, start: c.start, duration: c.duration, payload: c.wav, silent: c.silent }),
+      onChunk: (c) => {
+        if (!c.silent && c.wav) outbox.put(id, { seq: c.seq, start: c.start, duration: c.duration, wav: c.wav });
+        q.add({ seq: c.seq, start: c.start, duration: c.duration, payload: c.wav, silent: c.silent });
+      },
       onLevel: (peak) => {
         const now = performance.now();
         if (now - lastDraw < 80) return;
@@ -327,6 +347,7 @@ function RecordScreen({ id }) {
       setPhase("stuck");
       return false;
     }
+    outbox.clear(id); // everything reached the server
     return true;
   }
 
@@ -485,6 +506,12 @@ function RecordScreen({ id }) {
           </div>
           <canvas class="se-meter" ref=${canvas} aria-hidden="true"></canvas>
 
+          ${recovered
+            ? html`<${Notice} kind="good">
+                ${recovered === 1 ? "1 part" : recovered + " parts"} of this recording had not been sent when the page was last closed. ${recovered === 1 ? "It was" : "They were"} kept
+                on this device and ${recovered === 1 ? "is" : "are"} being sent now.
+              <//>`
+            : null}
           ${interrupted
             ? html`<${Notice} kind="warn"><strong>${interrupted}</strong> Nothing recorded so far is lost. Choose Resume to carry on.<//>`
             : null}
@@ -538,14 +565,14 @@ function RecordScreen({ id }) {
 
           <p class="muted small">
             ${recording || phase === "paused"
-              ? "The screen stays on while you record. The audio is not stored: it is turned into text and discarded."
+              ? "The screen stays on while you record. The audio is turned into text and then discarded."
               : phase === "ready" || phase === "starting"
                 ? hasEarlier
                   ? fmtDuration(seconds) + " is already recorded. New audio is added to the same transcript."
                   : live
-                    ? "Put the device between you and " + patientName.split(/\s+/)[0] + ". The audio is not stored: it is turned into text and discarded."
-                    : "Say what you would write, in any order. The audio is not stored: it is turned into text and discarded."
-                : "The audio is not stored. Only the text below is kept."}
+                    ? "Put the device between you and " + patientName.split(/\s+/)[0] + ". The audio is turned into text and then discarded."
+                    : "Say what you would write, in any order. The audio is turned into text and then discarded."
+                : "The audio is discarded once it is text. Only the text below is kept."}
           </p>
         </section>
 

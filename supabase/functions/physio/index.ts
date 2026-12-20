@@ -36,6 +36,7 @@ import {
   addAudioUsage,
   audit,
   checkAudioCap,
+  checkClinicCap,
   clearSecretCache,
   countGeneration,
   db,
@@ -77,10 +78,12 @@ import {
   hashToken,
   INVITE_DAYS,
   isRole,
+  localDay,
   RESET_MINUTES,
   overlaps,
   seesPatient,
   settingsChange,
+  twoStepSetupRoute,
   visitFields,
   visitRange,
   visitState,
@@ -99,7 +102,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.4.0";
+const VERSION = "physio-1.6.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -579,7 +582,7 @@ async function aiContext(fake: boolean): Promise<AiContext> {
 async function startGeneration(req: Request, p: Practitioner): Promise<AiContext> {
   const fake = faking(req, p).ai;
   const ctx = await aiContext(fake);
-  if (!fake) await countGeneration(p.id);
+  if (!fake) await countGeneration(p.id, localDay(p.clinic.settings.timezone));
   return ctx;
 }
 
@@ -656,7 +659,12 @@ async function patchClinic(req: Request, p: Practitioner) {
   if (body.settings !== undefined) {
     const change = settingsChange(body.settings);
     changed = Object.keys(change);
-    patch.settings = { ...(await freshPractitioner(p)).clinic.settings, ...change };
+    const now = await freshPractitioner(p);
+    // The owner cannot lock the clinic behind a step they have not taken themselves.
+    if (change.require_two_step === true && !now.two_step) {
+      throw new HttpError(409, "two_step_first", "Set up two-step sign-in for yourself first. Then you can require it of everyone.");
+    }
+    patch.settings = { ...now.clinic.settings, ...change };
   }
   const { error } = await db().from("physio_clinics").update(patch).eq("id", p.clinic_id);
   if (error) throw dbFail("clinic update", error);
@@ -958,7 +966,7 @@ async function revokeShare(p: Practitioner, id: string) {
 // ---------------------------------------------------------------- sessions
 
 async function listSessions(url: URL, p: Practitioner) {
-  const date = url.searchParams.get("date") || utcDay();
+  const date = url.searchParams.get("date") || localDay(p.clinic.settings.timezone);
   if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
   const { data, error } = await db()
     .from("physio_sessions")
@@ -992,7 +1000,7 @@ async function createSession(req: Request, p: Practitioner) {
   const mode = body.mode;
   if (mode !== "live" && mode !== "dictation") throw bad("mode must be live or dictation.");
   const format = await resolveFormat(p.clinic_id, body.format_id);
-  let sessionDate = utcDay();
+  let sessionDate = localDay(p.clinic.settings.timezone);
   if (body.session_date !== undefined && body.session_date !== null && body.session_date !== "") {
     if (!isDate(body.session_date)) throw bad("Enter the session date as YYYY-MM-DD.");
     sessionDate = body.session_date;
@@ -1127,10 +1135,14 @@ async function transcribeChunk(req: Request, url: URL, p: Practitioner, id: stri
   if (seconds > MAX_CHUNK_SECONDS) throw tooLong();
 
   const fake = faking(req, p).speech;
-  if (!fake) await checkAudioCap(p.id);
+  if (!fake) {
+    const day = localDay(p.clinic.settings.timezone);
+    await checkClinicCap(p.clinic_id, day, p.clinic.settings.daily_audio_hours);
+    await checkAudioCap(p.id, day);
+  }
   const result = await transcribe(wav, { fake, seq });
   // The cap counts what was actually sent, measured from the audio, not what the caller says.
-  if (!fake) await addAudioUsage(p.id, seconds);
+  if (!fake) await addAudioUsage(p.id, seconds, localDay(p.clinic.settings.timezone));
 
   const duration = stated ?? seconds;
   // The session is written first: it answers 409 if the note was signed while the audio
@@ -1401,7 +1413,8 @@ async function createDocument(req: Request, p: Practitioner, id: string) {
     plan: planRow && !isEmptyPlan(planRow.plan) ? planRow.plan : null,
     practitioner_name: p.name,
     clinic_name: p.clinic.name,
-    date: utcDay(),
+    // The date on the letter is the clinic's own date, not the server's.
+    date: localDay(p.clinic.settings.timezone),
   });
   const { data, error } = await db()
     .from("physio_documents")
@@ -1514,7 +1527,7 @@ async function deleteVideo(p: Practitioner, id: string) {
 
 async function daySummary(req: Request, p: Practitioner) {
   const body = await readJson(req);
-  const date = body.date === undefined || body.date === null || body.date === "" ? utcDay() : body.date;
+  const date = body.date === undefined || body.date === null || body.date === "" ? localDay(p.clinic.settings.timezone) : body.date;
   if (!isDate(date)) throw bad("Enter the date as YYYY-MM-DD.");
   const { data, error } = await db()
     .from("physio_sessions")
@@ -2602,6 +2615,11 @@ async function handle(req: Request, url: URL, route: string[]): Promise<Response
   if (!run) throw noRoute();
   const p = await requirePractitioner(req);
   if (p.role === "front_desk" && !frontDeskMay(m, route)) throw new HttpError(403, "forbidden", "The front desk cannot open clinical records.");
+  if (p.clinic.settings.require_two_step && !p.two_step && !twoStepSetupRoute(m, route)) {
+    // What is remembered about a person may be a minute old: ask again before refusing someone who has just set it up.
+    const fresh = await loadPractitioner(p.id, true);
+    if (!fresh?.two_step) throw new HttpError(403, "two_step_needed", "Your clinic requires two-step sign-in. Set it up in your profile to continue.");
+  }
   return json(await run(p));
 }
 

@@ -20,8 +20,11 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
-import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64 } from "./lib.mjs";
-import { DEFAULT_SETTINGS, inviteProblem, seesPatient, settingsChange, visitFields, visitRange, visitState } from "../../supabase/functions/physio/org.ts";
+import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64, totp } from "./lib.mjs";
+import {
+  DEFAULT_SETTINGS, FRONT_DESK_PATIENT_FIELDS, frontDeskMay, INVITE_TOKEN_RE, inviteProblem, overlaps, RESET_MINUTES, seesPatient, settingsChange,
+  twoStepSetupRoute, visitFields, visitRange, visitState,
+} from "../../supabase/functions/physio/org.ts";
 
 export { API_PREFIX, MOCK_INVITE_CODE, MOCK_SELFTEST_TOKEN };
 export const DEFAULT_PORT = MOCK_PORT;
@@ -356,6 +359,7 @@ function newState() {
     clinics: new Map(), practitioners: new Map(), tokens: new Map(), refreshTokens: new Map(), formats: new Map(),
     patients: new Map(), sessions: new Map(), plans: new Map(), documents: new Map(), videos: new Map(),
     progress: new Map(), usage: new Map(), daySummaries: new Map(), audit: [],
+    visits: new Map(), invites: new Map(), files: new Map(), resets: new Map(),
     calls: [],                 // the last 500 requests: { at, method, path, route, status, ms }
     callCounts: new Map(),     // "METHOD /pattern" -> how many times it was called
     chunks: [],                // the last 200 transcribe uploads, as inspected
@@ -397,8 +401,9 @@ export async function startMock(options = {}) {
 
   // ---- helpers over the state
 
-  const audit = (who, action, entity, entityId) => {
-    state.audit.push({ at: nowIso(), clinic_id: who?.clinic_id ?? null, practitioner_id: who?.id ?? null, action, entity, entity_id: entityId ?? null });
+  let auditSeq = 0;
+  const audit = (who, action, entity, entityId, meta = null) => {
+    state.audit.push({ id: ++auditSeq, at: nowIso(), clinic_id: who?.clinic_id ?? null, practitioner_id: who?.id ?? null, action, entity, entity_id: entityId ?? null, meta });
     if (state.audit.length > 2000) state.audit.splice(0, 1000);
   };
 
@@ -439,12 +444,12 @@ export async function startMock(options = {}) {
   };
   function countGeneration(who) {
     if (!config.caps) return;
-    if (++usageOf(who).generations > (config.caps.generations ?? 400)) throw new HttpError(429, "daily_limit", "You have reached today's limit for drafting (400 a day). It resets at midnight UTC.");
+    if (++usageOf(who).generations > (config.caps.generations ?? 400)) throw new HttpError(429, "daily_limit", "You have reached today's limit for drafting (400 a day). It resets at midnight.");
   }
   function countAudio(who, seconds) {
     if (!config.caps) return;
     const row = usageOf(who);
-    if (row.audio_seconds >= (config.caps.audioSeconds ?? 8 * 3600)) throw new HttpError(429, "daily_limit", "You have reached today's limit for recorded audio (8 hours). It resets at midnight UTC.");
+    if (row.audio_seconds >= (config.caps.audioSeconds ?? 8 * 3600)) throw new HttpError(429, "daily_limit", "You have reached today's limit for recorded audio (8 hours). It resets at midnight.");
     row.audio_seconds += seconds;
   }
   /** Supabase Auth allows about 30 sign-ups plus sign-ins per five minutes from the backend's address. */
@@ -473,13 +478,15 @@ export async function startMock(options = {}) {
 
   const practitionerAnswer = (p) => {
     const clinic = state.clinics.get(p.clinic_id);
-    return { id: p.id, name: p.name, email: p.email, role: p.role, clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null, settings: clinic.settings } };
+    return { id: p.id, name: p.name, email: p.email, role: p.role, two_step: Boolean(p.two_step), clinic: { id: clinic.id, name: clinic.name, join_code: p.role === "owner" ? clinic.join_code : null, settings: clinic.settings } };
   };
-  function newTokens(practitioner) {
+  /** `full` is false for the session the password step gives someone with two-step sign-in: it opens nothing until the code is given. */
+  function newTokens(practitioner, full = !practitioner.two_step) {
     const access = `mock-at-${randomToken()}`;
     const refresh = `mock-rt-${randomToken()}`;
     const expires_at = Math.floor(Date.now() / 1000) + config.tokenTtlSeconds;
-    state.tokens.set(access, { practitioner_id: practitioner.id, expires_at });
+    state.tokens.set(access, { practitioner_id: practitioner.id, expires_at, full });
+    (state.refreshFull ??= new Map()).set(refresh, full);
     state.refreshTokens.set(refresh, practitioner.id);
     return { access_token: access, refresh_token: refresh, expires_at };
   }
@@ -489,7 +496,7 @@ export async function startMock(options = {}) {
     return clinic;
   }
   function createAccount({ name, email, password, clinic, role }) {
-    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso() };
+    const p = { id: randomUUID(), clinic_id: clinic.id, email, name, role, password, created_at: nowIso(), suspended_at: null, two_step: false, factor: null, last_login_at: nowIso() };
     state.practitioners.set(p.id, p);
     return p;
   }
@@ -504,10 +511,14 @@ export async function startMock(options = {}) {
     for (const d of [...state.documents.values()]) if (d.patient_id === id) state.documents.delete(d.id);
     for (const v of [...state.videos.values()]) if (v.patient_id === id) state.videos.delete(v.id);
     for (const [k, p] of [...state.progress]) if (p.patient_id === id) state.progress.delete(k);
+    for (const v of [...state.visits.values()]) if (v.patient_id === id) state.visits.delete(v.id);
+    for (const f of [...state.files.values()]) if (f.patient_id === id) state.files.delete(f.id);
   }
   function removeClinic(id) {
     for (const p of [...state.patients.values()]) if (p.clinic_id === id) removePatient(p.id);
     for (const f of [...state.formats.values()]) if (f.clinic_id === id) state.formats.delete(f.id);
+    for (const i of [...state.invites.values()]) if (i.clinic_id === id) state.invites.delete(i.id);
+    for (const [k, r] of [...state.resets]) if (r.clinic_id === id) state.resets.delete(k);
     for (const p of [...state.practitioners.values()]) {
       if (p.clinic_id !== id) continue;
       state.practitioners.delete(p.id);
@@ -523,8 +534,22 @@ export async function startMock(options = {}) {
 
   const patientShape = (p) => ({
     id: p.id, name: p.name, dob: p.dob, sex: p.sex, phone: p.phone, email: p.email, condition: p.condition,
-    memory: normaliseMemory(p.memory), share_token: p.share_token, practitioner_id: p.practitioner_id ?? null, archived: Boolean(p.archived_at), created_at: p.created_at,
+    memory: normaliseMemory(p.memory), share_token: p.share_token, share_expires_at: p.share_token ? p.share_expires_at ?? null : null,
+    practitioner_id: p.practitioner_id ?? null, archived: Boolean(p.archived_at), created_at: p.created_at,
   });
+  /** What the front desk gets back: who the patient is and how to reach them, nothing clinical. */
+  const contactShape = (p) => ({ id: p.id, name: p.name, dob: p.dob ?? null, sex: p.sex ?? null, phone: p.phone ?? null, email: p.email ?? null, practitioner_id: p.practitioner_id ?? null });
+  const settingsOf = (who) => state.clinics.get(who.clinic_id)?.settings ?? DEFAULT_SETTINGS;
+  /** Someone who can be a patient's therapist: an owner or therapist of this clinic whose access is on. */
+  const requireTherapist = (clinicId, id) => {
+    const t = isUuid(id) ? state.practitioners.get(id.toLowerCase()) : null;
+    if (!t || t.clinic_id !== clinicId || t.suspended_at || t.role === "front_desk") throw bad("Choose a therapist who works at this clinic.");
+    return t;
+  };
+  const endSessions = (practitionerId) => {
+    for (const [t, v] of [...state.tokens]) if (v.practitioner_id === practitionerId) state.tokens.delete(t);
+    for (const [t, v] of [...state.refreshTokens]) if (v === practitionerId) state.refreshTokens.delete(t);
+  };
   function ageOf(dob) {
     if (!isDate(dob)) return null;
     const born = new Date(`${dob}T00:00:00Z`);
@@ -662,7 +687,8 @@ export async function startMock(options = {}) {
     const missing = () => new HttpError(404, "link_not_found", "This link is no longer active. Ask your physiotherapist for a new one.");
     if (typeof token !== "string" || !SHARE_TOKEN_RE.test(token)) throw missing();
     const patient = [...state.patients.values()].find((p) => p.share_token && sameText(p.share_token, token));
-    if (!patient) {
+    // A link past its end date answers exactly like one that never existed.
+    if (!patient || (patient.share_expires_at && Date.parse(patient.share_expires_at) <= Date.now())) {
       await sleep(Math.min(250, config.failDelayMs));
       throw missing();
     }
@@ -743,12 +769,106 @@ export async function startMock(options = {}) {
     }
     authAttempt();
     const p = [...state.practitioners.values()].find((x) => x.email === email);
-    if (!p || !sameText(p.password, password)) {
+    // A person whose access is off is refused like a wrong password, as the real sign-in service does.
+    if (!p || !sameText(p.password, password) || p.suspended_at) {
       await sleep(config.failDelayMs);
       throw wrong;
     }
+    p.last_login_at = nowIso();
     audit(p, "login", "practitioner", p.id);
+    if (p.two_step) return { session: newTokens(p, false), practitioner: practitionerAnswer(p), mfa_required: true };
     return { session: newTokens(p), practitioner: practitionerAnswer(p) };
+  });
+
+  // ---- two-step sign-in and passwords
+
+  const sixDigits = (v) => {
+    const code = typeof v === "string" ? v.replace(/\s+/g, "") : "";
+    if (!/^\d{6}$/.test(code)) throw bad("Enter the 6-digit code from your authenticator app.");
+    return code;
+  };
+  /** A code is good for its 30 seconds (and the 30 either side), and only once. */
+  const checkCode = (factor, code) => {
+    const wrong = new HttpError(403, "bad_code", "That code is not right. Codes change every 30 seconds; enter the one showing now.");
+    if (!factor) throw new HttpError(403, "bad_code", "That code could not be checked. Start again.");
+    const step = Math.floor(Date.now() / 30_000);
+    const hit = [step, step - 1, step + 1].find((n) => totp(factor.secret, n * 30_000) === code);
+    if (hit === undefined || factor.used.has(hit)) throw wrong;
+    factor.used.add(hit);
+  };
+  const newPassword = (v) => {
+    const password = typeof v === "string" ? v : "";
+    if (password.length < 10) throw bad("Use a password of at least 10 characters.");
+    if (password.length > 72) throw bad("Use a password of 72 characters or fewer.");
+    return password;
+  };
+  const base32 = (bytes) => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = "";
+    for (const b of bytes) bits += b.toString(2).padStart(8, "0");
+    return bits.match(/.{5}/g).map((five) => alphabet[parseInt(five, 2)]).join("");
+  };
+
+  route("POST", "/auth/mfa/verify", "half", (c) => {
+    const code = sixDigits(c.json().code);
+    if (!c.who.two_step || !c.who.factor) throw bad("Two-step sign-in is not set up for this account.");
+    checkCode(c.who.factor, code);
+    return { session: newTokens(c.who, true), practitioner: practitionerAnswer(c.who) };
+  });
+  route("POST", "/me/two-step", "user", (c) => {
+    if (c.who.two_step) throw new HttpError(409, "already_on", "Two-step sign-in is already on.");
+    c.who.factor = { id: randomUUID(), secret: base32(randomBytes(20)), used: new Set() };
+    const uri = `otpauth://totp/AI%20Scribe%20Physio:${encodeURIComponent(c.who.email)}?secret=${c.who.factor.secret}&issuer=AI%20Scribe%20Physio`;
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#fff"/><path d="M1 1h2v2H1zM5 1h2v2H5zM1 5h2v2H1zM4 4h1v1H4zM6 6h1v1H6z"/></svg>';
+    return { factor_id: c.who.factor.id, secret: c.who.factor.secret, uri, qr: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+  });
+  route("POST", "/me/two-step/confirm", "user", (c) => {
+    const body = c.json();
+    const code = sixDigits(body.code);
+    if (typeof body.factor_id !== "string" || !body.factor_id) throw bad("Start setting up two-step sign-in again.");
+    checkCode(c.who.factor && c.who.factor.id === body.factor_id ? c.who.factor : null, code);
+    c.who.two_step = true;
+    // Sessions that have not given a code stop working, as with the real sign-in service.
+    for (const v of state.tokens.values()) if (v.practitioner_id === c.who.id) v.full = false;
+    audit(c.who, "two_step.on", "practitioner", c.who.id);
+    return { session: newTokens(c.who, true), practitioner: practitionerAnswer(c.who) };
+  });
+  route("DELETE", "/me/two-step", "user", (c) => {
+    c.who.two_step = false;
+    c.who.factor = null;
+    audit(c.who, "two_step.off", "practitioner", c.who.id);
+    return { practitioner: practitionerAnswer(c.who) };
+  });
+  route("PATCH", "/me/password", "user", async (c) => {
+    const body = c.json();
+    const current = typeof body.current_password === "string" ? body.current_password : "";
+    const password = newPassword(body.new_password);
+    if (!current || !sameText(c.who.password, current)) {
+      await sleep(config.failDelayMs);
+      throw new HttpError(403, "bad_password", "Your current password is not correct.");
+    }
+    c.who.password = password;
+    endSessions(c.who.id); // a new password ends every open session
+    audit(c.who, "password.change", "practitioner", c.who.id);
+    return { ok: true };
+  });
+  route("POST", "/auth/reset", "public", async (c) => {
+    const body = c.json();
+    const token = typeof body.token === "string" ? body.token.trim() : "";
+    const row = INVITE_TOKEN_RE.test(token) ? state.resets.get(token) : null;
+    if (!row || row.used_at || !(Date.parse(row.expires_at) > Date.now())) {
+      await sleep(config.failDelayMs);
+      throw new HttpError(403, "bad_reset", "This link no longer works. Ask the clinic owner for a new one.");
+    }
+    const password = newPassword(body.password);
+    const person = state.practitioners.get(row.practitioner_id);
+    row.used_at = nowIso();
+    if (person) {
+      person.password = password;
+      endSessions(person.id);
+      audit(person, "password.reset", "practitioner", person.id);
+    }
+    return { ok: true };
   });
 
   route("POST", "/auth/refresh", "public", (c) => {
@@ -758,7 +878,7 @@ export async function startMock(options = {}) {
     const p = state.practitioners.get(state.refreshTokens.get(given));
     if (!p) throw new HttpError(401, "unauthorised", "Your session has ended. Sign in again.");
     state.refreshTokens.delete(given); // a refresh token works once
-    return { session: newTokens(p) };
+    return { session: newTokens(p, state.refreshFull?.get(given) ?? !p.two_step) };
   });
 
   route("GET", "/me", "user", (c) => ({ practitioner: practitionerAnswer(c.who) }));
@@ -767,25 +887,97 @@ export async function startMock(options = {}) {
     return { practitioner: practitionerAnswer(c.who) };
   });
 
-  route("GET", "/clinic", "user", (c) => ({
-    clinic: practitionerAnswer(c.who).clinic,
-    members: [...state.practitioners.values()].filter((p) => p.clinic_id === c.who.clinic_id).sort(oldestCreated).map((p) => ({ id: p.id, name: p.name, email: p.email, role: p.role })),
-  }));
+  const clinicAnswer = (who) => ({
+    clinic: practitionerAnswer(who).clinic,
+    members: [...state.practitioners.values()].filter((p) => p.clinic_id === who.clinic_id).sort(oldestCreated).map((p) => ({
+      id: p.id, name: p.name, email: p.email, role: p.role, suspended: Boolean(p.suspended_at), two_step: Boolean(p.two_step),
+      // Only the owner sees how much work each person has and when they last signed in.
+      ...(who.role === "owner"
+        ? {
+            last_login_at: p.last_login_at ?? null,
+            patients: [...state.patients.values()].filter((x) => x.practitioner_id === p.id && !x.archived_at).length,
+            to_sign: [...state.sessions.values()].filter((x) => x.practitioner_id === p.id && (x.status === "recorded" || x.status === "drafted")).length,
+          }
+        : {}),
+    })),
+  });
+  route("GET", "/clinic", "user", (c) => clinicAnswer(c.who));
+  const loadMember = (c) => {
+    const member = isUuid(c.params.id) ? state.practitioners.get(c.params.id.toLowerCase()) : null;
+    if (!member || member.clinic_id !== c.who.clinic_id) throw notFound("person");
+    return member;
+  };
+  route("PATCH", "/clinic/members/:id", "owner", (c) => {
+    const member = loadMember(c);
+    const body = c.json();
+    const patch = {};
+    if (body.role !== undefined) {
+      if (!["owner", "member", "front_desk"].includes(body.role)) throw bad("The role must be owner, member or front_desk.");
+      if (body.role !== member.role) patch.role = body.role;
+    }
+    if (body.suspended !== undefined) {
+      if (typeof body.suspended !== "boolean") throw bad("suspended must be true or false.");
+      if (body.suspended !== Boolean(member.suspended_at)) patch.suspended_at = body.suspended ? nowIso() : null;
+    }
+    if (!Object.keys(patch).length) return clinicAnswer(c.who);
+    if (member.id === c.who.id) throw new HttpError(409, "own_access", "You cannot change your own role or turn off your own access. Ask another owner to do it.");
+    if (patch.role === "front_desk" && [...state.patients.values()].some((x) => x.practitioner_id === member.id)) {
+      throw new HttpError(409, "has_patients", "This person still has patients. Hand them to another therapist first.");
+    }
+    Object.assign(member, patch);
+    audit(c.who, "member.update", "practitioner", member.id, { ...(patch.role ? { role: patch.role } : {}), ...("suspended_at" in patch ? { suspended: Boolean(patch.suspended_at) } : {}) });
+    return clinicAnswer(c.who);
+  });
+  route("POST", "/clinic/members/:id/handover", "owner", (c) => {
+    const member = loadMember(c);
+    const to = requireTherapist(c.who.clinic_id, c.json().to);
+    if (to.id === member.id) throw bad("Choose a different therapist to hand the patients to.");
+    let moved = 0;
+    for (const x of state.patients.values()) {
+      if (x.practitioner_id !== member.id) continue;
+      x.practitioner_id = to.id;
+      moved++;
+    }
+    for (const v of state.visits.values()) if (v.practitioner_id === member.id && v.status === "booked" && Date.parse(v.starts_at) > Date.now()) v.practitioner_id = to.id;
+    audit(c.who, "member.handover", "practitioner", member.id, { to: to.id, patients: moved });
+    return { moved };
+  });
+  route("POST", "/clinic/members/:id/reset", "owner", (c) => {
+    const member = loadMember(c);
+    if (member.id === c.who.id) throw bad("To change your own password, use Your profile.");
+    for (const [k, r] of [...state.resets]) if (r.practitioner_id === member.id && !r.used_at) state.resets.delete(k); // only the newest link works
+    const token = randomToken(24);
+    const expires = new Date(Date.now() + RESET_MINUTES * 60_000).toISOString();
+    state.resets.set(token, { clinic_id: c.who.clinic_id, practitioner_id: member.id, expires_at: expires, used_at: null });
+    audit(c.who, "member.reset_link", "practitioner", member.id);
+    return { token, expires_at: expires };
+  });
+  route("POST", "/clinic/members/:id/two-step-off", "owner", (c) => {
+    const member = loadMember(c);
+    member.two_step = false;
+    member.factor = null;
+    audit(c.who, "two_step.off", "practitioner", member.id);
+    return { ok: true };
+  });
   route("PATCH", "/clinic", "owner", (c) => {
     const body = c.json();
     if (body.name !== undefined || body.settings === undefined) c.clinic.name = reqText(body, "name", 120, "The clinic name");
     if (body.settings !== undefined) {
+      let change;
       try {
-        c.clinic.settings = { ...c.clinic.settings, ...settingsChange(body.settings) };
+        change = settingsChange(body.settings);
       } catch (err) {
         throw bad(err.message);
       }
+      // The owner cannot lock the clinic behind a step they have not taken themselves.
+      if (change.require_two_step === true && !c.who.two_step) throw new HttpError(409, "two_step_first", "Set up two-step sign-in for yourself first. Then you can require it of everyone.");
+      c.clinic.settings = { ...c.clinic.settings, ...change };
+      audit(c.who, "clinic.settings", "clinic", c.clinic.id, { changed: Object.keys(change) });
     }
     return { clinic: practitionerAnswer(c.who).clinic };
   });
 
-  // ---- organisation and schedule. A thin stand-in: the visits are kept, the access
-  // rules, invites and clash checks of the real backend are not copied here.
+  // ---- organisation and schedule: the same rules as the real backend, over the in-memory state.
   const visitShape = (v) => ({
     id: v.id, starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, note: v.note ?? null, status: v.status,
     state: visitState(v.status, v.session_id ? state.sessions.get(v.session_id)?.status ?? null : null),
@@ -793,9 +985,10 @@ export async function startMock(options = {}) {
     practitioner: { id: v.practitioner_id, name: state.practitioners.get(v.practitioner_id)?.name ?? "" },
     session_id: v.session_id ?? null,
   });
-  const visitsOf = (c, from, to) =>
-    [...(state.visits ??= new Map()).values()]
-      .filter((v) => v.clinic_id === c.who.clinic_id && v.starts_at >= from && v.starts_at < to)
+  /** `who` is a person's id, or "all" for the whole clinic. */
+  const visitsBetween = (clinicId, from, to, who) =>
+    [...state.visits.values()]
+      .filter((v) => v.clinic_id === clinicId && v.starts_at >= from && v.starts_at < to && (who === "all" || v.practitioner_id === who))
       .sort((a, b) => a.starts_at.localeCompare(b.starts_at));
   const checked = (fn) => {
     try {
@@ -804,8 +997,25 @@ export async function startMock(options = {}) {
       throw bad(err.message);
     }
   };
+  /** Whose diary a request is for: a therapist's own, or anyone's ("all" for everyone) for the owner and the front desk. */
+  const diaryOf = (who, asked) => {
+    if (who.role === "member") {
+      if (asked && asked !== who.id) throw new HttpError(403, "forbidden", "A therapist sees only their own diary.");
+      return who.id;
+    }
+    if (!asked) return who.role === "front_desk" ? "all" : who.id;
+    if (asked !== "all" && !isUuid(asked)) throw bad("Choose whose diary to show.");
+    return asked;
+  };
+  const refuseClash = (clinicId, therapistId, startsAt, minutes, except) => {
+    const start = Date.parse(startsAt);
+    const clash = [...state.visits.values()].some(
+      (v) => v.clinic_id === clinicId && v.practitioner_id === therapistId && v.id !== except && v.status === "booked" && overlaps(start, minutes, Date.parse(v.starts_at), Number(v.minutes)),
+    );
+    if (clash) throw new HttpError(409, "slot_taken", "That therapist already has a visit at that time.");
+  };
   const inviteShape = (i) => ({ id: i.id, email: i.email, role: i.role, created_at: i.created_at, expires_at: i.expires_at });
-  const openInvites = (c) => [...(state.invites ??= new Map()).values()].filter((i) => i.clinic_id === c.who.clinic_id && !i.used_at && Date.parse(i.expires_at) > Date.now());
+  const openInvites = (c) => [...state.invites.values()].filter((i) => i.clinic_id === c.who.clinic_id && !i.used_at && Date.parse(i.expires_at) > Date.now());
   route("GET", "/clinic/invites", "owner", (c) => ({ invites: openInvites(c).map(inviteShape) }));
   route("POST", "/clinic/invites", "owner", (c) => {
     const body = c.json();
@@ -821,46 +1031,176 @@ export async function startMock(options = {}) {
     return { invite: inviteShape(invite), token: invite.token };
   });
   route("DELETE", "/clinic/invites/:id", "owner", (c) => {
-    const invite = (state.invites ??= new Map()).get(c.params.id);
+    const invite = state.invites.get(c.params.id);
     if (!invite || invite.clinic_id !== c.who.clinic_id) throw notFound("invite");
     state.invites.delete(invite.id);
     return { ok: true };
   });
-  route("GET", "/clinic/activity", "owner", () => ({ entries: [], next_before: null }));
+  route("GET", "/clinic/activity", "owner", (c) => {
+    const before = Number(c.query.get("before")) || null;
+    const rows = state.audit.filter((a) => a.clinic_id === c.who.clinic_id && (!before || a.id < before)).sort((a, b) => b.id - a.id).slice(0, 50);
+    const person = (id) => state.practitioners.get(id)?.name ?? null;
+    return {
+      entries: rows.map((r) => ({
+        id: r.id, at: r.at, who: person(r.practitioner_id), action: r.action, entity: r.entity ?? null,
+        subject: r.entity === "patient" ? state.patients.get(r.entity_id)?.name ?? null : r.entity === "practitioner" ? person(r.entity_id) : null,
+        meta: r.meta ?? null,
+      })),
+      next_before: rows.length === 50 ? rows[rows.length - 1].id : null,
+    };
+  });
   route("GET", "/appointments", "user", (c) => {
     const { from, to } = checked(() => visitRange(c.url.searchParams.get("from"), c.url.searchParams.get("to")));
-    return { visits: visitsOf(c, from, to).map(visitShape) };
+    return { visits: visitsBetween(c.who.clinic_id, from, to, diaryOf(c.who, c.url.searchParams.get("practitioner"))).map(visitShape) };
   });
   route("POST", "/appointments", "user", (c) => {
     const fields = checked(() => visitFields(c.json(), true));
-    loadPatient(c.who, fields.patient_id);
-    const visit = { id: randomUUID(), clinic_id: c.who.clinic_id, practitioner_id: c.who.id, kind: "follow_up", note: null, status: "booked", session_id: null, ...fields };
-    (state.visits ??= new Map()).set(visit.id, visit);
+    let therapistId = fields.practitioner_id;
+    if (c.who.role === "member") {
+      if (therapistId && therapistId !== c.who.id) throw new HttpError(403, "forbidden", "A therapist books visits in their own diary.");
+      therapistId = c.who.id;
+    } else if (!therapistId) {
+      if (c.who.role === "front_desk") throw bad("Choose the therapist for this visit.");
+      therapistId = c.who.id;
+    }
+    requireTherapist(c.who.clinic_id, therapistId);
+    // The front desk books for any patient; a therapist only for a patient they may open.
+    const patient = c.who.role === "front_desk" ? load(state.patients, "patient", c.who.clinic_id, fields.patient_id) : loadPatient(c.who, fields.patient_id);
+    refuseClash(c.who.clinic_id, therapistId, fields.starts_at, fields.minutes);
+    const visit = { id: randomUUID(), clinic_id: c.who.clinic_id, kind: "follow_up", note: null, status: "booked", session_id: null, ...fields, practitioner_id: therapistId };
+    state.visits.set(visit.id, visit);
+    if (!patient.practitioner_id) patient.practitioner_id = therapistId; // a patient nobody looks after yet becomes this therapist's
+    audit(c.who, "visit.create", "patient", patient.id, { visit: visit.id });
     return { visit: visitShape(visit) };
   });
+  /** A visit a therapist may not see answers as if it did not exist. */
   const loadVisit = (c) => {
-    const visit = (state.visits ??= new Map()).get(c.params.id);
-    if (!visit || visit.clinic_id !== c.who.clinic_id) throw notFound("visit");
+    const visit = state.visits.get(c.params.id);
+    if (!visit || visit.clinic_id !== c.who.clinic_id || (c.who.role === "member" && visit.practitioner_id !== c.who.id)) throw notFound("visit");
     return visit;
   };
   route("PATCH", "/appointments/:id", "user", (c) => {
     const visit = loadVisit(c);
-    Object.assign(visit, checked(() => visitFields(c.json(), false)));
+    const patch = checked(() => visitFields(c.json(), false));
+    if (patch.practitioner_id !== undefined && patch.practitioner_id !== visit.practitioner_id) {
+      if (c.who.role === "member") throw new HttpError(403, "forbidden", "Only the owner or the front desk can move a visit to another therapist.");
+      requireTherapist(c.who.clinic_id, patch.practitioner_id);
+    }
+    const next = { ...visit, ...patch };
+    const moved = ["starts_at", "minutes", "practitioner_id", "status"].some((key) => patch[key] !== undefined && patch[key] !== visit[key]);
+    if (moved && next.status === "booked") refuseClash(c.who.clinic_id, next.practitioner_id, next.starts_at, Number(next.minutes), visit.id);
+    Object.assign(visit, patch);
     return { visit: visitShape(visit) };
   });
   route("DELETE", "/appointments/:id", "user", (c) => {
-    state.visits.delete(loadVisit(c).id);
+    const visit = loadVisit(c);
+    state.visits.delete(visit.id);
+    audit(c.who, "visit.delete", "patient", visit.patient_id, { visit: visit.id });
     return { ok: true };
   });
   route("GET", "/today", "user", (c) => {
     const { from, to } = checked(() => visitRange(c.url.searchParams.get("from"), c.url.searchParams.get("to")));
-    const visits = visitsOf(c, from, to).filter((v) => v.practitioner_id === c.who.id).map(visitShape);
-    const unsigned = [...state.sessions.values()].filter((s) => s.practitioner_id === c.who.id && (s.status === "recorded" || s.status === "drafted"));
+    const visits = visitsBetween(c.who.clinic_id, from, to, c.who.role === "front_desk" ? "all" : c.who.id).map(visitShape);
+    // The front desk gets everyone's visits and nothing clinical.
+    if (c.who.role === "front_desk") return { visits, counts: null, to_sign: [], next: null };
+    const unsigned = [...state.sessions.values()].filter((s) => s.practitioner_id === c.who.id && (s.status === "recorded" || s.status === "drafted")).sort((a, b) => a.session_date.localeCompare(b.session_date));
+    // The next visit that has not been recorded yet, with what the therapist should know before it.
+    const coming = visits.find((v) => v.state === "booked" && Date.parse(v.starts_at) + Number(v.minutes) * 60_000 > Date.now());
+    let next = null;
+    const patient = coming ? state.patients.get(coming.patient.id) : null;
+    if (patient && sees(c.who, patient)) {
+      const last = sessionsOf(patient.id).sort(newestFirst)[0];
+      const memory = normaliseMemory(patient.memory);
+      next = {
+        visit_id: coming.id, starts_at: coming.starts_at, kind: coming.kind, note: coming.note,
+        patient: { id: patient.id, name: patient.name, condition: patient.condition ?? null, age: ageOf(patient.dob) },
+        personal: memory.social, precautions: memory.precautions,
+        last_visit: last ? { date: last.session_date, summary: last.visit_summary || null } : null,
+      };
+    }
     return {
       visits,
-      counts: { visits: visits.filter((v) => v.status === "booked").length, notes_to_sign: unsigned.length, plans_to_share: 0 },
+      counts: {
+        visits: visits.filter((v) => v.status === "booked").length,
+        notes_to_sign: unsigned.length,
+        plans_to_share: [...state.plans.values()].filter((row) => row.updated_by === c.who.id && row.published !== true).length,
+      },
       to_sign: unsigned.slice(0, 5).map((s) => ({ session_id: s.id, patient_id: s.patient_id, patient_name: state.patients.get(s.patient_id)?.name ?? "", session_date: s.session_date, status: s.status })),
-      next: null,
+      next,
+    };
+  });
+
+  // ---- files on a patient's record
+
+  const FILE_EXTENSIONS = {
+    "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  };
+  const MAX_FILE_BYTES = 15 * 1024 * 1024;
+  const MAX_FILES_PER_PATIENT = 30;
+  const fileShape = (f, origin) => ({ id: f.id, name: f.name, content_type: f.content_type, size_bytes: f.size_bytes, url: `${origin}/__storage/file/${f.id}?token=${f.read_token}`, created_at: f.created_at });
+  const readyFiles = (patientId, origin) =>
+    [...state.files.values()].filter((f) => f.patient_id === patientId && f.status === "ready").sort(oldestCreated).map((f) => fileShape(f, origin));
+  const loadFile = (who, id) => loadSeen(state.files, "file", who, id);
+  route("POST", "/patients/:id/files", "user", (c) => {
+    const patient = loadPatient(c.who, c.params.id);
+    const body = c.json();
+    const name = reqText(body, "name", 160, "The file's name").replace(/[\\/]/g, " ");
+    const type = typeof body.content_type === "string" ? body.content_type.trim().toLowerCase().split(";")[0].trim() : "";
+    if (!FILE_EXTENSIONS[type]) throw bad("Files must be PDF, Word (.docx), JPEG, PNG or WebP.");
+    const size = Number(body.size_bytes);
+    if (!Number.isInteger(size) || size < 1) throw bad("size_bytes must be the size of the file in bytes.");
+    if (size > MAX_FILE_BYTES) throw new HttpError(413, "too_large", "That file is larger than 15 MB.");
+    if ([...state.files.values()].filter((f) => f.patient_id === patient.id).length >= MAX_FILES_PER_PATIENT) {
+      throw new HttpError(409, "file_limit", `This record already has ${MAX_FILES_PER_PATIENT} files. Delete one to add another.`);
+    }
+    const file = {
+      id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: patient.id, name, content_type: type, size_bytes: size, status: "pending",
+      uploaded: false, bytes: null, upload_token: randomToken(18), read_token: randomToken(18), created_at: nowIso(),
+    };
+    state.files.set(file.id, file);
+    return { file: { id: file.id, upload_url: `${c.origin}/__storage/file-upload/${file.id}?token=${file.upload_token}` } };
+  });
+  route("POST", "/files/:id/ready", "user", (c) => {
+    const file = loadFile(c.who, c.params.id);
+    if (file.status !== "ready") {
+      if (!file.uploaded) throw bad("The file has not arrived yet. Send it to the upload address first.");
+      file.status = "ready";
+      audit(c.who, "file.create", "patient", file.patient_id, { file: file.id });
+    }
+    return { files: readyFiles(file.patient_id, c.origin) };
+  });
+  route("DELETE", "/files/:id", "user", (c) => {
+    const file = loadFile(c.who, c.params.id);
+    state.files.delete(file.id);
+    audit(c.who, "file.delete", "patient", file.patient_id, { file: file.id });
+    return { ok: true };
+  });
+
+  // ---- a patient's whole record as one document
+
+  route("GET", "/patients/:id/export", "user", (c) => {
+    const patient = loadPatient(c.who, c.params.id);
+    const person = (id) => state.practitioners.get(id)?.name ?? null;
+    const row = planRow(patient);
+    audit(c.who, "patient.export", "patient", patient.id);
+    return {
+      exported_at: nowIso(),
+      exported_by: c.who.name,
+      clinic: c.clinic.name,
+      patient: { ...patientShape(patient), share_token: undefined, therapist: person(patient.practitioner_id) },
+      sessions: sessionsOf(patient.id).sort(oldestCreated).map((x) => ({
+        id: x.id, date: x.session_date, mode: x.mode, status: x.status, format: x.format?.name ?? x.format_id, practitioner: person(x.practitioner_id),
+        consent: x.consent ?? null, duration_seconds: Number(x.duration_seconds ?? 0), note: x.note ?? null, needs_review: x.needs_review ?? [],
+        visit_summary: x.visit_summary ?? null, signed_at: x.signed_at ?? null, transcript: sessionAnswer(x).transcript ?? "",
+      })),
+      plan: row?.plan ?? null,
+      published_plan: row?.published ? row.published_plan ?? null : null,
+      documents: [...state.documents.values()].filter((d) => d.patient_id === patient.id).sort(oldestCreated).map((d) => ({ id: d.id, type: d.type, title: d.title ?? null, body: d.body, session_id: d.session_id ?? null, created_at: d.created_at, updated_at: d.updated_at })),
+      videos: readyVideos(patient.id).map((v) => ({ id: v.id, exercise_id: v.exercise_id, title: v.title ?? null, uploaded_by: v.uploaded_by ?? null, created_at: v.created_at })),
+      files: [...state.files.values()].filter((f) => f.patient_id === patient.id && f.status === "ready").map((f) => ({ id: f.id, name: f.name, content_type: f.content_type, size_bytes: f.size_bytes, created_at: f.created_at })),
+      exercise_progress: progressSince(patient.id, "0000-00-00").map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null, comment: g.comment ?? "" })),
+      visits: [...state.visits.values()].filter((v) => v.patient_id === patient.id).sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map((v) => ({ starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, status: v.status, practitioner: person(v.practitioner_id) })),
     };
   });
   route("POST", "/clinic/join-code", "owner", (c) => {
@@ -909,47 +1249,71 @@ export async function startMock(options = {}) {
   route("GET", "/patients", "user", (c) => {
     const q = (c.query.get("q") ?? "").replace(/[%_*\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase();
     const withArchived = c.query.get("archived") === "1";
+    // A therapist limited to their own patients gets only those. The owner and the front desk may narrow to one therapist.
+    const therapist = c.query.get("therapist");
+    const frontDesk = c.who.role === "front_desk";
+    const ownOnly = c.who.role === "member" && settingsOf(c.who).own_patients_only;
+    if (!ownOnly && therapist && !isUuid(therapist)) throw bad("Choose a therapist to list patients for.");
     const rows = [...state.patients.values()]
       .filter((p) => p.clinic_id === c.who.clinic_id || fault("tenancy"))
-      .filter((p) => sees(c.who, p) || fault("tenancy"))
+      .filter((p) => frontDesk || sees(c.who, p) || fault("tenancy"))
+      .filter((p) => ownOnly || !therapist || p.practitioner_id === therapist)
       .filter((p) => withArchived || !p.archived_at)
       .filter((p) => !q || p.name.toLowerCase().includes(q))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
       .slice(0, 200);
     return {
       patients: rows.map((p) => {
-        const sessions = sessionsOf(p.id);
+        // The front desk sees who the patients are, not what they are treated for.
+        const sessions = frontDesk ? [] : sessionsOf(p.id);
         const last = sessions.reduce((max, s) => (s.session_date > max ? s.session_date : max), "");
-        return { id: p.id, name: p.name, dob: p.dob, condition: p.condition, practitioner_id: p.practitioner_id ?? null, sessions_count: sessions.length, last_session_date: last || null, archived: Boolean(p.archived_at) };
+        return { id: p.id, name: p.name, dob: p.dob, condition: frontDesk ? null : p.condition, practitioner_id: p.practitioner_id ?? null, sessions_count: sessions.length, last_session_date: last || null, archived: Boolean(p.archived_at) };
       }),
     };
   });
   route("POST", "/patients", "user", (c) => {
-    const fields = patientFields(c.json(), true);
+    const body = c.json();
+    const fields = patientFields(body, true);
+    if (c.who.role === "front_desk") delete fields.condition;
+    // A therapist's new patient is their own. The owner may name another therapist; the front desk must name one.
+    let therapistId = c.who.id;
+    if (c.who.role !== "member" && body.practitioner_id !== undefined && body.practitioner_id !== null) therapistId = requireTherapist(c.who.clinic_id, body.practitioner_id).id;
+    else if (c.who.role === "front_desk") throw bad("Choose the therapist for this patient.");
     const p = {
       id: randomUUID(), clinic_id: c.who.clinic_id, name: fields.name, dob: fields.dob ?? null, sex: fields.sex ?? null, phone: fields.phone ?? null,
       email: fields.email ?? null, condition: fields.condition ?? null, memory: normaliseMemory(null), share_token: null, archived_at: null,
-      created_by: c.who.id, practitioner_id: c.who.id, created_at: nowIso(), updated_at: nowIso(),
+      created_by: c.who.id, practitioner_id: therapistId, created_at: nowIso(), updated_at: nowIso(),
     };
     state.patients.set(p.id, p);
     audit(c.who, "patient.create", "patient", p.id);
-    return { patient: patientShape(p) };
+    return { patient: c.who.role === "front_desk" ? contactShape(p) : patientShape(p) };
   });
   route("GET", "/patients/:id", "user", (c) => {
     const p = loadPatient(c.who, c.params.id);
+    audit(c.who, "patient.view", "patient", p.id);
     return {
       patient: patientShape(p),
       sessions: sessionsOf(p.id).sort(newestFirst).slice(0, 200).map(summaryShape),
       ...planAnswer(planRow(p)),
       documents: [...state.documents.values()].filter((d) => d.patient_id === p.id).sort((a, b) => b.created_at.localeCompare(a.created_at)).map((d) => ({ id: d.id, type: d.type, title: d.title ?? "", created_at: d.created_at })),
       videos: readyVideos(p.id).map((v) => videoShape(v, c.origin)),
+      files: readyFiles(p.id, c.origin),
       progress: progressSince(p.id, dayOffset(-27)).map((g) => ({ exercise_id: g.exercise_id, day: g.day, done: g.done === true, pain: g.pain ?? null, comment: g.comment ?? "" })),
     };
   });
   route("PATCH", "/patients/:id", "user", (c) => {
-    const p = loadPatient(c.who, c.params.id);
+    const frontDesk = c.who.role === "front_desk";
+    // The front desk reaches any patient of the clinic, but only their contact details.
+    const p = frontDesk ? load(state.patients, "patient", c.who.clinic_id, c.params.id) : loadPatient(c.who, c.params.id);
     const body = c.json();
+    if (frontDesk && Object.keys(body).some((key) => !FRONT_DESK_PATIENT_FIELDS.includes(key))) {
+      throw new HttpError(403, "forbidden", "The front desk can change a patient's name, contact details and therapist only.");
+    }
     const patch = patientFields(body, false);
+    if (body.practitioner_id !== undefined && body.practitioner_id !== p.practitioner_id) {
+      if (c.who.role === "member") throw new HttpError(403, "forbidden", "Only the owner or the front desk can move a patient to another therapist.");
+      patch.practitioner_id = requireTherapist(c.who.clinic_id, body.practitioner_id).id;
+    }
     if (body.memory !== undefined) {
       if (!isObject(body.memory)) throw bad("memory must be an object.");
       patch.memory = normaliseMemory(body.memory);
@@ -958,8 +1322,11 @@ export async function startMock(options = {}) {
       if (typeof body.archived !== "boolean") throw bad("archived must be true or false.");
       if (body.archived !== Boolean(p.archived_at)) patch.archived_at = body.archived ? nowIso() : null;
     }
-    if (Object.keys(patch).length) Object.assign(p, patch, { updated_at: nowIso() });
-    return { patient: patientShape(p) };
+    if (Object.keys(patch).length) {
+      Object.assign(p, patch, { updated_at: nowIso() });
+      audit(c.who, "patient.update", "patient", p.id, { fields: Object.keys(patch) });
+    }
+    return { patient: frontDesk ? contactShape(p) : patientShape(p) };
   });
   route("DELETE", "/patients/:id", "user", (c) => {
     const p = loadPatient(c.who, c.params.id);
@@ -973,12 +1340,14 @@ export async function startMock(options = {}) {
   route("POST", "/patients/:id/share", "user", (c) => {
     const p = loadPatient(c.who, c.params.id);
     if (!(fault("share-rotation") && p.share_token)) p.share_token = randomToken(24); // 32 URL-safe characters
+    p.share_expires_at = new Date(Date.now() + settingsOf(c.who).link_days * 86_400_000).toISOString();
     audit(c.who, "share.create", "patient", p.id);
-    return { share_token: p.share_token };
+    return { share_token: p.share_token, share_expires_at: p.share_expires_at };
   });
   route("DELETE", "/patients/:id/share", "user", (c) => {
     const p = loadPatient(c.who, c.params.id);
     p.share_token = null;
+    p.share_expires_at = null;
     audit(c.who, "share.revoke", "patient", p.id);
     return { ok: true };
   });
@@ -1020,6 +1389,9 @@ export async function startMock(options = {}) {
     };
     state.sessions.set(s.id, s);
     touchPatient(patient.id);
+    // Ties the session to the visit it is for, when the visit is this therapist's and for this patient.
+    const visit = isUuid(body.appointment_id) ? state.visits.get(body.appointment_id.toLowerCase()) : null;
+    if (visit && visit.clinic_id === c.who.clinic_id && visit.practitioner_id === c.who.id && visit.patient_id === patient.id) visit.session_id = s.id;
     audit(c.who, "session.create", "session", s.id);
     return { session: sessionAnswer(s) };
   });
@@ -1428,7 +1800,7 @@ export async function startMock(options = {}) {
     return null;
   }
 
-  async function authenticate(req, kind) {
+  async function authenticate(req, kind, method = "GET", path = "/") {
     if (kind === "public") return null;
     if (kind === "oidc" || kind === "admin") {
       const given = String(req.headers["x-selftest-token"] ?? "").trim();
@@ -1440,6 +1812,15 @@ export async function startMock(options = {}) {
     const entry = bearer ? state.tokens.get(bearer) : null;
     const who = entry && entry.expires_at > Date.now() / 1000 ? state.practitioners.get(entry.practitioner_id) : null;
     if (!who) throw new HttpError(401, "unauthorised", "Sign in to continue.");
+    if (who.suspended_at) throw new HttpError(403, "suspended", "Your access to this clinic has been turned off. Ask the clinic owner.");
+    if (kind === "half") return who; // the second step of signing in, with the session the password step gave
+    if (who.two_step && !entry.full) throw new HttpError(401, "mfa_required", "Enter the code from your authenticator app to finish signing in.");
+    // The same order as the real backend: what the role may reach, then the clinic's two-step rule, then owner-only routes.
+    const segments = path.split("/").filter(Boolean);
+    if (who.role === "front_desk" && !frontDeskMay(method, segments)) throw new HttpError(403, "forbidden", "The front desk cannot open clinical records.");
+    if (settingsOf(who).require_two_step && !who.two_step && !twoStepSetupRoute(method, segments)) {
+      throw new HttpError(403, "two_step_needed", "Your clinic requires two-step sign-in. Set it up in your profile to continue.");
+    }
     if (kind === "owner" && who.role !== "owner") throw new HttpError(403, "forbidden", "Only the clinic owner can do this.");
     return who;
   }
@@ -1572,7 +1953,7 @@ export async function startMock(options = {}) {
         throw forcedError(armed.status, armed.code, armed.message, armed.retry_after);
       }
 
-      const who = await authenticate(req, match.route.auth);
+      const who = await authenticate(req, match.route.auth, method, path);
       let parsed;
       const context = {
         method, path, url, query: url.searchParams, params: match.params, headers: req.headers, origin: `http://${req.headers.host}`,
@@ -1626,6 +2007,19 @@ export async function startMock(options = {}) {
     const [, , action, id] = url.pathname.split("/");
     const v = isUuid(id) ? state.videos.get(id.toLowerCase()) : null;
     const given = url.searchParams.get("token") ?? "";
+    const f = isUuid(id) ? state.files.get(id.toLowerCase()) : null;
+    if (action === "file-upload" && (req.method === "PUT" || req.method === "POST")) {
+      const body = await readBody(req, 15 * 1024 * 1024);
+      if (!f || !sameText(f.upload_token, given)) return send(res, 400, { error: "invalid_upload", message: "This upload address is not valid, or the file was deleted." });
+      if (body.tooLarge) return send(res, 413, { error: "too_large", message: "That file is larger than 15 MB." });
+      if (!body.size) return send(res, 400, { error: "bad_request", message: "The upload was empty." });
+      Object.assign(f, { uploaded: true, size_bytes: body.size, bytes: body.size <= 2 * 1024 * 1024 ? body.bytes : Buffer.alloc(0) });
+      return send(res, 200, { Key: `physio-files/${f.clinic_id}/${f.patient_id}/${f.id}` });
+    }
+    if (action === "file" && (req.method === "GET" || req.method === "HEAD")) {
+      if (!f || f.status !== "ready" || !sameText(f.read_token, given)) return send(res, 404, { error: "not_found", message: "That file does not exist. It may have been deleted." });
+      return sendBytes(req, res, f.bytes ?? Buffer.alloc(0), f.content_type);
+    }
     if (action === "upload" && (req.method === "PUT" || req.method === "POST")) {
       const body = await readBody(req, MAX_VIDEO_BYTES);
       if (!v || !sameText(v.upload_token, given)) return send(res, 400, { error: "invalid_upload", message: "This upload address is not valid, or the video was deleted." });

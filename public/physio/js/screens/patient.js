@@ -517,6 +517,74 @@ function Documents({ patient, documents }) {
   </section>`;
 }
 
+// ---------------------------------------------------------------- the plan at a glance
+
+const SHORT_TERM_WEEKS = 4;
+
+/** "1-2" reads as "Weeks 1 to 2", "6+" as "Week 6 onwards". */
+function weeksWords(weeks) {
+  const s = String(weeks ?? "").trim();
+  let m;
+  if ((m = /^(\d+)\s*[-–—]\s*(\d+)$/.exec(s))) return "Weeks " + m[1] + " to " + m[2];
+  if ((m = /^(\d+)\s*\+$/.exec(s))) return "Week " + m[1] + " onwards";
+  if (/^\d+$/.test(s)) return "Week " + s;
+  if (!s) return "";
+  return /week/i.test(s) ? s : "Weeks " + s;
+}
+
+/** Where the patient is in their recovery: phases, goals for the next few weeks and beyond, and the advice given. */
+function PlanSummary({ patient, plan, published }) {
+  const base = "#/patients/" + encodeURIComponent(patient.id) + "/plan";
+  const phases = (plan?.phases || []).filter((ph) => ph.name);
+  const goals = (plan?.goals || []).filter((g) => g.text && g.status !== "dropped");
+  const view = plan?.patient_view || {};
+  const dos = (view.dos || []).filter(Boolean);
+  const donts = (view.donts || []).filter(Boolean);
+  const empty = !plan || (!phases.length && !goals.length && !plan.diagnosis && !(plan.exercises || []).length);
+  if (empty) {
+    return html`<section class="sheet stack" aria-label="Recovery plan">
+      <div class="og-set"><h2>Recovery plan</h2><a class="btn quiet" href=${base}>Write the plan</a></div>
+      <p class="muted">No plan yet. After a session, the plan, goals and home exercises can be drafted from the notes for you to check.</p>
+    </section>`;
+  }
+  const at = phases.findIndex((ph) => ph.id === plan.current_phase);
+  const soon = goals.filter((g) => g.target_weeks !== null && g.target_weeks !== undefined && g.target_weeks <= SHORT_TERM_WEEKS);
+  const later = goals.filter((g) => !soon.includes(g));
+  const list = (items) => html`<ul class="og-plain">${items.map((g, i) => html`<li key=${i}>${g.text}${g.status === "met" ? html` <span class="og-chip signed">Met</span>` : null}</li>`)}</ul>`;
+  return html`<section class="sheet stack" aria-label="Recovery plan">
+    <div class="og-set">
+      <h2>Recovery plan</h2>
+      <span class="og-actions">
+        <span class=${"og-chip " + (published ? "signed" : "to_sign")}>${published ? "Shared with the patient" : "Not shared yet"}</span>
+        <a class="btn quiet" href=${base}>Open plan</a>
+      </span>
+    </div>
+    ${plan.diagnosis ? html`<p><span class="og-label">Diagnosis, as recorded</span><br />${plan.diagnosis}</p>` : null}
+    ${phases.length
+      ? html`<ol class="og-phases" aria-label="Phases">
+          ${phases.map(
+            (ph, i) => html`<li key=${ph.id || i} class=${at < 0 ? "" : i < at ? "done" : i === at ? "now" : ""} aria-current=${i === at ? "step" : null}>
+              <strong>${ph.name}</strong>
+              <span class="small muted">${[weeksWords(ph.weeks), i === at ? "now" : at >= 0 && i < at ? "done" : ""].filter(Boolean).join(" · ")}</span>
+            </li>`,
+          )}
+        </ol>`
+      : null}
+    ${goals.length
+      ? html`<div class="og-cols">
+          ${soon.length ? html`<div class="og-box og-main"><span class="og-label">Short-term goals, next ${SHORT_TERM_WEEKS} weeks</span>${list(soon)}</div>` : null}
+          ${later.length ? html`<div class="og-box og-main"><span class="og-label">${soon.length ? "Long-term goals" : "Goals"}</span>${list(later)}</div>` : null}
+        </div>`
+      : null}
+    ${dos.length || donts.length
+      ? html`<div class="og-cols">
+          ${dos.length ? html`<div class="og-main"><span class="og-label">Do</span><ul class="og-plain">${dos.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
+          ${donts.length ? html`<div class="og-main"><span class="og-label">Don't</span><ul class="og-plain">${donts.map((x, i) => html`<li key=${i}>${x}</li>`)}</ul></div>` : null}
+        </div>`
+      : null}
+  </section>`;
+}
+
 // ---------------------------------------------------------------- files
 
 const FILE_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
@@ -884,6 +952,7 @@ export default function Screen({ params, query = {} }) {
   const sessions = data.sessions || [];
   const documents = data.documents || [];
   const videos = data.videos || [];
+  const toSign = sessions.filter((s) => s.status === "recorded" || s.status === "drafted").length;
   const setPatient = (changes) => setData((d) => ({ ...d, patient: { ...d.patient, ...changes } }));
   const age = ageFrom(patient.dob);
   const about = [age ? age + " years old" : "", sexLabel(patient.sex).toLowerCase()].filter(Boolean).join(", ");
@@ -949,6 +1018,9 @@ export default function Screen({ params, query = {} }) {
         <h1 class="cl-name">${patient.name}</h1>
         ${patient.condition ? html`<p class="cl-condition">${patient.condition}</p>` : null}
         ${about ? html`<p class="small muted">${about}</p>` : null}
+        ${toSign
+          ? html`<p><span class="og-chip to_sign">${toSign === 1 ? "1 note to sign" : toSign + " notes to sign"}</span></p>`
+          : null}
         ${patient.phone || patient.email
           ? html`<p class="small muted cl-contact">
               ${patient.phone ? html`<a href=${"tel:" + String(patient.phone).replace(/[^\d+]/g, "")}>${patient.phone}</a>` : null}
@@ -985,6 +1057,7 @@ export default function Screen({ params, query = {} }) {
 
     <div class="split cl-patient">
       <div class="cl-patient-wide">
+        <div class="cl-order-visits"><${PlanSummary} patient=${patient} plan=${data.plan} published=${Boolean(data.published)} /></div>
         <div class="cl-order-visits"><${Visits} patient=${patient} sessions=${sessions} /></div>
         <div class="cl-order-documents"><${Documents} patient=${patient} documents=${documents} /></div>
         <div class="cl-order-documents"><${Files} patient=${patient} files=${data.files || []} onFiles=${(files) => setData((d) => ({ ...d, files }))} /></div>

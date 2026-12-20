@@ -40,6 +40,8 @@ function write(key, value) {
 
 let memory = { session: read(KEY_SESSION), practitioner: read(KEY_WHO) };
 
+let leftWhy = "";
+
 /** Who is signed in. `auth.onChange(fn)` fires on sign-in, sign-out and profile changes. */
 export const auth = {
   get session() {
@@ -58,11 +60,18 @@ export const auth = {
     write(KEY_WHO, memory.practitioner);
     listeners.forEach((fn) => fn());
   },
-  clear() {
+  /** Signs out. `why` is shown once on the sign-in screen, for a sign-out the person did not choose. */
+  clear(why = "") {
     memory = { session: null, practitioner: null };
+    leftWhy = why;
     write(KEY_SESSION, null);
     write(KEY_WHO, null);
     listeners.forEach((fn) => fn());
+  },
+  takeWhy() {
+    const why = leftWhy;
+    leftWhy = "";
+    return why;
   },
   onChange(fn) {
     listeners.add(fn);
@@ -134,6 +143,16 @@ async function call(method, path, opts = {}) {
   try {
     return await send(method, path, opts);
   } catch (err) {
+    if (err instanceof ApiError && err.code === "two_step_needed") {
+      // The clinic now requires two-step sign-in. Learn that, so the app can take the person to set it up.
+      await send("GET", "/me").then((d) => auth.save(null, d.practitioner), () => {});
+      throw err;
+    }
+    if (err instanceof ApiError && err.code === "suspended") {
+      // The clinic owner turned this person's access off: nothing opens any more, so sign out and say why.
+      auth.clear(err.message);
+      throw err;
+    }
     if (!(err instanceof ApiError) || err.status !== 401) throw err;
     if (err.code === "mfa_required") {
       // This session never gave the authenticator code. Only a fresh sign-in can.

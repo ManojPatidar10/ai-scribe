@@ -611,6 +611,13 @@ function NoteEditor({ id, session, onSession }) {
             </section>`
           : null}
 
+        <section class="sheet stack tight" aria-label="Before you sign">
+          <h2>Before you sign</h2>
+          <p class="small">${consentLine(session)}</p>
+          <p class="small">This note was drafted by AI from ${session.mode === "live" ? "the recording" : "your dictation"}. Read it through. A diagnosis is written only if you said it.</p>
+          ${draft.review.length ? null : html`<p class="small"><span class="og-chip signed">Nothing flagged</span> No unclear words or numbers were found.</p>`}
+        </section>
+
         <section class="sheet se-more" aria-label="Use this note">
           <div class="se-actions">
             <button type="button" class="btn quiet" onClick=${copy}>Copy note</button>

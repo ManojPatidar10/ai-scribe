@@ -107,6 +107,8 @@ export function watchPage(page, label) {
     const where = m.location()?.url || "";
     const status = Number((/status of (\d{3})/.exec(text) || [])[1]) || null;
     if (/^Failed to load resource/.test(text) && status && isAllowed(status, where)) return;
+    // A request the step cut off on purpose (allowed with status 0) also logs a network error.
+    if (/^Failed to load resource: net::/.test(text) && isAllowed(0, where)) return;
     problems.push(`${label}: console error: ${text}${where ? " at " + where : ""}`);
   });
   page.on("pageerror", (e) => problems.push(`${label}: uncaught: ${e.message}`));

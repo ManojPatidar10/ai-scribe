@@ -48,7 +48,7 @@ Not in this build (they need outside accounts): practice-management integrations
   practitioner said it.
 - **Tenancy.** Every row belongs to a clinic. Every query filters by the caller's
   `clinic_id`. A record from another clinic answers 404, never 403 (do not confirm it exists).
-- **Privacy.** Audio is passed to the speech service and never stored. Logs never contain
+- **Privacy.** Audio is passed to the speech service and never stored on the server. (Since version 1.5 a part that could not be sent waits on the recording device until it is; see below.) Logs never contain
   patient names, transcripts, note text, tokens or keys.
 - **Consent.** A live session cannot be created without recorded consent
   (`consent.given === true`). Dictation needs none, because only the practitioner speaks.
@@ -440,7 +440,7 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 
 **Also changed.** A patient link ends after `link_days` (`share_expires_at`). Only the app's own site, `localhost`, and origins named in `PHYSIO_ALLOWED_ORIGINS` may call the backend from a browser. Opening a patient record writes `patient.view` to the activity log.
 
-**Not yet copied into the mock backend:** member changes, hand-over, the front desk rules, the activity log and clash checks. The API test for these runs against the deployed backend only.
+**Mock backend.** Since version 1.6 the mock copies these rules (roles, hand-over, the front desk, the activity log, clash checks), so the organisation API test runs locally as well as against the deployed backend.
 
 ## Versions 1.2 to 1.4 (20 December 2026)
 
@@ -469,4 +469,21 @@ Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/u
 
 **Activity log.** Also records `session.edit` (at most once in ten minutes for each note), `file.create`, `file.delete`, `patient.export`, `password.reset`, `password.change`, `member.reset_link`, `two_step.on`, `two_step.off`.
 
-**Not copied into the mock backend:** files, export, password links, two-step sign-in, retention.
+**Mock backend.** Files, export, password links and two-step sign-in (real TOTP codes) are copied since version 1.6. Transcript retention is not: it is a database routine.
+
+## Versions 1.5 and 1.6 (20 December 2026)
+
+**Two-step sign-in for everyone.** Clinic setting `require_two_step` (default false). The owner must have two-step sign-in on before turning it on (`409 two_step_first`). While it is on, a person without two-step sign-in gets `403 two_step_needed` on every route except `/me…` and `GET /clinic`; the app takes them to set it up and opens nothing else until they have.
+
+**Access turned off.** The app signs the person out and says why on the sign-in screen (`403 suspended`).
+
+**Unsent audio.** `public/physio/js/outbox.js` keeps each recorded part in the browser's IndexedDB (`physio-outbox`) until the server has it. Opening the session again sends what is waiting. Parts are removed when sent, after a week, and on Sign out. An idle sign-out keeps them, so a visit is not lost.
+
+**The clinic's own day.** Setting `timezone` (an IANA name, default `Australia/Sydney`). Daily limits, the date on a letter, the default session date and the default day summary use the clinic's date (`localDay` in `org.ts`), not UTC.
+
+**A clinic's daily recording limit.** Setting `daily_audio_hours` (0 to 2000, default 0: none). When the clinic's practitioners together reach it, `POST /sessions/:id/transcribe` answers `429 daily_limit`. The total comes from `physio_clinic_usage(clinic, day)` (migration 0008) and is read at most once a minute for each clinic.
+
+**Screens.** The patient screen shows the plan at a glance (phases with the current one, short- and long-term goals split at four weeks, do and don't advice, whether the plan is shared) and a count of notes to sign. The note screen has a "Before you sign" card: how the visit was recorded, that the note is an AI draft, and whether anything was flagged.
+
+**Tests.** The organisation tests run against the mock as well. The browser suite adds: schedule (book, clash, did not come, Today's next visit), roles and access (front desk, access off, reset link), settings, activity log, plan summary, files, record download, two-step sign-in for one person and for everyone, and unsent audio surviving a closed page.
+

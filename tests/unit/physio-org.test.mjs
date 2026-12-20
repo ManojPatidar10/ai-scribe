@@ -10,10 +10,13 @@ import {
   instant,
   inviteProblem,
   isRole,
+  isTimeZone,
+  localDay,
   normaliseSettings,
   overlaps,
   seesPatient,
   settingsChange,
+  twoStepSetupRoute,
   visitFields,
   visitRange,
   visitState,
@@ -74,7 +77,9 @@ test("settings: missing or damaged values take the safe defaults", () => {
   assert.deepEqual(normaliseSettings({ own_patients_only: "no", link_days: 0, idle_minutes: -5, join_code_on: 1 }), DEFAULT_SETTINGS);
   assert.equal(DEFAULT_SETTINGS.own_patients_only, true);
   assert.equal(DEFAULT_SETTINGS.join_code_on, false);
-  assert.deepEqual(normaliseSettings({ own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90 }), { own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90 });
+  assert.deepEqual(normaliseSettings({ own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90, require_two_step: true, timezone: "Australia/Perth", daily_audio_hours: 50 }), { own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90, require_two_step: true, timezone: "Australia/Perth", daily_audio_hours: 50 });
+  assert.equal(normaliseSettings({ timezone: "Mars/Olympus" }).timezone, "Australia/Sydney", "an unknown time zone falls back to the default");
+  assert.equal(DEFAULT_SETTINGS.require_two_step, false);
   assert.equal(DEFAULT_SETTINGS.transcript_days, 0, "transcripts are kept unless the clinic says otherwise");
 });
 
@@ -88,6 +93,28 @@ test("settings: a change names only what it changes, and is checked", () => {
   refuses(() => settingsChange({ transcript_days: -1 }));
   refuses(() => settingsChange({ join_code_on: "yes" }));
   refuses(() => settingsChange([]));
+});
+
+test("two-step required: only a person's own profile and the clinic's settings stay open until it is set up", () => {
+  for (const [m, r] of [["GET", ["me"]], ["POST", ["me", "two-step"]], ["POST", ["me", "two-step", "confirm"]], ["PATCH", ["me", "password"]], ["GET", ["clinic"]]]) {
+    assert.equal(twoStepSetupRoute(m, r), true, `${m} /${r.join("/")} stays open`);
+  }
+  for (const [m, r] of [["GET", ["patients"]], ["GET", ["today"]], ["PATCH", ["clinic"]], ["GET", ["clinic", "activity"]], ["POST", ["sessions"]], ["GET", ["appointments"]]]) {
+    assert.equal(twoStepSetupRoute(m, r), false, `${m} /${r.join("/")} is closed`);
+  }
+});
+
+test("time zones: a clinic's day runs from its own midnight", () => {
+  assert.equal(isTimeZone("Australia/Sydney"), true);
+  for (const v of ["Sydney/Australia", "", null, 11, "x".repeat(80)]) assert.equal(isTimeZone(v), false);
+  const at = new Date("2027-01-14T14:30:00Z"); // 01:30 on the 15th in Sydney, 22:30 on the 14th in Perth
+  assert.equal(localDay("Australia/Sydney", at), "2027-01-15");
+  assert.equal(localDay("Australia/Perth", at), "2027-01-14");
+  assert.equal(localDay("UTC", at), "2027-01-14");
+  assert.equal(localDay("nowhere", at), "2027-01-14", "an unknown zone counts in UTC");
+  assert.deepEqual(settingsChange({ timezone: "Australia/Perth", daily_audio_hours: 50 }), { timezone: "Australia/Perth", daily_audio_hours: 50 });
+  refuses(() => settingsChange({ timezone: "Perth" }));
+  refuses(() => settingsChange({ daily_audio_hours: 2001 }));
 });
 
 test("invites: the token is stored as a SHA-256 hash", async () => {

@@ -143,13 +143,13 @@ export function utcDay(at: Date = new Date()): string {
 }
 
 function dailyLimit(what: string): HttpError {
-  return new HttpError(429, "daily_limit", `You have reached today's limit for ${what}. It resets at midnight UTC.`);
+  return new HttpError(429, "daily_limit", `You have reached today's limit for ${what}. It resets at midnight.`);
 }
 
-async function addUsage(practitionerId: string, audioSeconds: number, generations: number): Promise<{ audio_seconds: number; generations: number }> {
+async function addUsage(practitionerId: string, audioSeconds: number, generations: number, day: string): Promise<{ audio_seconds: number; generations: number }> {
   const { data, error } = await db().rpc("physio_add_usage", {
     p_practitioner: practitionerId,
-    p_day: utcDay(),
+    p_day: day,
     p_audio: audioSeconds,
     p_generations: generations,
   });
@@ -168,47 +168,80 @@ function appLimit(name: string, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-let appTotals: { at: number; day: string; audio: number; generations: number } | null = null;
+const appTotals = new Map<string, { at: number; audio: number; generations: number }>();
 
-/** Throws 429 `daily_limit` when the whole app has used its day. Read at most once a minute; a failed read never blocks work. */
-async function checkAppCap(): Promise<void> {
-  const day = utcDay();
-  if (!appTotals || appTotals.day !== day || Date.now() - appTotals.at > 60_000) {
+/**
+ * Throws 429 `daily_limit` when the whole app has used its day. `day` is the date the caller's
+ * usage is counted under (their clinic's own date), so the ceiling is over the same rows.
+ * Read at most once a minute for each date; a failed read never blocks work.
+ */
+async function checkAppCap(day: string): Promise<void> {
+  let known = appTotals.get(day);
+  if (!known || Date.now() - known.at > 60_000) {
     const { data, error } = await db().rpc("physio_usage_day", { p_day: day });
     if (error) {
       console.error(`physio_usage_day failed: ${error.code ?? "?"}`);
       return;
     }
     const row: Row = (Array.isArray(data) ? data[0] : data) ?? {};
-    appTotals = { at: Date.now(), day, audio: Number(row.audio_seconds ?? 0), generations: Number(row.generations ?? 0) };
+    if (appTotals.size > 8) appTotals.clear();
+    known = { at: Date.now(), audio: Number(row.audio_seconds ?? 0), generations: Number(row.generations ?? 0) };
+    appTotals.set(day, known);
   }
   const over =
-    appTotals.audio >= appLimit("PHYSIO_APP_DAILY_AUDIO_HOURS", APP_DAILY_AUDIO_HOURS) * 3600 ||
-    appTotals.generations >= appLimit("PHYSIO_APP_DAILY_GENERATIONS", APP_DAILY_GENERATIONS);
+    known.audio >= appLimit("PHYSIO_APP_DAILY_AUDIO_HOURS", APP_DAILY_AUDIO_HOURS) * 3600 ||
+    known.generations >= appLimit("PHYSIO_APP_DAILY_GENERATIONS", APP_DAILY_GENERATIONS);
   if (over) {
     console.error("app daily ceiling reached");
-    throw new HttpError(429, "daily_limit", "The service has reached its limit for today. It resets at midnight UTC. Tell the clinic owner.");
+    throw new HttpError(429, "daily_limit", "The service has reached its limit for today. It resets at midnight. Tell the clinic owner.");
   }
 }
 
-/** Call before sending audio to the speech service. Throws 429 `daily_limit` at the cap. */
-export async function checkAudioCap(practitionerId: string): Promise<void> {
-  await checkAppCap();
+const clinicTotals = new Map<string, { at: number; day: string; audio: number }>();
+
+/**
+ * The clinic's own ceiling on a day's recorded audio (clinic setting daily_audio_hours).
+ * Read at most once a minute for each clinic; a failed read never blocks work.
+ */
+export async function checkClinicCap(clinicId: string, day: string, hours: number): Promise<void> {
+  if (!(hours > 0)) return;
+  let known = clinicTotals.get(clinicId);
+  if (!known || known.day !== day || Date.now() - known.at > 60_000) {
+    const { data, error } = await db().rpc("physio_clinic_usage", { p_clinic: clinicId, p_day: day });
+    if (error) {
+      console.error(`physio_clinic_usage failed: ${error.code ?? "?"}`);
+      return;
+    }
+    if (clinicTotals.size > 2000) clinicTotals.clear();
+    known = { at: Date.now(), day, audio: Number(data ?? 0) };
+    clinicTotals.set(clinicId, known);
+  }
+  if (known.audio >= hours * 3600) {
+    throw new HttpError(429, "daily_limit", `Your clinic has reached its limit of ${hours} hours of recording for today. It resets at midnight. The clinic owner can raise it.`);
+  }
+}
+
+/**
+ * Call before sending audio to the speech service. Throws 429 `daily_limit` at the cap.
+ * `day` is the clinic's own date, so the limit runs from midnight to midnight where the clinic is.
+ */
+export async function checkAudioCap(practitionerId: string, day: string = utcDay()): Promise<void> {
+  await checkAppCap(day);
   const { data, error } = await db()
     .from("physio_usage")
     .select("audio_seconds")
     .eq("practitioner_id", practitionerId)
-    .eq("day", utcDay())
+    .eq("day", day)
     .maybeSingle();
   if (error) throw dbFail("usage read", error);
   if (Number(data?.audio_seconds ?? 0) >= DAILY_AUDIO_SECONDS) throw dailyLimit("recorded audio (8 hours)");
 }
 
 /** Call after the speech service answered. A failure here is logged; the transcript is already paid for. */
-export async function addAudioUsage(practitionerId: string, seconds: number): Promise<void> {
+export async function addAudioUsage(practitionerId: string, seconds: number, day: string = utcDay()): Promise<void> {
   if (!(seconds > 0)) return;
   try {
-    await addUsage(practitionerId, Math.round(seconds * 1000) / 1000, 0);
+    await addUsage(practitionerId, Math.round(seconds * 1000) / 1000, 0, day);
   } catch (_) {
     // dbFail has already logged the code.
   }
@@ -219,8 +252,8 @@ export async function addAudioUsage(practitionerId: string, seconds: number): Pr
  * The count is taken before the model call, in one atomic statement, so requests that
  * arrive together cannot slip past the cap.
  */
-export async function countGeneration(practitionerId: string): Promise<void> {
-  await checkAppCap();
-  const totals = await addUsage(practitionerId, 0, 1);
+export async function countGeneration(practitionerId: string, day: string = utcDay()): Promise<void> {
+  await checkAppCap(day);
+  const totals = await addUsage(practitionerId, 0, 1, day);
   if (totals.generations > DAILY_GENERATIONS) throw dailyLimit("drafting (400 a day)");
 }

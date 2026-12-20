@@ -36,7 +36,7 @@ export default function Screen({ query }) {
             ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
             <button type="submit" class="btn large wide" disabled=${busy}>${busy ? "Saving" : "Save new password"}</button>`
         : html`<${Notice} kind="warn">This link is not complete. Ask the clinic owner for a new one.<//>`}
-      <p class="small"><a href="#/login">Back to sign in</a></p>
+      <p class="small"><a class="og-tap" href="#/login">Back to sign in</a></p>
     </form>
   </div>`;
 }

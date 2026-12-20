@@ -16,6 +16,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { API_PREFIX, MOCK_INVITE_CODE, startMock } from "../physio/mock-backend.mjs";
+import { totp } from "../physio/lib.mjs";
 import { audit, check, parseWav, results, sleep, smallVideo, visibleControls, watchPage, writeFakeMicrophone } from "./helpers.mjs";
 
 const HERE = fileURLToPath(new URL("./", import.meta.url));
@@ -640,7 +641,7 @@ async function runSize(size) {
     await page.getByText(patientName).first().waitFor();
     await page.getByRole("checkbox", { name: /has agreed/ }).check();
     // daily_limit when starting a session
-    await hook("fail", { route: "POST /sessions", status: 429, code: "daily_limit", message: "You have reached today's limit for drafting (400 a day). It resets at midnight UTC." });
+    await hook("fail", { route: "POST /sessions", status: 429, code: "daily_limit", message: "You have reached today's limit for drafting (400 a day). It resets at midnight." });
     let end = watch.allow(429, "/sessions");
     await button("Start session").click();
     await page.locator(".notice.bad", { hasText: "today's limit" }).waitFor();
@@ -668,7 +669,7 @@ async function runSize(size) {
     await button("Continue recording").waitFor({ timeout: 30000 });
     await button("Continue recording").click();
     await page.locator(".se-state", { hasText: "Recording" }).waitFor();
-    await hook("fail", { route: "POST /sessions/:id/transcribe", status: 429, code: "daily_limit", message: "You have reached today's limit for recorded audio (8 hours). It resets at midnight UTC." });
+    await hook("fail", { route: "POST /sessions/:id/transcribe", status: 429, code: "daily_limit", message: "You have reached today's limit for recorded audio (8 hours). It resets at midnight." });
     end = watch.allow(429, "/transcribe");
     await page.getByText("Recording has stopped.").waitFor({ timeout: 40000 });
     end();
@@ -717,6 +718,341 @@ async function runSize(size) {
     const controls = await visibleControls(page);
     await page.emulateMedia({ media: "screen" });
     ok("the plan prints without controls", controls.length === 0, controls.slice(0, 5).join(", "));
+  });
+
+  // ------------------------------------------------------------------ 13. schedule
+  const pad = (n) => String(n).padStart(2, "0");
+  const clockOf = (minutes) => pad(Math.floor(minutes / 60)) + ":" + pad(minutes % 60);
+  const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
+  // Later today (or the last minutes of today), in whole five minutes, so the visit is the next one on Today.
+  const visitAt = Math.min(Math.ceil((nowMinutes + 20) / 5) * 5, 23 * 60 + 55);
+  const visitTime = clockOf(visitAt);
+  const otherTime = clockOf(visitAt >= 180 ? visitAt - 120 : visitAt + 120);
+  // As the app shows a time ("2:35 pm"), without the am or pm.
+  const shown = (time) => {
+    const [h, m] = time.split(":").map(Number);
+    return new RegExp("(^|\\D)" + (((h + 11) % 12) + 1) + ":" + pad(m));
+  };
+  const addVisit = (scope) => scope.locator('form[aria-label="Add a visit"]');
+  async function fillVisit(scope, time) {
+    const form = addVisit(scope);
+    if (await form.getByRole("button", { name: "Change" }).count()) await form.getByRole("button", { name: "Change" }).click();
+    await form.getByLabel("Patient", { exact: true }).fill("Marg");
+    await form.locator(".og-picks button", { hasText: patientName }).click();
+    await form.getByLabel("Time").fill(time);
+    return form;
+  }
+
+  await step("13 schedule", async () => {
+    await page.goto(`${base}/physio/#/schedule`);
+    await heading("Schedule").waitFor();
+    ok("the week starts empty", (await page.locator(".og-slot").count()) === 0);
+    const form = await fillVisit(page, visitTime);
+    await form.getByLabel("Note for the therapist").fill("Bring the MRI report");
+    await button("Save the visit").click();
+    await toast("Visit booked for " + patientName);
+    const slot = page.locator(".og-slot", { hasText: patientName });
+    await slot.first().waitFor();
+    ok("a booked visit appears in the week", (await slot.count()) === 1 && shown(visitTime).test(await slot.first().innerText()), await slot.first().innerText());
+
+    await fillVisit(page, visitTime);
+    let end = watch.allow(409, "/appointments");
+    await button("Save the visit").click();
+    await form.locator(".notice.bad", { hasText: "already has a visit" }).waitFor();
+    end();
+    ok("a second visit at the same time is refused, with the reason", (await slot.count()) === 1);
+    await screen("schedule");
+
+    await slot.first().click();
+    await dialog().waitFor();
+    ok("the visit opens with its note", (await dialog().innerText()).includes("Bring the MRI report"));
+    const startHref = await dialog().getByRole("link", { name: "Start session" }).getAttribute("href");
+    ok("a session can be started from the visit", /patient=[0-9a-f-]{36}&visit=[0-9a-f-]{36}/.test(startHref || ""), startHref);
+    await screen("schedule-visit");
+    await dialog().getByRole("button", { name: "Did not come" }).click();
+    await toast("Marked as did not come");
+    await page.locator(".og-slot.no_show", { hasText: patientName }).waitFor();
+    ok("a visit can be marked as did not come", true);
+    await page.locator(".og-slot", { hasText: patientName }).first().click();
+    await dialog().getByRole("button", { name: "Book again" }).click();
+    await toast("Visit booked again");
+    await page.locator(".og-slot.booked", { hasText: patientName }).waitFor();
+
+    await goHome();
+    const visits = page.locator('section[aria-label="Today\'s visits"]');
+    await visits.locator("li", { hasText: patientName }).waitFor();
+    ok("Today lists the visit as the next one", (await visits.innerText()).includes("Up next"), await visits.innerText());
+    const brief = page.locator('section[aria-label="Before your next visit"]');
+    await brief.waitFor();
+    ok("Today says what to know before the next visit", (await brief.innerText()).includes(patientName));
+    const tiles = await page.locator('[aria-label="Today in numbers"]').innerText();
+    ok("Today counts the visit", /Visits today\s*1/.test(tiles), tiles.replace(/\s+/g, " "));
+    await screen("today-with-visit");
+  });
+
+  // ------------------------------------------------------------------ 14. people, roles and access
+  let page2 = null;
+  const newPassword = "shoulder-abduction-90";
+  await step("14 organisation: roles, access and passwords", async () => {
+    const people = page.locator('section[aria-label="People"]');
+    const tomRow = people.locator("tr", { hasText: "Tom Nguyen" });
+    await page.goto(`${base}/physio/#/clinic`);
+    await people.waitFor();
+    ok("the owner sees each person's work and last sign-in", (await people.locator("thead").innerText()).includes("Notes to sign") && (await tomRow.count()) === 1);
+    await page.getByLabel("Role of Tom Nguyen").selectOption("front_desk");
+    await toast("Role changed");
+
+    // The front desk: everyone's visits and the schedule, nothing clinical.
+    const ctx2 = await newContext();
+    page2 = await ctx2.newPage();
+    otherWatch = watchPage(page2, P + " second person");
+    const signIn = async (pw) => {
+      await page2.getByLabel("Email").fill(email2);
+      await page2.getByLabel("Password", { exact: true }).fill(pw);
+      await page2.getByRole("button", { name: "Sign in" }).click();
+    };
+    await page2.goto(`${base}/physio/`);
+    await page2.getByRole("heading", { name: "Sign in" }).waitFor();
+    await signIn(password);
+    await page2.locator("h1.cl-date-title").waitFor();
+    const deskVisits = page2.locator('section[aria-label="Today\'s visits"]');
+    await deskVisits.locator("li", { hasText: patientName }).waitFor();
+    ok("the front desk sees everyone's visits, with the therapist", (await deskVisits.innerText()).includes("Priya Raman"));
+    ok("the front desk has no Patients menu and no session button", (await page2.getByRole("link", { name: "Patients", exact: true }).count()) === 0 && (await page2.getByRole("link", { name: "Start a session" }).count()) === 0);
+    await screen("front-desk-today", { scope: page2 });
+    let end = otherWatch.allow(403, API_PREFIX);
+    await page2.goto(`${base}/physio/#/patients/${patientId}`);
+    await page2.locator(".notice.bad").first().waitFor();
+    end();
+    ok("the front desk cannot open a patient's record", (await page2.getByRole("heading", { name: patientName }).count()) === 0);
+    await page2.goto(`${base}/physio/#/schedule`);
+    await page2.getByRole("heading", { name: "Schedule" }).waitFor();
+    await page2.locator(".og-slot", { hasText: patientName }).first().waitFor();
+    const deskForm = await fillVisit(page2, otherTime);
+    ok("the front desk books with the patient's own therapist", (await deskForm.getByLabel("Therapist").locator("option:checked").innerText()).includes("Priya Raman"));
+    await page2.getByRole("button", { name: "Save the visit" }).click();
+    await page2.locator(".toast", { hasText: "Visit booked for " + patientName }).first().waitFor();
+    await page2.locator(".og-slot", { hasText: patientName }).nth(1).waitFor();
+    ok("the front desk can book a visit for a therapist", (await page2.locator(".og-slot", { hasText: patientName }).count()) === 2);
+    await screen("front-desk-schedule", { scope: page2 });
+    await page2.locator(".og-slot", { hasText: shown(otherTime) }).first().click();
+    await page2.locator('[role="dialog"]').getByRole("button", { name: "Remove" }).click();
+    await page2.locator(".toast", { hasText: "Visit removed" }).first().waitFor();
+
+    // Access off signs the person out and says why; a reset link lets them back in with a new password.
+    await tomRow.getByRole("button", { name: "Turn off" }).click();
+    await toast("Access turned off");
+    end = otherWatch.allow(403, API_PREFIX);
+    await page2.getByRole("link", { name: "Today", exact: true }).first().click();
+    await page2.getByRole("heading", { name: "Sign in" }).waitFor();
+    end();
+    ok("a person whose access is turned off is signed out and told why", (await page2.locator(".notice.warn").innerText()).includes("turned off"));
+    end = otherWatch.allow(401, "/auth/login");
+    await signIn(password);
+    await page2.locator(".notice.bad").waitFor();
+    end();
+    ok("they cannot sign in again while access is off", (await page2.evaluate(() => location.hash)) === "#/login");
+    await tomRow.getByRole("button", { name: "Turn on" }).click();
+    await toast("Access turned on");
+    await tomRow.getByRole("button", { name: "Reset password" }).click();
+    await dialog().locator(".og-link").waitFor();
+    const resetLink = (await dialog().locator(".og-link").innerText()).trim();
+    ok("the owner gets a one-time link for a new password", resetLink.includes("#/reset?token="), resetLink.slice(0, 60));
+    await screen("reset-link");
+    await dialog().getByRole("button", { name: "Done" }).click();
+    await page2.goto(resetLink);
+    await page2.getByRole("heading", { name: "Choose a new password" }).waitFor();
+    await screen("reset-password", { scope: page2, tabs: 2 });
+    await page2.getByLabel("New password").fill(newPassword);
+    await page2.getByRole("button", { name: "Save new password" }).click();
+    await page2.locator(".toast", { hasText: "Password changed" }).first().waitFor();
+    await page2.getByRole("heading", { name: "Sign in" }).waitFor();
+    await signIn(newPassword);
+    await page2.locator("h1.cl-date-title").waitFor();
+    ok("the link sets a new password that signs in", true);
+
+    // Settings, and what the activity log kept.
+    await page.getByLabel(/The clinic's time zone/).selectOption("Australia/Perth");
+    await toast("Setting saved");
+    await page.getByLabel(/Most recording in one day/).selectOption("50");
+    await page.locator(".toast", { hasText: "Setting saved" }).last().waitFor();
+    await page.waitForLoadState("networkidle");
+    const settings = (await apiGet("/clinic")).clinic.settings;
+    ok("the owner can set the clinic's time zone and daily recording limit", settings.timezone === "Australia/Perth" && settings.daily_audio_hours === 50, JSON.stringify(settings));
+    await page.locator('section[aria-label="Activity log"]').getByRole("button", { name: "Refresh" }).click();
+    await page.waitForLoadState("networkidle");
+    const log = await page.locator('section[aria-label="Activity log"]').innerText();
+    ok("the activity log says who did what", log.includes("Priya Raman") && /opened the record of\s+Margaret Hill/.test(log) && log.includes("signed a note"), log.slice(0, 200).replace(/\s+/g, " "));
+    await screen("organisation");
+    await page.getByLabel("Role of Tom Nguyen").selectOption("member");
+    await toast("Role changed");
+  });
+
+  // ------------------------------------------------------------------ 15. the plan at a glance, files and the whole record
+  await step("15 plan summary, files and the record", async () => {
+    await page.goto(`${base}/physio/#/patients/${patientId}`);
+    await heading(patientName).waitFor();
+    const plan = page.locator('section[aria-label="Recovery plan"]');
+    await plan.waitFor();
+    const planText = await plan.innerText();
+    ok("the record shows where the patient is in their plan", (await plan.locator(".og-phases li").count()) >= 1 && (await plan.locator('.og-phases li[aria-current="step"]').count()) === 1, planText.slice(0, 160).replace(/\s+/g, " "));
+    ok("it says whether the plan is shared, and lists the goals", /Shared with the patient|Not shared yet/.test(planText) && /goals/i.test(planText));
+
+    const files = page.locator('section[aria-label="Files"]');
+    await page.locator('input[aria-label="Choose a file to add"]').setInputFiles({ name: "MRI report.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n% a test file\n") });
+    await toast("File added");
+    const link = files.getByRole("link", { name: "MRI report.pdf" });
+    await link.waitFor();
+    const fetched = await fetch(await link.getAttribute("href"));
+    ok("a file can be added to the record and opened", fetched.status === 200 && (await fetched.text()).startsWith("%PDF"));
+    await screen("patient-plan-and-files");
+
+    await page.locator("details.cl-more > summary").click();
+    const [download] = await Promise.all([page.waitForEvent("download"), button("Download record").click()]);
+    await toast("Record downloaded");
+    const { readFile } = await import("node:fs/promises");
+    const record = JSON.parse(await readFile(await download.path(), "utf8"));
+    ok("the whole record downloads as one file", download.suggestedFilename() === "Margaret-Hill-record.json", download.suggestedFilename());
+    ok("it holds the sessions with their transcripts, the plan and the file list, without the patient link",
+      record.sessions.length >= 2 && record.sessions.every((x) => typeof x.transcript === "string") && Boolean(record.plan) && record.files.length === 1 && record.patient.share_token === undefined,
+      `${record.sessions?.length} sessions, ${record.files?.length} files`);
+
+    await files.getByRole("button", { name: "Delete" }).click();
+    await dialog().getByRole("button", { name: "Delete file" }).click();
+    await toast("File deleted");
+    ok("a file can be deleted", (await files.getByRole("link", { name: "MRI report.pdf" }).count()) === 0);
+
+    const draft = [...mock.state.sessions.values()].find((x) => x.patient_id === patientId && x.status === "drafted" && x.mode === "live");
+    if (draft) {
+      await page.goto(`${base}/physio/#/sessions/${draft.id}`);
+      const before = page.locator('section[aria-label="Before you sign"]');
+      await before.waitFor();
+      ok("an unsigned note says how it was recorded and that it is an AI draft", /consent/.test(await before.innerText()) && /drafted by AI/.test(await before.innerText()));
+    } else ok("an unsigned note was left to check the signing card", false);
+  });
+
+  // ------------------------------------------------------------------ 16. two-step sign-in
+  await step("16 two-step sign-in, for one person and for everyone", async () => {
+    const setUp = async (scope) => {
+      const panel = scope.locator('section[aria-label="Two-step sign-in"]');
+      await panel.getByRole("button", { name: "Set up" }).click();
+      await panel.locator(".og-link").waitFor();
+      const secret = (await panel.locator(".og-link").innerText()).trim();
+      await panel.getByLabel(/Enter the 6-digit code/).fill(totp(secret));
+      await panel.getByRole("button", { name: "Turn on" }).click();
+      await scope.locator(".toast", { hasText: "Two-step sign-in is on" }).first().waitFor();
+      return secret;
+    };
+    await page.goto(`${base}/physio/#/clinic`);
+    await page.locator('section[aria-label="Two-step sign-in"]').waitFor();
+    const everyone = page.getByRole("checkbox", { name: /Everyone must use two-step sign-in/ });
+    let end = watch.allow(409, "/clinic");
+    await everyone.click();
+    await page.locator('section[aria-label="Safety settings"] .notice.bad', { hasText: "for yourself first" }).waitFor();
+    end();
+    ok("the owner cannot require two-step sign-in before setting it up themselves", !(await everyone.isChecked()));
+    await page.locator('section[aria-label="Two-step sign-in"]').getByRole("button", { name: "Set up" }).waitFor();
+    await screen("two-step-off");
+    const secret = await setUp(page);
+    ok("a code from the authenticator app turns two-step sign-in on", (await page.locator('section[aria-label="Two-step sign-in"]').innerText()).includes("On"));
+    await page.locator('section[aria-label="Safety settings"]').waitFor();
+    await everyone.click();
+    await toast("Setting saved");
+    ok("with their own set up, the owner can require it of everyone", await everyone.isChecked());
+
+    // The other person is taken to set it up before anything else opens.
+    end = otherWatch.allow(403, API_PREFIX);
+    await page2.getByRole("link", { name: "Schedule", exact: true }).first().click();
+    await page2.locator(".notice.warn", { hasText: "requires two-step sign-in" }).waitFor();
+    end();
+    ok("a person without two-step sign-in is taken to set it up", (await page2.evaluate(() => location.hash)) === "#/clinic");
+    await page2.goto(`${base}/physio/#/patients`);
+    await page2.locator(".notice.warn", { hasText: "requires two-step sign-in" }).waitFor();
+    ok("nothing else opens until they do", (await page2.evaluate(() => location.hash)) === "#/clinic");
+    await screen("two-step-required", { scope: page2 });
+    await setUp(page2);
+    await page2.getByRole("link", { name: "Patients", exact: true }).first().click();
+    await page2.getByRole("heading", { name: "Patients" }).first().waitFor();
+    ok("after setting it up, the app opens", (await page2.evaluate(() => location.hash)) === "#/patients");
+
+    // Signing in now takes the password and a code.
+    await button("Sign out").click();
+    await heading("Sign in").waitFor();
+    await page.getByLabel("Email").fill(email);
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await button("Sign in").click();
+    await heading("Enter your code").waitFor();
+    ok("the password alone does not sign in", (await sessionToken()) === null);
+    await screen("sign-in-code", { tabs: 2 });
+    await page.getByLabel("Code").fill("000000" === totp(secret, Date.now() + 30_000) ? "111111" : "000000");
+    end = watch.allow(403, "/auth/mfa/verify");
+    await button("Finish signing in").click();
+    await page.locator(".notice.bad >> visible=true").first().waitFor();
+    end();
+    ok("a wrong code is refused", (await sessionToken()) === null);
+    await page.getByLabel("Code").fill(totp(secret, Date.now() + 30_000)); // the next code: each one works once
+    await button("Finish signing in").click();
+    await page.locator("h1.cl-date-title").waitFor();
+    ok("the right code finishes signing in", (await hash()) === "#/");
+
+    // Leave the clinic as it was.
+    await page.goto(`${base}/physio/#/clinic`);
+    await everyone.click();
+    await toast("Setting saved");
+    await page.locator('section[aria-label="Two-step sign-in"]').getByRole("button", { name: "Turn off" }).click();
+    await dialog().getByRole("button", { name: "Turn off" }).click();
+    await toast("Two-step sign-in is off");
+    ok("two-step sign-in can be turned off again", (await apiGet("/me")).practitioner.two_step === false);
+  });
+
+  // ------------------------------------------------------------------ 17. audio that could not be sent
+  await step("17 unsent audio is kept on the device and sent later", async () => {
+    const waiting = () =>
+      page.evaluate(
+        () =>
+          new Promise((resolve) => {
+            const req = indexedDB.open("physio-outbox", 1);
+            req.onupgradeneeded = () => req.transaction.abort();
+            req.onerror = () => resolve(-1);
+            req.onsuccess = () => {
+              const db = req.result;
+              const count = db.transaction("parts").objectStore("parts").count();
+              count.onsuccess = () => (db.close(), resolve(count.result));
+              count.onerror = () => (db.close(), resolve(-1));
+            };
+          }),
+      );
+    await page.goto(`${base}/physio/#/sessions/new?patient=${patientId}`);
+    await heading("Start a session").waitFor();
+    await page.getByRole("checkbox", { name: /has agreed/ }).check();
+    await button("Start session").click();
+    await page.waitForURL(/\/record$/);
+    const sid = (await hash()).split("/")[2];
+    await button("Start recording").click();
+    await recordUntil(1, 40000);
+    await page.waitForLoadState("networkidle");
+    ok("a part the server has is not kept on the device", (await waiting()) === 0, `${await waiting()} waiting`);
+
+    // The connection drops: the next parts cannot be sent.
+    const end = watch.allow(0, "/transcribe");
+    await page.route(/\/transcribe\?/, (route) => route.abort("internetdisconnected"));
+    const deadline = Date.now() + 45000;
+    while ((await waiting()) < 1 && Date.now() < deadline) await sleep(500);
+    const kept = await waiting();
+    ok("audio that could not be sent is kept on the device", kept >= 1, `${kept} waiting`);
+    const linesBefore = mock.state.sessions.get(sid)?.segments.size ?? 0;
+
+    // The page is closed and opened again with the connection back.
+    await page.unroute(/\/transcribe\?/);
+    await page.reload();
+    await page.getByText(/kept\s+on this device/).waitFor({ timeout: 20000 });
+    await screen("record-recovered", { tabs: 2 });
+    const done = Date.now() + 30000;
+    while ((await waiting()) > 0 && Date.now() < done) await sleep(500);
+    end();
+    const linesAfter = mock.state.sessions.get(sid)?.segments.size ?? 0;
+    ok("opening the session again sends what was kept", linesAfter >= linesBefore + kept, `${linesBefore} parts before, ${linesAfter} after, ${kept} kept`);
+    ok("and then removes it from the device", (await waiting()) === 0, `${await waiting()} waiting`);
   });
 
   for (const c of contexts) await c.close().catch(() => {});

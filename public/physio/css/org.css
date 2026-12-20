@@ -480,3 +480,30 @@
 [hidden] {
   display: none !important;
 }
+
+/* ---------------------------------------------------------------- the plan at a glance */
+
+.og-phases {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--s2);
+}
+.og-phases > li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: var(--s2);
+  border-top: 6px solid #c9d5d7;
+}
+.og-phases > li.done {
+  border-top-color: #2e7d4f;
+}
+.og-phases > li.now {
+  border-top-color: #0b6b6b;
+}
+.og-set > h2 {
+  margin: 0;
+}

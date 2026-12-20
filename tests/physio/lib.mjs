@@ -7,6 +7,7 @@
 
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+import { createHmac } from "node:crypto";
 
 export const API_PREFIX = "/functions/v1/physio";
 export const DEPLOYED_BASE = "https://ikqkelvxelclsrsyngez.supabase.co" + API_PREFIX;
@@ -30,6 +31,19 @@ export const AUTH_RATE_LIMIT = { attempts: 30, windowSeconds: 300 };
 // ---------------------------------------------------------------- small helpers
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The 6-digit code an authenticator app shows for a base32 key at a moment (TOTP, 30-second steps). */
+export function totp(secret, at = Date.now()) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const ch of secret.replace(/=+$/, "").toUpperCase()) bits += alphabet.indexOf(ch).toString(2).padStart(5, "0");
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(at / 30_000)));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
 
 /** `const lap = stopwatch(); ...; lap()` gives the milliseconds since it was started. */
 export function stopwatch() {

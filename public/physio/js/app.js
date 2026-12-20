@@ -2,6 +2,9 @@
 import { html, render, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
 import { Busy, navigate, Notice, toast, ToastHost, useRoute } from "/physio/js/ui.js";
+import { outbox } from "/physio/js/outbox.js";
+
+outbox.tidy();
 
 const screen = (name) => () => import("/physio/js/screens/" + name + ".js");
 
@@ -133,6 +136,7 @@ function Frame({ nav, children }) {
           <button
             type="button"
             onClick=${() => {
+              outbox.clearAll(); // no patient's audio stays on a device after signing out
               api.logout();
               navigate("/login");
             }}
@@ -154,13 +158,19 @@ function App() {
   const signedIn = auth.signedIn();
   useIdleSignOut(signedIn);
 
+  // A clinic can require two-step sign-in: until it is set up, only the screen where that is done opens.
+  const who = auth.practitioner;
+  const mustSetUp = Boolean(signedIn && who?.clinic?.settings?.require_two_step && !who?.two_step);
+
   useEffect(() => {
     if (!found) navigate("/", { replace: true });
     else if (!found.route.open && !signedIn) navigate("/login", { replace: true });
     else if (found.route.open && signedIn) navigate("/", { replace: true });
-  }, [path, signedIn]);
+    else if (mustSetUp && found.route.nav !== "clinic") navigate("/clinic", { replace: true });
+  }, [path, signedIn, mustSetUp]);
 
   if (!found || (!found.route.open && !signedIn) || (found.route.open && signedIn)) return html`<${ToastHost} />`;
+  if (mustSetUp && found.route.nav !== "clinic") return html`<${ToastHost} />`;
 
   const body = html`<${Lazy} key=${path} route=${found.route} params=${found.params} query=${query} />`;
   return html`${found.route.open ? html`<main>${body}</main>` : html`<${Frame} nav=${found.route.nav}>${body}<//>`}<${ToastHost} />`;

@@ -24,13 +24,12 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
-import { createHmac } from "node:crypto";
 import {
-  adminAuthHeaders, AuthRateLimitError, cleanup, createClient, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
-  MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, sleep, tinyWebm, today, toneWav, UUID_RE,
+  adminAuthHeaders, AuthRateLimitError, cleanup, createClient, createSignedInAccount, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
+  MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, sleep, tinyWebm, today, toneWav, totp, UUID_RE,
 } from "./lib.mjs";
 
-const AUTH_BUDGET = 26;
+const AUTH_BUDGET = 30;
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 let mock = null;
@@ -963,19 +962,7 @@ test("day summary: today's sessions, and an empty day", async () => {
 // ---------------------------------------------------------------- organisation
 
 /** The 6-digit code an authenticator app shows for a base32 key (RFC 6238: SHA-1, 30 seconds). */
-function totp(secret, at = Date.now()) {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  let bits = "";
-  for (const ch of secret.replace(/=+$/, "").toUpperCase()) bits += alphabet.indexOf(ch).toString(2).padStart(5, "0");
-  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(at / 30_000)));
-  const mac = createHmac("sha1", key).update(counter).digest();
-  const offset = mac[mac.length - 1] & 15;
-  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
-}
-
-test("organisation: settings, invites, own patients, front desk, schedule, hand-over and access off", { skip: WILL_BE_LOCAL ? "runs against the deployed backend (the mock does not copy the access rules)" : false }, async () => {
+test("organisation: settings, invites, own patients, front desk, schedule, hand-over and access off", async () => {
   const tag = randomTag(10);
   const password = `Pw-${randomTag(12)}`;
   const at = (hours) => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 + hours * 3_600_000).toISOString();
@@ -983,7 +970,7 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
 
   // Settings: safe defaults, owner-only changes.
   const clinic = expectOk(await A.client.get("/clinic"), "GET /clinic works");
-  assert.deepEqual(clinic.clinic.settings, { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0 }, "A new clinic starts with the safe settings");
+  assert.deepEqual(clinic.clinic.settings, { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0, require_two_step: false, timezone: "Australia/Sydney", daily_audio_hours: 0 }, "A new clinic starts with the safe settings");
   const self = clinic.members.find((m) => m.id === A.practitioner.id);
   assert.equal(self.suspended, false, "members[].suspended says whether access is off");
   assert.equal(typeof self.patients, "number", "The owner sees how many patients each person has");
@@ -1072,7 +1059,7 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   const put = await rawFetch(slot.upload_url, { method: "PUT", headers: { "content-type": "application/pdf" }, body: pdf });
   assert.ok(put.status >= 200 && put.status < 300, `A PUT of the file to its upload address must succeed; got ${put.status}`);
   const listed = expectOk(await A.client.post(`/files/${slot.id}/ready`), "Confirming an uploaded file works").files.find((f) => f.id === slot.id);
-  assert.ok(listed && listed.name === "MRI report.pdf" && /^https:\/\//.test(listed.url), "The file is listed with its name and a link");
+  assert.ok(listed && listed.name === "MRI report.pdf" && /^https?:\/\//.test(listed.url), "The file is listed with its name and a link");
   assert.equal((await rawFetch(listed.url)).status, 200, "The file's link downloads it");
   assert.ok(expectOk(await A.client.patient(ids.patientA), "GET /patients/:id works").files.some((f) => f.id === slot.id), "PatientDetail lists the file");
   expectError(await T.del(`/files/${slot.id}`), 404, "not_found", "Another therapist cannot reach the file");
@@ -1140,6 +1127,28 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   const refused = await anon.post("/auth/login", { email, password: newest });
   expectStatus(refused, [401, 403], "A person whose access is off cannot sign in");
   assert.ok(!refused.body?.session, "A refused sign-in must not answer a session");
+});
+
+test("two-step sign-in can be required of everyone in a clinic", async () => {
+  const C = await createSignedInAccount(BASE, { onResult: countAuth });
+  const turnOn = { settings: { require_two_step: true } };
+  expectError(await C.client.patch("/clinic", turnOn), 409, "two_step_first", "An owner must set up two-step sign-in before requiring it of everyone");
+  const mine = expectOk(await C.client.post("/me/two-step"), "The owner starts setting it up");
+  const strong = expectOk(await C.client.post("/me/two-step/confirm", { factor_id: mine.factor_id, code: totp(mine.secret) }), "The owner turns it on for themselves");
+  const owner = createClient({ base: BASE, token: strong.session.access_token, onResult: countAuth });
+  assert.equal(expectOk(await owner.patch("/clinic", turnOn), "The owner can now require it of everyone").clinic.settings.require_two_step, true, "The setting is on");
+
+  const email = `physio-must-${randomTag(10)}@example.test`;
+  const invite = expectOk(await owner.post("/clinic/invites", { email }), "The owner invites a therapist");
+  const joined = expectOk(await anon.post("/auth/signup", { name: "New Therapist", email, password: `Pw-${randomTag(12)}`, invite_token: invite.token }), "The therapist signs up");
+  const fresh = createClient({ base: BASE, token: joined.session.access_token, onResult: countAuth });
+  expectError(await fresh.get("/patients"), 403, "two_step_needed", "Without two-step sign-in the app's routes are closed");
+  expectError(await fresh.post("/patients", { name: "Should not exist" }), 403, "two_step_needed", "…for writing as well as reading");
+  expectOk(await fresh.get("/me"), "The person's own profile stays open");
+  assert.equal(expectOk(await fresh.get("/clinic"), "The clinic's settings stay open").clinic.settings.require_two_step, true, "…so the app can say what is required");
+  const theirs = expectOk(await fresh.post("/me/two-step"), "Setting it up stays open");
+  const done = expectOk(await fresh.post("/me/two-step/confirm", { factor_id: theirs.factor_id, code: totp(theirs.secret) }), "The therapist sets it up");
+  expectOk(await createClient({ base: BASE, token: done.session.access_token }).get("/patients"), "After setting it up, the app opens");
 });
 
 // ---------------------------------------------------------------- tenancy

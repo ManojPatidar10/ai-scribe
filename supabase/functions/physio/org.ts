@@ -32,11 +32,35 @@ export interface ClinicSettings {
   join_code_on: boolean;
   /** Days a signed note's transcript is kept before it is deleted. 0 keeps it for as long as the note. */
   transcript_days: number;
+  /** Everyone in the clinic must set up two-step sign-in before they can open anything else. */
+  require_two_step: boolean;
+  /** The clinic's time zone. A day's limits run from its midnight to its midnight. */
+  timezone: string;
+  /** Most hours of audio the whole clinic may record in one day. 0 means no clinic limit. */
+  daily_audio_hours: number;
 }
 
-export const DEFAULT_SETTINGS: ClinicSettings = { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0 };
+export const DEFAULT_SETTINGS: ClinicSettings = { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0, require_two_step: false, timezone: "Australia/Sydney", daily_audio_hours: 0 };
 
-const LIMITS = { link_days: [1, 365], idle_minutes: [0, 720], transcript_days: [0, 3650] } as const;
+const LIMITS = { link_days: [1, 365], idle_minutes: [0, 720], transcript_days: [0, 3650], daily_audio_hours: [0, 2000] } as const;
+
+/** Whether this is a time zone name the runtime knows, such as "Australia/Perth". */
+export function isTimeZone(v: unknown): v is string {
+  if (typeof v !== "string" || !v || v.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: v });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** The date in a time zone at a moment, as YYYY-MM-DD. */
+export function localDay(timeZone: string, at: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: isTimeZone(timeZone) ? timeZone : "UTC", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(at);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
 
 function wholeBetween(v: unknown, min: number, max: number): number | null {
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
@@ -51,6 +75,9 @@ export function normaliseSettings(raw: unknown): ClinicSettings {
     idle_minutes: wholeBetween(s.idle_minutes, ...LIMITS.idle_minutes) ?? DEFAULT_SETTINGS.idle_minutes,
     join_code_on: typeof s.join_code_on === "boolean" ? s.join_code_on : DEFAULT_SETTINGS.join_code_on,
     transcript_days: wholeBetween(s.transcript_days, ...LIMITS.transcript_days) ?? DEFAULT_SETTINGS.transcript_days,
+    require_two_step: typeof s.require_two_step === "boolean" ? s.require_two_step : DEFAULT_SETTINGS.require_two_step,
+    timezone: isTimeZone(s.timezone) ? s.timezone : DEFAULT_SETTINGS.timezone,
+    daily_audio_hours: wholeBetween(s.daily_audio_hours, ...LIMITS.daily_audio_hours) ?? DEFAULT_SETTINGS.daily_audio_hours,
   };
 }
 
@@ -59,12 +86,16 @@ export function settingsChange(raw: unknown): Partial<ClinicSettings> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad("Send the settings as an object.");
   const s = raw as Row;
   const out: Partial<ClinicSettings> = {};
-  for (const key of ["own_patients_only", "join_code_on"] as const) {
+  for (const key of ["own_patients_only", "join_code_on", "require_two_step"] as const) {
     if (s[key] === undefined) continue;
     if (typeof s[key] !== "boolean") throw bad(`Send ${key} as true or false.`);
     out[key] = s[key] as boolean;
   }
-  for (const key of ["link_days", "idle_minutes", "transcript_days"] as const) {
+  if (s.timezone !== undefined) {
+    if (!isTimeZone(s.timezone)) throw bad("Send timezone as a time zone name, like Australia/Sydney.");
+    out.timezone = s.timezone;
+  }
+  for (const key of ["link_days", "idle_minutes", "transcript_days", "daily_audio_hours"] as const) {
     if (s[key] === undefined) continue;
     const [min, max] = LIMITS[key];
     const n = wholeBetween(s[key], min, max);
@@ -108,6 +139,16 @@ export function frontDeskMay(method: string, route: string[]): boolean {
   if (a === "patients" && n === 1) return method === "GET" || method === "POST";
   if (a === "patients" && n === 2) return method === "PATCH"; // contact details only; the handler limits the fields
   return false;
+}
+
+/**
+ * The routes a person may still use when the clinic requires two-step sign-in and they
+ * have not set it up: their own profile (which is where it is set up) and the clinic's name and settings.
+ */
+export function twoStepSetupRoute(method: string, route: string[]): boolean {
+  const [a] = route;
+  if (a === "me") return true;
+  return a === "clinic" && route.length === 1 && method === "GET";
 }
 
 /** The patient fields the front desk may set. Clinical fields (condition, memory) are not among them. */
