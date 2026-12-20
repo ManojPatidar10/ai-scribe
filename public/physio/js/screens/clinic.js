@@ -1,10 +1,10 @@
 // Clinic: the team, the join code, note formats and your own profile.
-import { html, useState } from "/vendor/preact-htm.js";
+import { html, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
 import { AutoText, Busy, Confirm, copyText, Dialog, errorMessage, Field, Notice, toast, useAsync } from "/physio/js/ui.js";
 
 const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
-const ROLE_WORDS = { owner: "Owner", member: "Member" };
+const ROLE_WORDS = { owner: "Owner", member: "Therapist", front_desk: "Front desk" };
 
 // ---------------------------------------------------------------- clinic name
 
@@ -70,7 +70,7 @@ function Team({ members, me }) {
       )}
     </ul>
     ${members.length === 1
-      ? html`<p class="cl-flush-foot small muted">It is just you so far. Colleagues join with the clinic's join code when they create their account.</p>`
+      ? html`<p class="cl-flush-foot small muted">It is just you so far. The clinic owner invites colleagues by email address.</p>`
       : null}
   </section>`;
 }
@@ -435,6 +435,346 @@ function Profile({ me, onSaved }) {
 
 // ---------------------------------------------------------------- the screen
 
+// ---------------------------------------------------------------- organisation (owner)
+
+function lastSeen(value) {
+  if (!value) return "Never";
+  const d = new Date(value);
+  const days = Math.floor((Date.now() - d.getTime()) / 86_400_000);
+  if (days < 1) return "Today, " + d.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" });
+  if (days < 7) return d.toLocaleDateString("en-AU", { weekday: "long" });
+  return d.toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" });
+}
+
+function HandOver({ from, members, onClose, onDone }) {
+  const others = members.filter((m) => m.id !== from?.id && m.role !== "front_desk" && !m.suspended);
+  const [to, setTo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  useEffect(() => {
+    setTo(others[0]?.id || "");
+    setFailure("");
+  }, [from?.id]);
+  if (!from) return null;
+
+  async function move() {
+    if (busy || !to) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      const { moved } = await api.handOver(from.id, to);
+      toast(plural(moved, "patient") + " handed over");
+      onDone();
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`<${Dialog}
+    open=${true}
+    title=${"Hand over " + (from.name || "this person") + "'s patients"}
+    onClose=${onClose}
+    actions=${html`<button type="button" class="btn quiet" onClick=${onClose}>Cancel</button>
+      <button type="button" class="btn" disabled=${busy || !to} onClick=${move}>${busy ? "Handing over" : "Hand over"}</button>`}
+  >
+    <p>All ${plural(from.patients || 0, "patient")} and their coming visits move to the therapist you choose. Notes that are already signed keep their author.</p>
+    ${others.length
+      ? html`<${Field} label="Hand over to">
+          ${(id) => html`<select id=${id} class="select" value=${to} onChange=${(e) => setTo(e.target.value)}>
+            ${others.map((m) => html`<option key=${m.id} value=${m.id}>${m.name}</option>`)}
+          </select>`}
+        <//>`
+      : html`<${Notice} kind="warn">There is no other therapist to hand over to. Invite one first.<//>`}
+    ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+  <//>`;
+}
+
+function People({ members, me, onChanged }) {
+  const [busy, setBusy] = useState("");
+  const [failure, setFailure] = useState("");
+  const [handing, setHanding] = useState(null);
+
+  async function change(member, changes, done) {
+    if (busy) return;
+    setBusy(member.id);
+    setFailure("");
+    try {
+      onChanged(await api.updateMember(member.id, changes));
+      toast(done);
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return html`<section class="sheet flush" aria-label="People">
+    <div class="cl-flush-head">
+      <h2>People</h2>
+      <span class="small muted">${plural(members.length, "person", "people")}</span>
+    </div>
+    ${failure ? html`<div class="og-pad"><${Notice} kind="bad">${failure}<//></div>` : null}
+    <div class="og-scroll">
+      <table class="og-table">
+        <thead>
+          <tr>
+            <th scope="col">Person</th>
+            <th scope="col">Role</th>
+            <th scope="col" class="num">Patients</th>
+            <th scope="col" class="num">Notes to sign</th>
+            <th scope="col">Last sign-in</th>
+            <th scope="col">Access</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${members.map((m) => {
+            const self = m.id === me?.id;
+            return html`<tr key=${m.id} class=${m.suspended ? "off" : ""}>
+              <th scope="row">${m.name || m.email}${self ? html` <span class="cl-you">(you)</span>` : null}<br /><span class="small muted">${m.email}</span></th>
+              <td>
+                ${self
+                  ? ROLE_WORDS[m.role] || m.role
+                  : html`<select
+                      class="select"
+                      aria-label=${"Role of " + (m.name || m.email)}
+                      value=${m.role}
+                      disabled=${busy === m.id}
+                      onChange=${(e) => change(m, { role: e.target.value }, "Role changed")}
+                    >
+                      ${Object.entries(ROLE_WORDS).map(([value, words]) => html`<option key=${value} value=${value}>${words}</option>`)}
+                    </select>`}
+              </td>
+              <td class="num">
+                ${m.role === "front_desk" ? "None" : m.patients ?? 0}
+                ${!self && m.patients > 0 ? html`<br /><button type="button" class="btn plain" onClick=${() => setHanding(m)}>Hand over</button>` : null}
+              </td>
+              <td class="num">${m.role === "front_desk" ? "None" : m.to_sign ?? 0}</td>
+              <td>${lastSeen(m.last_login_at)}</td>
+              <td>
+                ${self
+                  ? html`<span class="og-chip signed">On</span>`
+                  : m.suspended
+                    ? html`<button type="button" class="btn quiet" disabled=${busy === m.id} onClick=${() => change(m, { suspended: false }, "Access turned on")}>Turn on</button>`
+                    : html`<button type="button" class="btn quiet" disabled=${busy === m.id} onClick=${() => change(m, { suspended: true }, "Access turned off")}>Turn off</button>`}
+              </td>
+            </tr>`;
+          })}
+        </tbody>
+      </table>
+    </div>
+    <p class="cl-flush-foot small muted">
+      Turning a person's access off signs them out within a minute. Their patients and notes stay with the clinic; hand the patients to another therapist.
+    </p>
+    <${HandOver}
+      from=${handing}
+      members=${members}
+      onClose=${() => setHanding(null)}
+      onDone=${() => {
+        setHanding(null);
+        onChanged(null);
+      }}
+    />
+  </section>`;
+}
+
+function Invites() {
+  const { data, error, reload } = useAsync(() => api.invites(), []);
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState("member");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [made, setMade] = useState(null);
+
+  async function invite(e) {
+    e.preventDefault();
+    if (busy) return;
+    if (!/^\S+@\S+\.\S+$/.test(email.trim())) return setFailure("Enter the email address of the person to invite.");
+    setBusy(true);
+    setFailure("");
+    try {
+      const { invite: row, token } = await api.createInvite(email.trim(), role);
+      const link = location.origin + "/physio/#/signup?invite=" + encodeURIComponent(token) + "&email=" + encodeURIComponent(row.email);
+      setMade({ email: row.email, link });
+      setEmail("");
+      reload();
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+    return undefined;
+  }
+
+  async function remove(row) {
+    try {
+      await api.deleteInvite(row.id);
+      if (made?.email === row.email) setMade(null);
+      reload();
+    } catch (err) {
+      setFailure(errorMessage(err));
+    }
+  }
+
+  const open = data || [];
+  return html`<section class="sheet stack" aria-label="Invite a person">
+    <div class="sheet-head cl-head-flat"><h2>Invite a person</h2></div>
+    <form class="stack" onSubmit=${invite} novalidate>
+      <${Field} label="Email address">
+        ${(id) => html`<input id=${id} class="input" type="email" autocomplete="off" value=${email} onInput=${(e) => setEmail(e.target.value)} />`}
+      <//>
+      <${Field} label="Role">
+        ${(id) => html`<select id=${id} class="select" value=${role} onChange=${(e) => setRole(e.target.value)}>
+          ${Object.entries(ROLE_WORDS).map(([value, words]) => html`<option key=${value} value=${value}>${words}</option>`)}
+        </select>`}
+      <//>
+      ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+      <div><button type="submit" class="btn" disabled=${busy}>${busy ? "Making the link" : "Make invite link"}</button></div>
+    </form>
+    ${made
+      ? html`<${Notice} kind="good">
+          <strong>Send this link to ${made.email}.</strong> It works once, for that address only, for 7 days. It is shown only now.
+          <p class="og-link">${made.link}</p>
+          <button type="button" class="btn quiet" onClick=${async () => toast((await copyText(made.link)) ? "Link copied" : "Could not copy. Select the link and copy it.")}>
+            Copy link
+          </button>
+        <//>`
+      : null}
+    ${error ? html`<${Notice} kind="bad">The open invites did not load. ${errorMessage(error)}<//>` : null}
+    ${open.length
+      ? html`<div>
+          <span class="og-label">Open invites</span>
+          ${open.map(
+            (row) => html`<div key=${row.id} class="og-set">
+              <span>${row.email}<br /><span class="small muted">${ROLE_WORDS[row.role] || row.role} · until ${new Date(row.expires_at).toLocaleDateString("en-AU", { day: "numeric", month: "short" })}</span></span>
+              <button type="button" class="btn plain" onClick=${() => remove(row)}>Remove</button>
+            </div>`,
+          )}
+        </div>`
+      : null}
+  </section>`;
+}
+
+function Safety({ settings, onSaved }) {
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const s = settings || {};
+
+  async function save(change) {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      onSaved(await api.saveSettings(change));
+      toast("Setting saved");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`<section class="sheet stack tight" aria-label="Safety settings">
+    <div class="sheet-head cl-head-flat"><h2>Safety settings</h2></div>
+    <label class="og-check">
+      <input type="checkbox" checked=${s.own_patients_only !== false} disabled=${busy} onChange=${(e) => save({ own_patients_only: e.target.checked })} />
+      <span>Therapists see only their own patients</span>
+    </label>
+    <label class="og-check">
+      <input type="checkbox" checked=${s.join_code_on === true} disabled=${busy} onChange=${(e) => save({ join_code_on: e.target.checked })} />
+      <span>Let people join with a shared clinic code<br /><span class="small muted">Off is safer: each person then needs an invite for their own address.</span></span>
+    </label>
+    <label class="og-set">
+      <span>Sign out after no use for</span>
+      <select class="select" value=${String(s.idle_minutes ?? 30)} disabled=${busy} onChange=${(e) => save({ idle_minutes: Number(e.target.value) })}>
+        ${[[15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [240, "4 hours"], [0, "Never"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
+      </select>
+    </label>
+    <label class="og-set">
+      <span>A patient link works for</span>
+      <select class="select" value=${String(s.link_days ?? 30)} disabled=${busy} onChange=${(e) => save({ link_days: Number(e.target.value) })}>
+        ${[[7, "7 days"], [14, "14 days"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
+      </select>
+    </label>
+    ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+    <p class="small muted">Recorded audio is never stored. Only the transcript and the note are kept.</p>
+  </section>`;
+}
+
+const ACTION_WORDS = {
+  login: "signed in",
+  signup: "created their account",
+  "patient.create": "added the patient",
+  "patient.view": "opened the record of",
+  "patient.update": "changed the details of",
+  "patient.delete": "deleted a patient",
+  "session.create": "started a session",
+  "session.sign": "signed a note",
+  "session.delete": "deleted a session",
+  "document.create": "wrote a letter",
+  "document.delete": "deleted a letter",
+  "share.create": "made a patient link for",
+  "share.revoke": "turned off the patient link of",
+  "video.create": "added an exercise video",
+  "video.delete": "deleted an exercise video",
+  "clinic.join_code": "made a new join code",
+  "clinic.settings": "changed the safety settings",
+  "member.update": "changed the role or access of",
+  "member.handover": "handed over the patients of",
+  "invite.create": "invited a person",
+  "invite.revoke": "removed an invite",
+  "visit.create": "booked a visit for",
+  "visit.delete": "removed a visit of",
+};
+
+function Activity() {
+  const [pages, setPages] = useState([]);
+  const [next, setNext] = useState(undefined);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+
+  async function load(before) {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      const page = await api.activity(before);
+      setPages((old) => (before ? [...old, ...page.entries] : page.entries));
+      setNext(page.next_before);
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    load();
+  }, []);
+
+  return html`<section class="sheet flush" aria-label="Activity log">
+    <div class="cl-flush-head">
+      <h2>Activity log</h2>
+      <button type="button" class="btn plain" disabled=${busy} onClick=${() => load()}>Refresh</button>
+    </div>
+    ${failure ? html`<div class="og-pad"><${Notice} kind="bad">The log did not load. ${failure}<//></div>` : null}
+    <ul class="og-log">
+      ${pages.map(
+        (e) => html`<li key=${e.id}>
+          <span><strong>${e.who || "Someone"}</strong> ${ACTION_WORDS[e.action] || e.action}${e.subject ? html` <strong>${e.subject}</strong>` : null}</span>
+          <span class="small muted">${new Date(e.at).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+        </li>`,
+      )}
+    </ul>
+    ${!pages.length && !busy && !failure ? html`<p class="og-pad muted">Nothing has been recorded yet.</p>` : null}
+    ${busy && !pages.length ? html`<div class="og-pad"><${Busy}>Opening the log<//></div>` : null}
+    <p class="cl-flush-foot small muted">
+      Sign-ins, opened records, changes to patients, signed notes, links, invites and deletions are kept here. Nobody can change the log.
+      ${next ? html` <button type="button" class="btn plain" disabled=${busy} onClick=${() => load(next)}>Show older</button>` : null}
+    </p>
+  </section>`;
+}
+
 export default function Screen() {
   const { data, error, loading, reload, setData } = useAsync(() => api.clinic(), []);
   const [renaming, setRenaming] = useState(false);
@@ -462,21 +802,39 @@ export default function Screen() {
     <header class="page-head">
       <div class="stack tight">
         <h1 class="cl-name">${clinic.name}</h1>
-        <p class="muted">Everyone here shares the clinic's patients, notes, plans and note formats.</p>
+        <p class="muted">
+          ${clinic.settings?.own_patients_only === false
+            ? "Therapists here share the clinic's patients, notes and plans."
+            : "Each therapist sees their own patients. The owner sees everyone's."}
+        </p>
       </div>
       ${owner ? html`<button type="button" class="btn quiet" onClick=${() => setRenaming(true)}>Rename clinic</button>` : null}
     </header>
 
+    ${owner ? html`<div class="cl-gap-below"><${People} members=${members} me=${me} onChanged=${(fresh) => (fresh ? setData(fresh) : reload())} /></div>` : null}
+
     <div class="split cl-clinic">
       <div class="stack cl-gap">
-        <${Team} members=${members} me=${me} />
-        <${Formats} />
+        ${owner ? html`<${Activity} />` : html`<${Team} members=${members} me=${me} />`}
+        ${me?.role === "front_desk" ? null : html`<${Formats} />`}
       </div>
       <div class="stack cl-gap">
-        <${JoinCode} clinic=${clinic} owner=${owner} ownerName=${ownerName} onCode=${(code) => {
-          setData((d) => ({ ...d, clinic: { ...d.clinic, join_code: code } }));
-          resync();
-        }} />
+        ${owner ? html`<${Invites} />` : null}
+        ${owner
+          ? html`<${Safety}
+              settings=${clinic.settings}
+              onSaved=${(saved) => {
+                setData((d) => ({ ...d, clinic: { ...d.clinic, ...saved } }));
+                resync();
+              }}
+            />`
+          : null}
+        ${clinic.settings?.join_code_on
+          ? html`<${JoinCode} clinic=${clinic} owner=${owner} ownerName=${ownerName} onCode=${(code) => {
+              setData((d) => ({ ...d, clinic: { ...d.clinic, join_code: code } }));
+              resync();
+            }} />`
+          : null}
         <${Profile}
           me=${me}
           onSaved=${(saved) => {

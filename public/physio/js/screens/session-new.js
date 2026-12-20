@@ -201,6 +201,8 @@ function NewSession({ query }) {
     setStarting(true);
     setError(null);
     const details = { patient_id: patient.id, mode, format_id: format.id, session_date: today() };
+    // Started from a visit in the schedule: the session is tied to it.
+    if (query?.visit) details.appointment_id = query.visit;
     if (mode === "live") details.consent = { given: true, method, at: agreedAt || new Date().toISOString() };
     try {
       const session = await api.createSession(details);

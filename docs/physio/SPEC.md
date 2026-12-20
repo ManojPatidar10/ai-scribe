@@ -410,3 +410,34 @@ Subject: a physiotherapy clinic. Two ideas carry the look; keep everything else 
   and `npm:jose@5`.
 - Finish with a short report: files written, anything in this spec you could not follow
   and why, anything you could not test.
+
+## Organisation layer (version 1.1, 20 December 2026)
+
+Rules live in `supabase/functions/physio/org.ts` and are unit tested in `tests/unit/physio-org.test.mjs`.
+
+**Roles.** `owner`, `member` (a therapist) and `front_desk`.
+
+- The owner sees every patient and manages people, invites, settings and the activity log.
+- A therapist sees only patients whose `practitioner_id` is their own, unless the clinic turns `own_patients_only` off. A record they may not open answers `404 not_found`.
+- The front desk reaches the schedule and patients' names and contact details. Every clinical route answers `403 forbidden`.
+- A person whose access is off gets `403 suspended` on every route and at sign-in. Open sessions end within a minute.
+
+**Clinic settings** (`clinic.settings`, changed with `PATCH /clinic { settings }`): `own_patients_only` (default true), `link_days` (30), `idle_minutes` (30), `join_code_on` (false).
+
+**Routes added**
+
+| Route | Who | What |
+|---|---|---|
+| `GET /clinic` | all | now also `clinic.settings`, `members[].suspended`; for the owner `patients`, `to_sign`, `last_login_at` |
+| `PATCH /clinic/members/:id` `{ role?, suspended? }` | owner | change a role, turn access off or on (`409 own_access`, `409 has_patients`) |
+| `POST /clinic/members/:id/handover` `{ to }` | owner | move a person's patients and coming visits to another therapist |
+| `GET /clinic/invites`, `POST /clinic/invites` `{ email, role? }`, `DELETE /clinic/invites/:id` | owner | invites for one email address; the token is answered once and stored only as a hash |
+| `POST /auth/signup` `{ invite_token }` | open | join by invite (`403 invite_email`, `403 bad_invite`); `join_code` answers `403 join_code_off` unless the clinic turned it on |
+| `GET /clinic/activity?before=` | owner | the activity log, 50 entries a page |
+| `GET /appointments?from=&to=&practitioner=`, `POST /appointments`, `PATCH /appointments/:id`, `DELETE /appointments/:id` | all | visits; a clash answers `409 slot_taken`; moments carry a time zone |
+| `GET /today?from=&to=` | all | the day's visits, counts, notes to sign and a brief on the next patient |
+| `POST /sessions` `{ appointment_id? }` | therapist, owner | ties the new session to its visit |
+
+**Also changed.** A patient link ends after `link_days` (`share_expires_at`). Only the app's own site, `localhost`, and origins named in `PHYSIO_ALLOWED_ORIGINS` may call the backend from a browser. Opening a patient record writes `patient.view` to the activity log.
+
+**Not yet copied into the mock backend:** member changes, hand-over, the front desk rules, the activity log and clash checks. The API test for these runs against the deployed backend only.

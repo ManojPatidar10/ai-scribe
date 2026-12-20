@@ -21,7 +21,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { API_PREFIX, MOCK_INVITE_CODE, MOCK_PORT, MOCK_SELFTEST_TOKEN, TINY_WEBM_BASE64 } from "./lib.mjs";
-import { DEFAULT_SETTINGS, settingsChange, visitFields, visitRange, visitState } from "../../supabase/functions/physio/org.ts";
+import { DEFAULT_SETTINGS, inviteProblem, seesPatient, settingsChange, visitFields, visitRange, visitState } from "../../supabase/functions/physio/org.ts";
 
 export { API_PREFIX, MOCK_INVITE_CODE, MOCK_SELFTEST_TOKEN };
 export const DEFAULT_PORT = MOCK_PORT;
@@ -408,10 +408,18 @@ export async function startMock(options = {}) {
     if (!row || (row.clinic_id !== clinicId && !fault("tenancy"))) throw notFound(what);
     return row;
   };
-  const loadPatient = (who, id) => load(state.patients, "patient", who.clinic_id, id);
-  const loadSession = (who, id) => load(state.sessions, "session", who.clinic_id, id);
-  const loadDocument = (who, id) => load(state.documents, "document", who.clinic_id, id);
-  const loadVideo = (who, id) => load(state.videos, "video", who.clinic_id, id);
+  // As in the real backend: a therapist limited to their own patients gets 404 for anyone else's.
+  const sees = (who, patient) => seesPatient({ id: who.id, role: who.role, clinic: { settings: state.clinics.get(who.clinic_id)?.settings ?? DEFAULT_SETTINGS } }, patient?.practitioner_id ?? null);
+  const loadSeen = (map, what, who, id) => {
+    const row = load(map, what, who.clinic_id, id);
+    const patient = map === state.patients ? row : state.patients.get(row.patient_id);
+    if (who.id && !sees(who, patient)) throw notFound(what);
+    return row;
+  };
+  const loadPatient = (who, id) => loadSeen(state.patients, "patient", who, id);
+  const loadSession = (who, id) => loadSeen(state.sessions, "session", who, id);
+  const loadDocument = (who, id) => loadSeen(state.documents, "document", who, id);
+  const loadVideo = (who, id) => loadSeen(state.videos, "video", who, id);
   const loadFormat = (who, id) => load(state.formats, "note format", who.clinic_id, id);
   const unsigned = (session) => {
     if (session.status === "signed" && !fault("signed")) throw alreadySigned();
@@ -515,7 +523,7 @@ export async function startMock(options = {}) {
 
   const patientShape = (p) => ({
     id: p.id, name: p.name, dob: p.dob, sex: p.sex, phone: p.phone, email: p.email, condition: p.condition,
-    memory: normaliseMemory(p.memory), share_token: p.share_token, archived: Boolean(p.archived_at), created_at: p.created_at,
+    memory: normaliseMemory(p.memory), share_token: p.share_token, practitioner_id: p.practitioner_id ?? null, archived: Boolean(p.archived_at), created_at: p.created_at,
   });
   function ageOf(dob) {
     if (!isDate(dob)) return null;
@@ -682,11 +690,22 @@ export async function startMock(options = {}) {
     if (password.length > 72) throw bad("Use a password of 72 characters or fewer.");
     const invite = typeof body.invite_code === "string" ? body.invite_code.trim().slice(0, 200) : "";
     const join = normaliseJoinCode(body.join_code);
-    if (!invite && !join) throw bad("Enter an invite code to start a clinic, or a join code to join one.");
-    if (invite && join) throw bad("Enter an invite code or a join code, not both.");
+    const personal = typeof body.invite_token === "string" ? body.invite_token.trim() : "";
+    if (!invite && !join && !personal) throw bad("Enter an invite code to start a clinic, or a join code to join one.");
+    if ([invite, join, personal].filter(Boolean).length > 1) throw bad("Enter an invite code or a join code, not both.");
     let clinic = null;
     let clinicName = "";
-    if (join) {
+    let invited = null;
+    if (personal) {
+      invited = [...(state.invites ??= new Map()).values()].find((i) => i.token === personal) ?? null;
+      const problem = invited ? inviteProblem(invited, email) : "used";
+      if (problem === "email") throw new HttpError(403, "invite_email", "This invite was made for a different email address. Sign up with the address it was sent to.");
+      if (problem) {
+        await sleep(config.failDelayMs);
+        throw new HttpError(403, "bad_invite", "This invite link no longer works. Ask the clinic owner for a new one.");
+      }
+      clinic = state.clinics.get(invited.clinic_id);
+    } else if (join) {
       clinic = [...state.clinics.values()].find((cl) => sameText(cl.join_code, join)) ?? null;
       if (!clinic) {
         await sleep(config.failDelayMs); // slows down guessing
@@ -707,7 +726,8 @@ export async function startMock(options = {}) {
     }
     if ([...state.practitioners.values()].some((p) => p.email === email)) throw new HttpError(409, "email_taken", "An account with this email address already exists. Sign in instead.");
     authAttempt();
-    const p = createAccount({ name, email, password, clinic: clinic ?? createClinic(clinicName, false), role: clinic ? "member" : "owner" });
+    const p = createAccount({ name, email, password, clinic: clinic ?? createClinic(clinicName, false), role: clinic ? (invited?.role ?? "member") : "owner" });
+    if (invited) invited.used_at = nowIso();
     audit(p, "signup", "practitioner", p.id);
     return { session: newTokens(p), practitioner: practitionerAnswer(p) };
   });
@@ -784,7 +804,28 @@ export async function startMock(options = {}) {
       throw bad(err.message);
     }
   };
-  route("GET", "/clinic/invites", "owner", () => ({ invites: [] }));
+  const inviteShape = (i) => ({ id: i.id, email: i.email, role: i.role, created_at: i.created_at, expires_at: i.expires_at });
+  const openInvites = (c) => [...(state.invites ??= new Map()).values()].filter((i) => i.clinic_id === c.who.clinic_id && !i.used_at && Date.parse(i.expires_at) > Date.now());
+  route("GET", "/clinic/invites", "owner", (c) => ({ invites: openInvites(c).map(inviteShape) }));
+  route("POST", "/clinic/invites", "owner", (c) => {
+    const body = c.json();
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!email || !EMAIL_RE.test(email)) throw bad("Enter the email address of the person to invite.");
+    const role = body.role === undefined ? "member" : body.role;
+    if (!["owner", "member", "front_desk"].includes(role)) throw bad("The role must be owner, member or front_desk.");
+    if ([...state.practitioners.values()].some((p) => p.email === email)) throw new HttpError(409, "email_taken", "Someone with this email address already has an account.");
+    for (const i of openInvites(c)) if (i.email === email) state.invites.delete(i.id);
+    const invite = { id: randomUUID(), clinic_id: c.who.clinic_id, email, role, token: randomToken(24), created_at: nowIso(), expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(), used_at: null };
+    state.invites.set(invite.id, invite);
+    audit(c.who, "invite.create", "invite", invite.id);
+    return { invite: inviteShape(invite), token: invite.token };
+  });
+  route("DELETE", "/clinic/invites/:id", "owner", (c) => {
+    const invite = (state.invites ??= new Map()).get(c.params.id);
+    if (!invite || invite.clinic_id !== c.who.clinic_id) throw notFound("invite");
+    state.invites.delete(invite.id);
+    return { ok: true };
+  });
   route("GET", "/clinic/activity", "owner", () => ({ entries: [], next_before: null }));
   route("GET", "/appointments", "user", (c) => {
     const { from, to } = checked(() => visitRange(c.url.searchParams.get("from"), c.url.searchParams.get("to")));
@@ -870,6 +911,7 @@ export async function startMock(options = {}) {
     const withArchived = c.query.get("archived") === "1";
     const rows = [...state.patients.values()]
       .filter((p) => p.clinic_id === c.who.clinic_id || fault("tenancy"))
+      .filter((p) => sees(c.who, p) || fault("tenancy"))
       .filter((p) => withArchived || !p.archived_at)
       .filter((p) => !q || p.name.toLowerCase().includes(q))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
@@ -878,7 +920,7 @@ export async function startMock(options = {}) {
       patients: rows.map((p) => {
         const sessions = sessionsOf(p.id);
         const last = sessions.reduce((max, s) => (s.session_date > max ? s.session_date : max), "");
-        return { id: p.id, name: p.name, dob: p.dob, condition: p.condition, sessions_count: sessions.length, last_session_date: last || null, archived: Boolean(p.archived_at) };
+        return { id: p.id, name: p.name, dob: p.dob, condition: p.condition, practitioner_id: p.practitioner_id ?? null, sessions_count: sessions.length, last_session_date: last || null, archived: Boolean(p.archived_at) };
       }),
     };
   });
@@ -887,7 +929,7 @@ export async function startMock(options = {}) {
     const p = {
       id: randomUUID(), clinic_id: c.who.clinic_id, name: fields.name, dob: fields.dob ?? null, sex: fields.sex ?? null, phone: fields.phone ?? null,
       email: fields.email ?? null, condition: fields.condition ?? null, memory: normaliseMemory(null), share_token: null, archived_at: null,
-      created_by: c.who.id, created_at: nowIso(), updated_at: nowIso(),
+      created_by: c.who.id, practitioner_id: c.who.id, created_at: nowIso(), updated_at: nowIso(),
     };
     state.patients.set(p.id, p);
     audit(c.who, "patient.create", "patient", p.id);

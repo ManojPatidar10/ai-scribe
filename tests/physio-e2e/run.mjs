@@ -33,6 +33,9 @@ const { writeFile } = await import("node:fs/promises");
 await writeFile(SHOTS + ".gitignore", "*\n!.gitignore\n");
 await writeFakeMicrophone(AUDIO);
 
+// The owner's menu says Organisation; everyone else's says Clinic.
+const CLINIC_LINK = /^(Clinic|Organisation)$/;
+
 const browser = await chromium.launch({
   channel: process.env.E2E_CHANNEL || "chrome",
   headless: true,
@@ -218,32 +221,36 @@ async function runSize(size) {
     ok("adding a patient opens their record", /^[0-9a-f-]{36}$/.test(patientId), patientId);
     await screen("patient-new");
 
-    await page.getByRole("link", { name: "Clinic", exact: true }).click();
-    await page.locator(".cl-code").waitFor();
-    const joinCode = (await page.locator(".cl-code").innerText()).trim();
-    ok("the owner sees the join code on the Clinic screen", joinCode.length >= 6, joinCode);
+    await page.getByRole("link", { name: CLINIC_LINK }).click();
+    await page.getByRole("heading", { name: "Invite a person" }).waitFor();
+    ok("no shared join code is shown unless the owner turns it on", (await page.locator(".cl-code").count()) === 0);
+    await page.getByLabel("Email address").fill(email2);
+    await page.getByRole("button", { name: "Make invite link" }).click();
+    await page.locator(".og-link").waitFor();
+    const inviteLink = (await page.locator(".og-link").innerText()).trim();
+    ok("the owner gets an invite link for that address", inviteLink.includes("#/signup?invite="), inviteLink.slice(0, 70));
     await screen("clinic");
 
-    // The second practitioner joins with the code, in their own browser.
+    // The second practitioner joins with the invite link, in their own browser.
     const ctx2 = await newContext();
     const page2 = await ctx2.newPage();
     otherWatch = watchPage(page2, P + " second practitioner");
-    await page2.goto(`${base}/physio/#/signup`);
+    await page2.goto(inviteLink);
     await page2.getByRole("heading", { name: "Create your account" }).waitFor();
+    ok("the invite link fills in the email address", (await page2.getByLabel("Email").inputValue()) === email2);
+    ok("an invited person is not asked about a clinic", (await page2.getByLabel("Clinic name").count()) === 0);
     await page2.getByLabel("Your name").fill("Tom Nguyen");
-    await page2.getByLabel("Email").fill(email2);
     await page2.getByLabel("Password", { exact: true }).fill(password);
-    await page2.getByRole("radio", { name: /Join my clinic/ }).check();
-    await page2.getByLabel("Join code").fill(joinCode.toLowerCase());
     await page2.getByRole("button", { name: "Create account" }).click();
     await page2.locator("h1.cl-date-title").waitFor();
-    await page2.locator("a.row", { hasText: patientName }).first().waitFor();
-    ok("a second practitioner who joins with the code sees the clinic's patients", true);
-    await page2.getByRole("link", { name: "Clinic", exact: true }).click();
+    await page2.locator('section[aria-label="Patients"]').first().waitFor();
+    await page2.waitForLoadState("networkidle");
+    ok("a therapist who joins does not see another therapist's patients", (await page2.locator("a.row", { hasText: patientName }).count()) === 0);
+    await page2.getByRole("link", { name: CLINIC_LINK }).click();
     await page2.getByRole("heading", { name: "Harbourside Physio" }).waitFor();
     const team = await page2.locator('section[aria-label="Team"]').innerText();
     ok("the second practitioner is in the same clinic, with the owner", team.includes("Priya Raman") && team.includes("Tom Nguyen"));
-    ok("a member is not shown the join code", (await page2.locator(".cl-code").count()) === 0);
+    ok("a therapist is not shown the invite form", (await page2.getByRole("heading", { name: "Invite a person" }).count()) === 0);
     await ctx2.close();
   });
 
@@ -563,7 +570,7 @@ async function runSize(size) {
 
   // ------------------------------------------------------------------ 10. custom note format
   await step("10 custom format", async () => {
-    await page.getByRole("link", { name: "Clinic", exact: true }).click();
+    await page.getByRole("link", { name: CLINIC_LINK }).click();
     await heading("Note formats").waitFor();
     await button("New format").first().click();
     await page.getByLabel("Format name").fill("Knee review (Harbourside)");
@@ -591,7 +598,7 @@ async function runSize(size) {
     const heads = await page.locator(".se-sec-head").allInnerTexts();
     ok("the note is written in the custom format", heads.join("|") === "How the knee is going|Home programme", heads.join("|"));
 
-    await page.getByRole("link", { name: "Clinic", exact: true }).click();
+    await page.getByRole("link", { name: CLINIC_LINK }).click();
     await page.locator(".cl-format summary", { hasText: "Knee review (Harbourside)" }).click();
     await button("Delete format").first().click();
     await dialog().getByRole("button", { name: "Delete format" }).click();

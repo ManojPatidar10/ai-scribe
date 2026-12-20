@@ -310,6 +310,7 @@ export async function createAccount(input: NewAccount): Promise<{ userId: string
       email: input.email,
       name: input.name,
       role: createdClinicId ? "owner" : (input.role ?? "member"),
+      last_login_at: new Date().toISOString(), // signing up signs the person in
     });
     if (rowError) throw dbFail("practitioner insert", rowError);
   } catch (err) {

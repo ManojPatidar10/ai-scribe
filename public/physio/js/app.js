@@ -1,7 +1,7 @@
 // Router and app frame for the physio app. Screens are loaded when first opened.
 import { html, render, useEffect, useState } from "/vendor/preact-htm.js";
 import { api, auth } from "/physio/js/api.js";
-import { Busy, navigate, Notice, ToastHost, useRoute } from "/physio/js/ui.js";
+import { Busy, navigate, Notice, toast, ToastHost, useRoute } from "/physio/js/ui.js";
 
 const screen = (name) => () => import("/physio/js/screens/" + name + ".js");
 
@@ -11,8 +11,10 @@ const ROUTES = [
   { re: /^\/signup$/, load: screen("auth"), open: true, props: { mode: "signup" } },
   { re: /^\/$/, load: screen("home"), nav: "today" },
   { re: /^\/clinic$/, load: screen("clinic"), nav: "clinic" },
-  { re: /^\/patients\/([^/]+)\/plan$/, load: screen("plan"), keys: ["id"] },
-  { re: /^\/patients\/([^/]+)$/, load: screen("patient"), keys: ["id"] },
+  { re: /^\/schedule$/, load: screen("schedule"), nav: "schedule" },
+  { re: /^\/patients$/, load: screen("patients"), nav: "patients" },
+  { re: /^\/patients\/([^/]+)\/plan$/, load: screen("plan"), keys: ["id"], nav: "patients" },
+  { re: /^\/patients\/([^/]+)$/, load: screen("patient"), keys: ["id"], nav: "patients" },
   { re: /^\/sessions\/new$/, load: screen("session-new") },
   { re: /^\/sessions\/([^/]+)\/record$/, load: screen("record"), keys: ["id"] },
   { re: /^\/sessions\/([^/]+)$/, load: screen("session"), keys: ["id"] },
@@ -72,14 +74,60 @@ function Mark() {
   </svg>`;
 }
 
+const ICONS = {
+  today: "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
+  schedule: "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4",
+  patients: "M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.8M16 4.2a3.5 3.5 0 0 1 0 6.6",
+  clinic: "M4 21V5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v16M14 9h5a1 1 0 0 1 1 1v11M3 21h18M8 8h2M8 12h2M8 16h2",
+};
+
+/**
+ * Signs a person out after the clinic's set time without use. A recording in progress
+ * counts as use: the screen is open for the whole visit and nobody touches it.
+ */
+function useIdleSignOut(signedIn) {
+  const minutes = auth.practitioner?.clinic?.settings?.idle_minutes ?? 30;
+  useEffect(() => {
+    if (!signedIn || !minutes) return undefined;
+    let last = Date.now();
+    const touch = () => {
+      last = Date.now();
+    };
+    const events = ["pointerdown", "keydown", "visibilitychange"];
+    events.forEach((name) => window.addEventListener(name, touch, { passive: true }));
+    const timer = setInterval(() => {
+      if (/\/sessions\/[^/]+\/record/.test(location.hash)) touch();
+      else if (Date.now() - last > minutes * 60_000) {
+        api.logout();
+        navigate("/login");
+        toast("You were signed out after " + minutes + " minutes without use.");
+      }
+    }, 30_000);
+    return () => {
+      clearInterval(timer);
+      events.forEach((name) => window.removeEventListener(name, touch));
+    };
+  }, [signedIn, minutes]);
+}
+
 function Frame({ nav, children }) {
   const who = auth.practitioner;
-  return html`<header class="frame-bar no-print">
+  const desk = who?.role === "front_desk";
+  const items = [
+    { key: "today", href: "#/", label: "Today" },
+    { key: "schedule", href: "#/schedule", label: "Schedule" },
+    ...(desk ? [] : [{ key: "patients", href: "#/patients", label: "Patients" }]),
+    { key: "clinic", href: "#/clinic", label: who?.role === "owner" ? "Organisation" : "Clinic" },
+  ];
+  return html`<div class="shell"><header class="frame-bar no-print">
       <div class="frame-bar-in">
-        <a class="brand" href="#/"><${Mark} />AI Scribe Physio</a>
+        <a class="brand" href="#/"><${Mark} /><span class="brand-name">AI Scribe Physio</span></a>
         <nav class="frame-nav" aria-label="Main">
-          <a href="#/" aria-current=${nav === "today" ? "page" : null}>Today</a>
-          <a href="#/clinic" aria-current=${nav === "clinic" ? "page" : null}>Clinic</a>
+          ${items.map(
+            (item) => html`<a key=${item.key} href=${item.href} aria-current=${nav === item.key ? "page" : null}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d=${ICONS[item.key]} /></svg><span>${item.label}</span>
+            </a>`,
+          )}
           <span class="frame-who" title=${who?.email}>${who?.name}</span>
           <button
             type="button"
@@ -93,7 +141,7 @@ function Frame({ nav, children }) {
         </nav>
       </div>
     </header>
-    <main>${children}</main>`;
+    <main>${children}</main></div>`;
 }
 
 function App() {
@@ -103,6 +151,7 @@ function App() {
 
   const found = match(path);
   const signedIn = auth.signedIn();
+  useIdleSignOut(signedIn);
 
   useEffect(() => {
     if (!found) navigate("/", { replace: true });

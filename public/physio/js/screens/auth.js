@@ -69,10 +69,12 @@ function Password({ id, value, onInput, autocomplete }) {
   </div>`;
 }
 
-export default function Screen({ mode = "login" }) {
+export default function Screen({ mode = "login", query }) {
   const signup = mode === "signup";
+  // A personal invite link from a clinic owner: #/signup?invite=<token>&email=<address>
+  const invite = signup && typeof query?.invite === "string" ? query.invite : "";
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(invite && typeof query?.email === "string" ? query.email : "");
   const [password, setPassword] = useState("");
   const [path, setPath] = useState("new");
   const [clinicName, setClinicName] = useState("");
@@ -95,11 +97,11 @@ export default function Screen({ mode = "login" }) {
     else if (signup && password.length < MIN_PASSWORD) {
       found.password = "Use at least " + MIN_PASSWORD + " characters. This one has " + password.length + ".";
     }
-    if (signup && path === "new") {
+    if (signup && !invite && path === "new") {
       if (!clinicName.trim()) found.clinicName = "Enter the name of your clinic.";
       if (!inviteCode.trim()) found.inviteCode = "Enter the invite code you were given.";
     }
-    if (signup && path === "join" && !joinCode.trim()) found.joinCode = "Enter the join code from your clinic owner.";
+    if (signup && !invite && path === "join" && !joinCode.trim()) found.joinCode = "Enter the join code from your clinic owner.";
     return found;
   }
 
@@ -119,7 +121,9 @@ export default function Screen({ mode = "login" }) {
     try {
       if (signup) {
         const details = { name: name.trim(), email: email.trim(), password };
-        if (path === "new") {
+        if (invite) {
+          details.invite_token = invite;
+        } else if (path === "new") {
           details.clinic_name = clinicName.trim();
           details.invite_code = inviteCode.trim();
         } else {
@@ -175,7 +179,8 @@ export default function Screen({ mode = "login" }) {
         ${(id) => html`<${Password} id=${id} value=${password} onInput=${setPassword} autocomplete=${signup ? "new-password" : "current-password"} />`}
       <//>
 
-      ${signup
+      ${invite ? html`<${Notice}>You were invited to join a clinic. Use the email address the invite was sent to.<//>` : null}
+      ${signup && !invite
         ? html`<fieldset class="cl-fieldset">
               <legend>Your clinic</legend>
               <div class="stack tight">
@@ -214,7 +219,7 @@ export default function Screen({ mode = "login" }) {
                         onInput=${(e) => setInviteCode(e.target.value)}
                       />`}
                   <//>`
-              : html`<${Field} key="join" label="Join code" hint="Ask your clinic owner. It is on their Clinic screen." error=${errors.joinCode}>
+              : html`<${Field} key="join" label="Join code" hint="Only if your clinic uses one. Most clinics send an invite link instead." error=${errors.joinCode}>
                   ${(id) =>
                     html`<input
                       id=${id}

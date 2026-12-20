@@ -239,6 +239,22 @@ export const api = {
 
   daySummary: (date) => call("POST", "/day-summary", { body: { date } }),
 
+  // Organisation (owner): people, invites, settings, activity log
+  saveSettings: (settings) => call("PATCH", "/clinic", { body: { settings } }).then((d) => d.clinic),
+  updateMember: (memberId, changes) => call("PATCH", "/clinic/members/" + id(memberId), { body: changes }),
+  handOver: (memberId, to) => call("POST", "/clinic/members/" + id(memberId) + "/handover", { body: { to } }),
+  invites: () => call("GET", "/clinic/invites").then((d) => d.invites),
+  createInvite: (email, role) => call("POST", "/clinic/invites", { body: { email, role } }),
+  deleteInvite: (inviteId) => call("DELETE", "/clinic/invites/" + id(inviteId)),
+  activity: (before) => call("GET", "/clinic/activity", { query: { before } }),
+
+  // Schedule
+  today: (from, to) => call("GET", "/today", { query: { from, to } }),
+  visits: (from, to, practitioner) => call("GET", "/appointments", { query: { from, to, practitioner } }).then((d) => d.visits),
+  createVisit: (details) => call("POST", "/appointments", { body: details }).then((d) => d.visit),
+  updateVisit: (visitId, changes) => call("PATCH", "/appointments/" + id(visitId), { body: changes }).then((d) => d.visit),
+  deleteVisit: (visitId) => call("DELETE", "/appointments/" + id(visitId)),
+
   // The patient's own page. No sign-in: the token in the link is the key.
   portal: {
     get: (token) => send("GET", "/portal/" + id(token), { open: true }),
