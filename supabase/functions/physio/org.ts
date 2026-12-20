@@ -30,11 +30,13 @@ export interface ClinicSettings {
   idle_minutes: number;
   /** Whether the shared clinic code can be used to sign up. Off means invites only. */
   join_code_on: boolean;
+  /** Days a signed note's transcript is kept before it is deleted. 0 keeps it for as long as the note. */
+  transcript_days: number;
 }
 
-export const DEFAULT_SETTINGS: ClinicSettings = { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false };
+export const DEFAULT_SETTINGS: ClinicSettings = { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0 };
 
-const LIMITS = { link_days: [1, 365], idle_minutes: [0, 720] } as const;
+const LIMITS = { link_days: [1, 365], idle_minutes: [0, 720], transcript_days: [0, 3650] } as const;
 
 function wholeBetween(v: unknown, min: number, max: number): number | null {
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
@@ -48,6 +50,7 @@ export function normaliseSettings(raw: unknown): ClinicSettings {
     link_days: wholeBetween(s.link_days, ...LIMITS.link_days) ?? DEFAULT_SETTINGS.link_days,
     idle_minutes: wholeBetween(s.idle_minutes, ...LIMITS.idle_minutes) ?? DEFAULT_SETTINGS.idle_minutes,
     join_code_on: typeof s.join_code_on === "boolean" ? s.join_code_on : DEFAULT_SETTINGS.join_code_on,
+    transcript_days: wholeBetween(s.transcript_days, ...LIMITS.transcript_days) ?? DEFAULT_SETTINGS.transcript_days,
   };
 }
 
@@ -61,7 +64,7 @@ export function settingsChange(raw: unknown): Partial<ClinicSettings> {
     if (typeof s[key] !== "boolean") throw bad(`Send ${key} as true or false.`);
     out[key] = s[key] as boolean;
   }
-  for (const key of ["link_days", "idle_minutes"] as const) {
+  for (const key of ["link_days", "idle_minutes", "transcript_days"] as const) {
     if (s[key] === undefined) continue;
     const [min, max] = LIMITS[key];
     const n = wholeBetween(s[key], min, max);

@@ -329,7 +329,10 @@ export async function startTwoStep(req: Request, p: Practitioner): Promise<{ fac
     console.error(`two-step enrol failed: status ${made.status}`);
     throw new HttpError(502, "upstream_error", "Two-step sign-in could not be started. Try again in a moment.");
   }
-  return { factor_id: made.data.id, secret: made.data.totp.secret, uri: String(made.data.totp.uri ?? ""), qr: String(made.data.totp.qr_code ?? "") };
+  // The service answers the QR code as SVG markup. An <img> needs it as an encoded data address.
+  const svg = String(made.data.totp.qr_code ?? "");
+  const qr = !svg ? "" : svg.startsWith("data:") ? svg : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  return { factor_id: made.data.id, secret: made.data.totp.secret, uri: String(made.data.totp.uri ?? ""), qr };
 }
 
 /** POST /me/two-step/confirm  { factor_id, code }  Turns two-step sign-in on. Answers the stronger session to use from now on. */
@@ -606,6 +609,12 @@ export async function login(body: Row): Promise<{ session: SessionTokens; practi
   if (practitioner.suspended) throw accessOff();
   const { error: seenError } = await db().from("physio_practitioners").update({ last_login_at: new Date().toISOString() }).eq("id", practitioner.id);
   if (seenError) console.error(`login: could not record the sign-in time: ${seenError.code ?? "?"}`);
+  // The clinic's rule on old transcripts is carried out whenever someone signs in. It never holds a sign-in up.
+  const keep = practitioner.clinic.settings.transcript_days;
+  if (keep > 0) {
+    const { error: purgeError } = await db().rpc("physio_purge_transcripts", { p_clinic: practitioner.clinic_id, p_days: keep });
+    if (purgeError) console.error(`login: transcript purge failed: ${purgeError.code ?? "?"}`);
+  }
   await audit({ clinic_id: practitioner.clinic_id, practitioner_id: practitioner.id, action: "login", entity: "practitioner", entity_id: practitioner.id });
   // With two-step sign-in on, this session opens nothing until the code is given at /auth/mfa/verify.
   if (signedIn.twoStep) return { session: signedIn.session, practitioner: practitionerAnswer(practitioner), mfa_required: true };

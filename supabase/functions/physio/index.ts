@@ -99,7 +99,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.3.0";
+const VERSION = "physio-1.4.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -407,6 +407,7 @@ async function sessionAnswer(clinicId: string, s: Row): Promise<Row> {
     llm_model: s.llm_model ?? "",
     stt_provider: s.stt_provider ?? "",
     signed_at: s.signed_at ?? null,
+    transcript_deleted_at: s.transcript_deleted_at ?? null,
   };
 }
 

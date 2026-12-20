@@ -983,7 +983,7 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
 
   // Settings: safe defaults, owner-only changes.
   const clinic = expectOk(await A.client.get("/clinic"), "GET /clinic works");
-  assert.deepEqual(clinic.clinic.settings, { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false }, "A new clinic starts with the safe settings");
+  assert.deepEqual(clinic.clinic.settings, { own_patients_only: true, link_days: 30, idle_minutes: 30, join_code_on: false, transcript_days: 0 }, "A new clinic starts with the safe settings");
   const self = clinic.members.find((m) => m.id === A.practitioner.id);
   assert.equal(self.suspended, false, "members[].suspended says whether access is off");
   assert.equal(typeof self.patients, "number", "The owner sees how many patients each person has");

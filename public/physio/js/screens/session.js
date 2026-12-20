@@ -209,7 +209,11 @@ function Transcript({ session }) {
               </li>`,
             )}
           </ol>`
-        : html`<p class="muted">Nothing was transcribed.</p>`}
+        : html`<p class="muted">
+            ${session.transcript_deleted_at
+              ? "The transcript was deleted on " + fmtDate(session.transcript_deleted_at) + ", as your clinic's settings say. The signed note is kept."
+              : "Nothing was transcribed."}
+          </p>`}
     </div>
   </details>`;
 }

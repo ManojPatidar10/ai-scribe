@@ -748,8 +748,14 @@ function Safety({ settings, onSaved }) {
         ${[[7, "7 days"], [14, "14 days"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
       </select>
     </label>
+    <label class="og-set">
+      <span>Keep the transcript of a signed note for</span>
+      <select class="select" value=${String(s.transcript_days ?? 0)} disabled=${busy} onChange=${(e) => save({ transcript_days: Number(e.target.value) })}>
+        ${[[0, "As long as the note"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, words]) => html`<option key=${v} value=${String(v)}>${words}</option>`)}
+      </select>
+    </label>
     ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
-    <p class="small muted">Recorded audio is never stored. Only the transcript and the note are kept.</p>
+    <p class="small muted">Recorded audio is never stored. Only the transcript and the note are kept. Signed notes are never deleted by these settings.</p>
   </section>`;
 }
 

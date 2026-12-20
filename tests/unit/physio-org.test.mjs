@@ -74,7 +74,8 @@ test("settings: missing or damaged values take the safe defaults", () => {
   assert.deepEqual(normaliseSettings({ own_patients_only: "no", link_days: 0, idle_minutes: -5, join_code_on: 1 }), DEFAULT_SETTINGS);
   assert.equal(DEFAULT_SETTINGS.own_patients_only, true);
   assert.equal(DEFAULT_SETTINGS.join_code_on, false);
-  assert.deepEqual(normaliseSettings({ own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true }), { own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true });
+  assert.deepEqual(normaliseSettings({ own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90 }), { own_patients_only: false, link_days: 14, idle_minutes: 0, join_code_on: true, transcript_days: 90 });
+  assert.equal(DEFAULT_SETTINGS.transcript_days, 0, "transcripts are kept unless the clinic says otherwise");
 });
 
 test("settings: a change names only what it changes, and is checked", () => {
@@ -83,6 +84,8 @@ test("settings: a change names only what it changes, and is checked", () => {
   refuses(() => settingsChange({ link_days: 0 }), "link_days");
   refuses(() => settingsChange({ link_days: 1.5 }));
   refuses(() => settingsChange({ idle_minutes: 721 }));
+  assert.deepEqual(settingsChange({ transcript_days: 30 }), { transcript_days: 30 });
+  refuses(() => settingsChange({ transcript_days: -1 }));
   refuses(() => settingsChange({ join_code_on: "yes" }));
   refuses(() => settingsChange([]));
 });
