@@ -2558,6 +2558,12 @@ async function adminTestAccount() {
   return { email, password, clinic_id: made.clinicId };
 }
 
+/** What a test clinic wrote for the people who run the service: its feedback, and the record of its closing. */
+async function removeTestTraces(clinicId: string, closureId: string | null = null): Promise<void> {
+  await db().from("physio_feedback").delete().eq("clinic_id", clinicId);
+  if (closureId) await db().from("physio_closures").delete().eq("id", closureId);
+}
+
 /** Removes one test clinic: stored videos, auth users, then the clinic row (everything else cascades). */
 async function deleteTestClinic(clinicId: string): Promise<boolean> {
   const [members, videos] = await Promise.all([
@@ -2593,6 +2599,7 @@ async function deleteTestClinic(clinicId: string): Promise<boolean> {
     return false;
   }
   await db().from("physio_audit").delete().eq("clinic_id", clinicId);
+  await removeTestTraces(clinicId);
   return true;
 }
 
@@ -2906,6 +2913,8 @@ async function closeClinic(req: Request, p: Practitioner) {
     console.error(`close clinic: ${left} sign-in account(s) could not be deleted`);
     await db().from("physio_closures").update({ users_left: left }).eq("id", closure.id);
   }
+  // A test clinic leaves nothing behind for the people who run the service to read.
+  if (p.clinic.is_test) await removeTestTraces(clinicId, left ? null : closure.id);
   return { ok: true, closed: true };
 }
 
