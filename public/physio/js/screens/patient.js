@@ -1205,6 +1205,7 @@ export default function Screen({ params, query = {} }) {
         <h1 class="cl-name">${patient.name}</h1>
         ${patient.condition ? html`<p class="cl-condition">${patient.condition}</p>` : null}
         ${about ? html`<p class="small muted">${about}</p>` : null}
+        ${patient.sample ? html`<p><span class="og-chip">Practice patient: invented details</span></p>` : null}
         ${toSign
           ? html`<p><span class="og-chip to_sign">${toSign === 1 ? "1 note to sign" : toSign + " notes to sign"}</span></p>`
           : null}

@@ -939,6 +939,85 @@ function TwoStep({ me, onChanged }) {
 }
 
 /** Lets a person sign in with Google. It must be the Google account of their own address: that is what proves it is theirs. */
+/** For the owner: take a copy of everything, and close the clinic for good. */
+function ClinicData({ clinic }) {
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [failure, setFailure] = useState("");
+  const [closing, setClosing] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [closeProblem, setCloseProblem] = useState("");
+
+  async function download() {
+    if (busy) return;
+    setBusy(true);
+    setFailure("");
+    setProgress("Collecting the records");
+    try {
+      const all = await api.exportClinic((done, total) => setProgress("Collected " + done + " of " + plural(total, "patient")));
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(all, null, 2)], { type: "application/json" }));
+      link.download = (clinic.name || "clinic").replace(/[^A-Za-z0-9 _-]+/g, "").trim().replace(/\s+/g, "-") + "-all-records.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      toast("All records downloaded");
+    } catch (err) {
+      setFailure(errorMessage(err));
+    } finally {
+      setBusy(false);
+      setProgress("");
+    }
+  }
+
+  async function close() {
+    if (closeBusy) return;
+    setCloseBusy(true);
+    setCloseProblem("");
+    try {
+      await api.closeClinic(typed);
+      auth.clear("The clinic was closed and everything in it was deleted.");
+      navigate("/login");
+    } catch (err) {
+      setCloseProblem(errorMessage(err));
+      setCloseBusy(false);
+    }
+  }
+
+  const matches = typed.replace(/\s+/g, " ").trim().toLowerCase() === (clinic.name || "").replace(/\s+/g, " ").trim().toLowerCase();
+  return html`<section class="sheet stack" aria-label="Your clinic's data">
+    <div class="sheet-head cl-head-flat"><h2>Your clinic's data</h2></div>
+    <p class="muted">
+      The records belong to your clinic. You can take a copy at any time. Read
+      <a href="/physio/data" target="_blank" rel="noopener"> where your data goes</a>, the
+      <a href="/physio/privacy" target="_blank" rel="noopener"> privacy policy</a> and the
+      <a href="/physio/terms" target="_blank" rel="noopener"> terms</a>.
+    </p>
+    ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
+    <div class="og-actions">
+      <button type="button" class="btn quiet" disabled=${busy} onClick=${download}>${busy ? progress || "Collecting" : "Download everything"}</button>
+      <button type="button" class="btn danger" disabled=${busy} onClick=${() => { setTyped(""); setCloseProblem(""); setClosing(true); }}>Close the clinic</button>
+    </div>
+    <p class="muted small">The download is one file with every patient's notes, transcripts, plans and letters. Files and videos are listed in it by name; download those from each patient's record.</p>
+    <${Dialog}
+      open=${closing}
+      title="Close the clinic and delete everything"
+      onClose=${closeBusy ? null : () => setClosing(false)}
+      actions=${html`<button type="button" class="btn quiet" disabled=${closeBusy} onClick=${() => setClosing(false)}>Keep the clinic</button>
+        <button type="button" class="btn danger" disabled=${closeBusy || !matches} onClick=${close}>${closeBusy ? "Deleting" : "Delete everything"}</button>`}
+    >
+      <${Notice} kind="bad"><strong>This cannot be undone.</strong> Every patient, note, plan, letter, file and video is deleted, and everyone in the clinic loses their sign-in.<//>
+      <p>Download everything first. Your clinic must still keep its patient records for as long as the law requires, so store the download somewhere safe.</p>
+      <${Field} label=${'Type the clinic\'s name to confirm: ' + (clinic.name || "")}>
+        ${(id) => html`<input id=${id} class="input" autocomplete="off" value=${typed} onInput=${(e) => setTyped(e.target.value)} />`}
+      <//>
+      ${closeProblem ? html`<${Notice} kind="bad">${closeProblem}<//>` : null}
+    <//>
+  </section>`;
+}
+
 function GoogleSignIn({ me, onChanged }) {
   const [found, setFound] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -1110,6 +1189,7 @@ export default function Screen() {
         <${TwoStep} me=${auth.practitioner} onChanged=${() => reload()} />
         <${GoogleSignIn} me=${auth.practitioner} onChanged=${() => reload()} />
         <${ChangePassword} />
+        ${owner ? html`<${ClinicData} clinic=${clinic} />` : null}
       </div>
     </div>
 

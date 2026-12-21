@@ -20,7 +20,7 @@ import type {
   Note, NoteInput, PatientMemory, Plan, PlanInput,
 } from "./prompts.ts";
 import {
-  ASSIST_SYSTEM_PROMPT, buildAssistUserPrompt, buildDaySummaryUserPrompt, buildDocumentUserPrompt, buildExerciseUserPrompt,
+  ASSIST_SYSTEM_PROMPT, buildAssistUserParts, buildDaySummaryUserPrompt, buildDocumentUserPrompt, buildExerciseUserPrompt,
   buildMemoryUserPrompt, buildNoteUserPrompt, buildPlanUserPrompt, clipTranscript, countWords, DAY_SUMMARY_SYSTEM_PROMPT,
   diagnosisWarnings, DOCUMENT_LABELS, DOCUMENT_SYSTEM_PROMPT, EMPTY_NOTE_NUDGE, emptyNote, emptyPlan, EXERCISE_NOT_RECOGNISED,
   EXERCISE_SYSTEM_PROMPT, finishDaySummary, groundingWarnings, hasUncertainMarker, isDocumentType, isEmptyNote, JSON_NUDGE,
@@ -44,10 +44,31 @@ export interface AiContext {
   sarvamKey: string;
   /** When present, Claude writes and Sarvam is the fallback. */
   anthropicKey?: string | null;
-  /** Default "claude-sonnet-5-5". */
+  /** One model for every task. Overrides the per-task defaults (TASK_MODELS), not `anthropicModels`. */
   anthropicModel?: string;
+  /** A model for one task. Wins over `anthropicModel`. */
+  anthropicModels?: Partial<Record<AiTask, string>>;
+  /**
+   * When Claude fails, may Sarvam be asked instead? Default false: patient text is not
+   * sent to a second company unless the operator has chosen that.
+   */
+  fallback?: boolean;
+  /** Called after each paid call with token counts only (never text). */
+  onUsage?: (usage: AiUsage) => void | Promise<void>;
   /** Return canned output and make no network call. */
   fake?: boolean;
+}
+
+export type AiTask = "note" | "plan" | "document" | "assist" | "exercise" | "day" | "memory";
+
+export interface AiUsage {
+  task: AiTask;
+  provider: "anthropic" | "sarvam";
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
 }
 
 export interface Generated<T> {
@@ -62,7 +83,26 @@ export interface NoteDraft {
   visit_summary: string;
 }
 
-export const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5";
+export const LARGE_MODEL = "claude-sonnet-5-5";
+export const SMALL_MODEL = "claude-haiku-5-5";
+export const DEFAULT_ANTHROPIC_MODEL = LARGE_MODEL;
+/**
+ * What a clinician signs or sends, or a patient follows, is written by the larger model.
+ * Short helper tasks (live prompts, exercise wording, day summary, memory) use the smaller one.
+ */
+export const TASK_MODELS: Record<AiTask, string> = {
+  note: LARGE_MODEL,
+  plan: LARGE_MODEL,
+  document: LARGE_MODEL,
+  assist: SMALL_MODEL,
+  exercise: SMALL_MODEL,
+  day: SMALL_MODEL,
+  memory: SMALL_MODEL,
+};
+
+export function modelFor(ctx: AiContext, task: AiTask): string {
+  return ctx.anthropicModels?.[task] || ctx.anthropicModel || TASK_MODELS[task];
+}
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const TIMEOUT_MS = 120_000;
 
@@ -104,18 +144,57 @@ function asJsonObject(content: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-async function anthropicJson(ctx: AiContext, system: string, user: string, maxTokens: number): Promise<ModelReply> {
-  const model = ctx.anthropicModel || DEFAULT_ANTHROPIC_MODEL;
-  const res = await fetch(ANTHROPIC_URL, {
+/**
+ * The user turn. A list is sent as separate text blocks so that Claude can reuse its
+ * reading of the earlier blocks on the next call (prompt caching): every block but the
+ * last must be text that will be sent again unchanged.
+ */
+export type UserPrompt = string | string[];
+
+function plain(user: UserPrompt): string {
+  return typeof user === "string" ? user : user.join("");
+}
+
+const CACHE = { type: "ephemeral" };
+
+/** The request body. With `cache`, the system prompt and the repeated part of the user turn are marked for reuse. */
+export function anthropicBody(model: string, system: string, user: UserPrompt, maxTokens: number, cache: boolean): Record<string, unknown> {
+  if (!cache) return { model, max_tokens: maxTokens, system, messages: [{ role: "user", content: plain(user) }] };
+  const parts = (typeof user === "string" ? [user] : user).filter((t) => t.length > 0);
+  const content = parts.map((text, i) => (parts.length > 1 && i === parts.length - 2 ? { type: "text", text, cache_control: CACHE } : { type: "text", text }));
+  return { model, max_tokens: maxTokens, system: [{ type: "text", text: system, cache_control: CACHE }], messages: [{ role: "user", content }] };
+}
+
+function count(n: unknown): number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+async function anthropicOnce(ctx: AiContext, body: Record<string, unknown>): Promise<Response> {
+  return await fetch(ANTHROPIC_URL, {
     method: "POST",
     headers: {
       "x-api-key": String(ctx.anthropicKey),
       "anthropic-version": "2023-06-01",
       "content-type": "application/json",
     },
-    body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }] }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+}
+
+async function anthropicJson(ctx: AiContext, system: string, user: UserPrompt, maxTokens: number, task: AiTask): Promise<ModelReply> {
+  const model = modelFor(ctx, task);
+  let res = await anthropicOnce(ctx, anthropicBody(model, system, user, maxTokens, true));
+  if (res.status === 400) {
+    // The request itself was refused. Ask once more in the plainest form, in case the reuse marks were the reason.
+    try {
+      await res.body?.cancel();
+    } catch (_) {
+      // nothing to release
+    }
+    console.error("physio ai: anthropic refused the request (status 400); asking again without reuse marks");
+    res = await anthropicOnce(ctx, anthropicBody(model, system, user, maxTokens, false));
+  }
   if (!res.ok) {
     try {
       await res.body?.cancel();
@@ -129,12 +208,33 @@ async function anthropicJson(ctx: AiContext, system: string, user: string, maxTo
   const content = blocks
     .map((b) => (b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : ""))
     .join("");
+  const used = typeof body?.model === "string" && body.model ? body.model : model;
+  // Paid for whether or not the reply can be used, so it is counted before the reply is read.
+  await reportUsage(ctx, {
+    task,
+    provider: "anthropic",
+    model: used,
+    input_tokens: count(body?.usage?.input_tokens),
+    output_tokens: count(body?.usage?.output_tokens),
+    cache_read_tokens: count(body?.usage?.cache_read_input_tokens),
+    cache_write_tokens: count(body?.usage?.cache_creation_input_tokens),
+  });
   if (!content.trim()) throw new ModelFailure("empty reply");
-  return { data: asJsonObject(content), provider: "anthropic", model: typeof body?.model === "string" && body.model ? body.model : model };
+  return { data: asJsonObject(content), provider: "anthropic", model: used };
 }
 
-async function sarvamJson(ctx: AiContext, system: string, user: string, maxTokens: number): Promise<ModelReply> {
+async function reportUsage(ctx: AiContext, usage: AiUsage): Promise<void> {
+  if (!ctx.onUsage) return;
+  try {
+    await ctx.onUsage(usage);
+  } catch (_) {
+    console.error("physio ai: usage could not be recorded");
+  }
+}
+
+async function sarvamJson(ctx: AiContext, system: string, user: string, maxTokens: number, task: AiTask): Promise<ModelReply> {
   const r = await sarvamChat(ctx.sarvamKey, system, user, { maxTokens, json: true });
+  await reportUsage(ctx, { task, provider: "sarvam", model: r.model, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 });
   return { data: asJsonObject(r.content), provider: "sarvam", model: r.model };
 }
 
@@ -161,21 +261,26 @@ function userError(err: unknown): HttpError {
 
 /**
  * Ask a model for one JSON object.
- *   - With an Anthropic key: Claude; on any failure (HTTP error, timeout, empty or
- *     unreadable reply) one call to Sarvam.
+ *   - With an Anthropic key: Claude, with the model chosen for the task. If Claude
+ *     fails (HTTP error, timeout, empty or unreadable reply) the call fails, unless
+ *     `ctx.fallback` is on and a Sarvam key is stored: then one call to Sarvam.
  *   - Without: Sarvam; if the reply cannot be used, one more call with a "valid JSON
  *     only" nudge. No second call when Sarvam is out of credit or refuses the key.
  * Throws HttpError(402, "credits_exhausted") or HttpError(502, "upstream_error").
  */
-export async function callModel(ctx: AiContext, system: string, user: string, maxTokens: number): Promise<ModelReply> {
+export async function callModel(ctx: AiContext, system: string, user: UserPrompt, maxTokens: number, task: AiTask = "note"): Promise<ModelReply> {
   if (ctx.anthropicKey) {
     try {
-      return await anthropicJson(ctx, system, user, maxTokens);
+      return await anthropicJson(ctx, system, user, maxTokens, task);
     } catch (err) {
+      if (!ctx.fallback || !ctx.sarvamKey) {
+        console.error(`physio ai: anthropic failed (${reason(err)})`);
+        throw userError(err);
+      }
       console.error(`physio ai: anthropic failed (${reason(err)}); falling back to sarvam`);
     }
     try {
-      return await sarvamJson(ctx, system, user, maxTokens);
+      return await sarvamJson(ctx, system, plain(user), maxTokens, task);
     } catch (err) {
       console.error(`physio ai: sarvam fallback failed (${reason(err)})`);
       throw userError(err);
@@ -185,7 +290,7 @@ export async function callModel(ctx: AiContext, system: string, user: string, ma
   let nudge = "";
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      return await sarvamJson(ctx, system, user + nudge, maxTokens);
+      return await sarvamJson(ctx, system, plain(user) + nudge, maxTokens, task);
     } catch (err) {
       last = err;
       console.error(`physio ai: sarvam attempt ${attempt} failed (${reason(err)})`);
@@ -251,11 +356,11 @@ export async function generateNote(ctx: AiContext, input: NoteInput): Promise<Ge
     });
   }
   const prompt = buildNoteUserPrompt({ ...input, transcript, mode: input.mode === "dictation" ? "dictation" : "live" });
-  let reply = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt, 4000);
+  let reply = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt, 4000, "note");
   let draft = readNote(reply.data, input);
   if (isEmptyNote(draft.note) && words > EMPTY_NOTE_RETRY_WORDS) {
     try {
-      const second = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt + EMPTY_NOTE_NUDGE, 4000);
+      const second = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt + EMPTY_NOTE_NUDGE, 4000, "note");
       reply = second;
       draft = readNote(second.data, input);
     } catch (err) {
@@ -336,7 +441,7 @@ export async function generatePlan(ctx: AiContext, input: PlanInput): Promise<Ge
     plan.needs_review = ["There are no session notes for this patient yet, so there is nothing to build a plan from. Write a note first, or fill in the plan by hand."];
     return withoutCall(ctx, plan);
   }
-  const reply = await callModel(ctx, PLAN_SYSTEM_PROMPT, buildPlanUserPrompt({ ...input, sessions, current_plan: current }), 6000);
+  const reply = await callModel(ctx, PLAN_SYSTEM_PROMPT, buildPlanUserPrompt({ ...input, sessions, current_plan: current }), 6000, "plan");
   const tidied = tidyModelPlan(reconcilePlanWithPrevious(normalisePlan(reply.data, current), current));
   const plan = tidied.plan;
   const checks: string[] = [];
@@ -359,7 +464,7 @@ export async function describeExercise(ctx: AiContext, input: ExerciseInput): Pr
   const name = typeof input?.name === "string" ? input.name.replace(/\s+/g, " ").trim().slice(0, 120) : "";
   if (!name) throw new HttpError(400, "bad_request", "Type the name of the exercise first.");
   if (ctx.fake) return canned(fakeExercise({ ...input, name }));
-  const reply = await callModel(ctx, EXERCISE_SYSTEM_PROMPT, buildExerciseUserPrompt({ ...input, name }), 900);
+  const reply = await callModel(ctx, EXERCISE_SYSTEM_PROMPT, buildExerciseUserPrompt({ ...input, name }), 900, "exercise");
   const ex = normaliseExercise(reply.data);
   // The id is ours (unique enough to join any plan), the video is never the model's to set,
   // and the model may tidy the spelling of the name but not swap it for another exercise.
@@ -384,7 +489,7 @@ export async function describeExercise(ctx: AiContext, input: ExerciseInput): Pr
 export async function generateDocument(ctx: AiContext, input: DocumentInput): Promise<Generated<DocumentDraft>> {
   if (!isDocumentType(input?.type)) throw new HttpError(400, "bad_request", "Choose which kind of document to write.");
   if (ctx.fake) return canned(fakeDocument(input));
-  const reply = await callModel(ctx, DOCUMENT_SYSTEM_PROMPT, buildDocumentUserPrompt(input), 3000);
+  const reply = await callModel(ctx, DOCUMENT_SYSTEM_PROMPT, buildDocumentUserPrompt(input), 3000, "document");
   const doc = normaliseDocument(reply.data);
   // Plain text only: take out Markdown emphasis and heading marks a model may add.
   doc.body = doc.body.replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/^#{1,6}\s+/gm, "").trim();
@@ -398,7 +503,7 @@ export async function assist(ctx: AiContext, input: AssistInput): Promise<Genera
   const transcript = typeof input.transcript === "string" ? input.transcript : "";
   // A few words of greeting are not worth a paid call, and a model handed almost nothing tends to pad.
   if (countWords(transcript) < ASSIST_MIN_WORDS) return withoutCall(ctx, { questions: [], gaps: [], goals: [] });
-  const reply = await callModel(ctx, ASSIST_SYSTEM_PROMPT, buildAssistUserPrompt({ ...input, transcript }), 700);
+  const reply = await callModel(ctx, ASSIST_SYSTEM_PROMPT, buildAssistUserParts({ ...input, transcript }), 700, "assist");
   return wrote(reply, normaliseAssist(reply.data));
 }
 
@@ -409,7 +514,7 @@ export async function summariseDay(ctx: AiContext, input: DayInput): Promise<Gen
   if (!sessions.some((s) => s && !isEmptyNote(s.note))) {
     return withoutCall(ctx, finishDaySummary({ headline: "", sessions: [], outstanding: [] }, day));
   }
-  const reply = await callModel(ctx, DAY_SUMMARY_SYSTEM_PROMPT, buildDaySummaryUserPrompt(day), 2000);
+  const reply = await callModel(ctx, DAY_SUMMARY_SYSTEM_PROMPT, buildDaySummaryUserPrompt(day), 2000, "day");
   return wrote(reply, finishDaySummary(normaliseDaySummary(reply.data), day));
 }
 
@@ -417,7 +522,7 @@ export async function updateMemory(ctx: AiContext, input: MemoryInput): Promise<
   if (ctx.fake) return canned(fakeMemory(input));
   const previous = normaliseMemory(input.memory ?? null);
   if (isEmptyNote(input.note)) return withoutCall(ctx, previous);
-  const reply = await callModel(ctx, MEMORY_SYSTEM_PROMPT, buildMemoryUserPrompt({ ...input, memory: previous }), 1500);
+  const reply = await callModel(ctx, MEMORY_SYSTEM_PROMPT, buildMemoryUserPrompt({ ...input, memory: previous }), 1500, "memory");
   const data = reply.data;
   const tidy = (v: unknown): unknown => (Array.isArray(v) ? v.map((x) => (typeof x === "string" ? stripListMarker(x) : x)) : v);
   // The model contributes one progress line; its date is the session's, not the model's.

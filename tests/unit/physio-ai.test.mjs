@@ -4,7 +4,7 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
-  assist, callModel, DEFAULT_ANTHROPIC_MODEL, describeExercise, fakeTranscript, generateDocument, generateNote, generatePlan,
+  anthropicBody, assist, callModel, DEFAULT_ANTHROPIC_MODEL, describeExercise, modelFor, SMALL_MODEL, TASK_MODELS, fakeTranscript, generateDocument, generateNote, generatePlan,
   summariseDay, updateMemory,
 } from "../../supabase/functions/physio/ai.ts";
 import { FAKE_TRANSCRIPT_LINES } from "../../supabase/functions/physio/fake.ts";
@@ -112,7 +112,9 @@ test("callModel: with an Anthropic key, Claude is called with the right headers 
   assert.equal(calls[0].headers["anthropic-version"], "2023-06-01");
   assert.equal(calls[0].body.model, DEFAULT_ANTHROPIC_MODEL);
   assert.equal(DEFAULT_ANTHROPIC_MODEL, "claude-sonnet-5-5");
-  assert.equal(calls[0].body.system, "SYS");
+  // The system prompt is marked for reuse; a one-part user turn carries no mark.
+  assert.deepEqual(calls[0].body.system, [{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]);
+  assert.deepEqual(calls[0].body.messages, [{ role: "user", content: [{ type: "text", text: "USER" }] }]);
   assert.equal(calls[0].body.max_tokens, 500);
   stub(claude({ ok: 2 }));
   calls = [];
@@ -120,17 +122,90 @@ test("callModel: with an Anthropic key, Claude is called with the right headers 
   assert.equal(calls[0].body.model, "claude-other");
 });
 
-test("callModel: Claude failure of any kind falls back to Sarvam once", async () => {
+test("callModel: when Claude fails nothing is sent to a second company unless fallback is on", async () => {
+  for (const first of [status(500), status(401), timeout, claude("not json at all"), () => ({ body: { content: [] } })]) {
+    calls = [];
+    stub(first);
+    await assert.rejects(callModel({ sarvamKey: "s", anthropicKey: "k" }, "S", "U", 100), (e) => e instanceof HttpError && e.code === "upstream_error" && !/nope/.test(e.message));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /api\.anthropic\.com/);
+  }
+  // Fallback on but no Sarvam key stored: still nothing to fall back to.
+  calls = [];
+  stub(status(500));
+  await assert.rejects(callModel({ sarvamKey: "", anthropicKey: "k", fallback: true }, "S", "U", 100), (e) => e.code === "upstream_error");
+  assert.equal(calls.length, 1);
+});
+
+test("callModel: with fallback on, a Claude failure of any kind goes to Sarvam once", async () => {
   for (const first of [status(500), status(401), timeout, claude("not json at all"), () => ({ body: { content: [] } })]) {
     calls = [];
     stub(first, sarvam({ via: "sarvam" }));
-    const r = await callModel({ sarvamKey: "s", anthropicKey: "k" }, "S", "U", 100);
+    const r = await callModel({ sarvamKey: "s", anthropicKey: "k", fallback: true }, "S", ["U", "V"], 100);
     assert.equal(r.provider, "sarvam");
     assert.deepEqual(r.data, { via: "sarvam" });
     assert.equal(calls.length, 2);
     assert.match(calls[1].url, /api\.sarvam\.ai/);
     assert.equal(calls[1].body.response_format.type, "json_object");
+    assert.match(calls[1].body.messages[1].content, /^UV/, "the parts are joined for a service that takes one text");
   }
+});
+
+test("callModel: each task uses its own model, and one setting can change one task or all", async () => {
+  assert.deepEqual(TASK_MODELS, {
+    note: "claude-sonnet-5-5", plan: "claude-sonnet-5-5", document: "claude-sonnet-5-5",
+    assist: "claude-haiku-5-5", exercise: "claude-haiku-5-5", day: "claude-haiku-5-5", memory: "claude-haiku-5-5",
+  });
+  assert.equal(SMALL_MODEL, "claude-haiku-5-5");
+  const ctx = { sarvamKey: "", anthropicKey: "k" };
+  stub(claude({}), claude({}), claude({}), claude({}));
+  await callModel(ctx, "S", "U", 10, "assist");
+  await callModel(ctx, "S", "U", 10, "plan");
+  await callModel({ ...ctx, anthropicModel: "one-for-all" }, "S", "U", 10, "assist");
+  await callModel({ ...ctx, anthropicModel: "one-for-all", anthropicModels: { assist: "just-assist" } }, "S", "U", 10, "assist");
+  assert.deepEqual(calls.map((c) => c.body.model), ["claude-haiku-5-5", "claude-sonnet-5-5", "one-for-all", "just-assist"]);
+  assert.equal(modelFor({ sarvamKey: "", anthropicModels: { note: "x" } }, "plan"), "claude-sonnet-5-5");
+  // The functions pass their own task.
+  calls = [];
+  stub(claude({ questions: [], gaps: [], goals: [] }), claude({ name: "Bridge", instructions: ["a", "b", "c"] }));
+  await assist(ctx, { transcript, patient, format: followup });
+  await describeExercise(ctx, { name: "Bridge", patient });
+  assert.deepEqual(calls.map((c) => c.body.model), ["claude-haiku-5-5", "claude-haiku-5-5"]);
+});
+
+test("callModel: repeated text is marked for reuse, and a refused request is asked again plainly", async () => {
+  const mark = { type: "ephemeral" };
+  // The mark goes on the last block that will be sent again unchanged: the one before the newest text.
+  assert.deepEqual(anthropicBody("m", "SYS", ["head ", "middle ", "new"], 9, true).messages[0].content, [
+    { type: "text", text: "head " },
+    { type: "text", text: "middle ", cache_control: mark },
+    { type: "text", text: "new" },
+  ]);
+  assert.deepEqual(anthropicBody("m", "SYS", ["a", "", "b"], 9, true).messages[0].content, [{ type: "text", text: "a", cache_control: mark }, { type: "text", text: "b" }]);
+  assert.deepEqual(anthropicBody("m", "SYS", ["a", "b"], 9, false), { model: "m", max_tokens: 9, system: "SYS", messages: [{ role: "user", content: "ab" }] });
+  stub(status(400), claude({ ok: 1 }));
+  const r = await callModel({ sarvamKey: "", anthropicKey: "k" }, "SYS", ["a", "b"], 50, "assist");
+  assert.equal(r.provider, "anthropic");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.system, "SYS");
+  assert.equal(calls[1].body.messages[0].content, "ab");
+  // A second refusal is a failure, not a loop.
+  calls = [];
+  stub(status(400), status(400));
+  await assert.rejects(callModel({ sarvamKey: "", anthropicKey: "k" }, "S", "U", 5), (e) => e.code === "upstream_error");
+  assert.equal(calls.length, 2);
+});
+
+test("callModel: token counts are reported for each paid call, and a failing recorder stops nothing", async () => {
+  const seen = [];
+  const reply = () => ({ body: { model: "claude-haiku-5-5-20261001", content: [{ type: "text", text: "{}" }], usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 5600, cache_creation_input_tokens: 78 } } });
+  stub(reply, reply, () => ({ body: { content: [], usage: { input_tokens: 3, output_tokens: 0 } } }));
+  await callModel({ sarvamKey: "", anthropicKey: "k", onUsage: (u) => { seen.push(u); } }, "S", "U", 5, "assist");
+  assert.deepEqual(seen, [{ task: "assist", provider: "anthropic", model: "claude-haiku-5-5-20261001", input_tokens: 12, output_tokens: 34, cache_read_tokens: 5600, cache_write_tokens: 78 }]);
+  await callModel({ sarvamKey: "", anthropicKey: "k", onUsage: () => { throw new Error("database down"); } }, "S", "U", 5);
+  // An empty reply was still paid for.
+  await assert.rejects(callModel({ sarvamKey: "", anthropicKey: "k", onUsage: (u) => { seen.push(u); } }, "S", "U", 5, "day"));
+  assert.deepEqual(seen[1], { task: "day", provider: "anthropic", model: "claude-haiku-5-5", input_tokens: 3, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 });
 });
 
 test("callModel: without an Anthropic key, Sarvam is used and retried once with a JSON nudge", async () => {
@@ -160,7 +235,7 @@ test("callModel: no retry when Sarvam is out of credit or rejects the key; error
   assert.equal(calls.length, 2);
   calls = [];
   stub(status(500), status(402));
-  await assert.rejects(callModel({ sarvamKey: "s", anthropicKey: "k" }, "S", "U", 100), (e) => e.code === "credits_exhausted");
+  await assert.rejects(callModel({ sarvamKey: "s", anthropicKey: "k", fallback: true }, "S", "U", 100), (e) => e.code === "credits_exhausted");
 });
 
 // ---- checks applied after the model replies -------------------------------------------------

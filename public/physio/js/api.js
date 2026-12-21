@@ -119,7 +119,46 @@ async function refreshSession() {
   return refreshing;
 }
 
-async function send(method, path, { body, query, raw, open = false, signal, token } = {}) {
+// A request can get no answer at all: the connection is cut, or the hosting platform answers in the
+// app's place while it restarts a worker. Reads, and writes that give the same result when done twice,
+// are then sent again by themselves. Anything else is left to the person, who can see what happened.
+const WAITS = [600, 1800];
+const GATEWAY = new Set([502, 503, 504, 546]);
+
+/** May this request be sent a second time without asking? `again` marks a POST that is safe to repeat. */
+export function repeatable(method, path, opts = {}) {
+  if (opts.raw) return false; // recordings have their own queue (outbox.js)
+  if (method === "GET" || method === "PUT" || method === "DELETE") return true;
+  if (method === "PATCH") return path !== "/me/password";
+  return opts.again === true;
+}
+
+const pause = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(t);
+      reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    }, { once: true });
+  });
+
+async function send(method, path, opts = {}) {
+  let unanswered = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sendOnce(method, path, opts);
+    } catch (err) {
+      const lost = err instanceof ApiError && (err.status === 0 || err.code === "no_answer");
+      // A delete that was carried out the first time finds nothing the second time: that is success.
+      if (unanswered && method === "DELETE" && err instanceof ApiError && err.status === 404) return { ok: true };
+      if (!lost || attempt >= WAITS.length || !repeatable(method, path, opts) || navigator.onLine === false) throw err;
+      unanswered = true;
+      await pause(WAITS[attempt], opts.signal);
+    }
+  }
+}
+
+async function sendOnce(method, path, { body, query, raw, open = false, signal, token } = {}) {
   const url = new URL(API_BASE + path);
   for (const [k, v] of Object.entries(query || {})) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -145,12 +184,18 @@ async function send(method, path, { body, query, raw, open = false, signal, toke
     throw new ApiError(0, "offline", "Could not reach the server. Check the internet connection and try again.");
   }
   let data = null;
+  let unreadable = false;
   try {
     data = await res.json();
   } catch (_) {
     data = null;
+    unreadable = true;
   }
+  // The answer began and was cut off before it finished: the same as no answer.
+  if (res.ok && unreadable && res.status !== 204) throw new ApiError(0, "offline", "The server's answer did not arrive in full. Try again.");
   if (!res.ok) {
+    // The app's own errors always carry a code. A bare 502, 503 or 504 came from the platform in front of it.
+    if (!data?.error && GATEWAY.has(res.status)) throw new ApiError(res.status, "no_answer", "The server did not answer. Try again.");
     throw new ApiError(res.status, data?.error || "error", data?.message || "Something went wrong (" + res.status + "). Try again.");
   }
   return data;
@@ -167,6 +212,7 @@ async function call(method, path, opts = {}) {
       // Fall through: the request below reports the real problem.
     }
   }
+  const sentWith = memory.session?.access_token;
   try {
     return await send(method, path, opts);
   } catch (err) {
@@ -186,6 +232,8 @@ async function call(method, path, opts = {}) {
       auth.clear();
       throw new ApiError(401, "unauthorised", "Sign in again and enter the code from your authenticator app.");
     }
+    // Another request sent at the same moment may already have fetched a new token: use it, do not fetch a second.
+    if (memory.session?.access_token && memory.session.access_token !== sentWith) return send(method, path, opts);
     try {
       await refreshSession();
     } catch (_) {
@@ -310,7 +358,7 @@ export const api = {
   // Plan and exercises. Each answers { plan, published, published_at }.
   generatePlan: (patientId) => call("POST", "/patients/" + id(patientId) + "/plan/generate"),
   savePlan: (patientId, plan) => call("PUT", "/patients/" + id(patientId) + "/plan", { body: { plan } }),
-  publishPlan: (patientId, published) => call("POST", "/patients/" + id(patientId) + "/plan/publish", { body: { published } }),
+  publishPlan: (patientId, published) => call("POST", "/patients/" + id(patientId) + "/plan/publish", { body: { published }, again: true }),
   describeExercise: (patientId, name) =>
     call("POST", "/patients/" + id(patientId) + "/exercises/describe", { body: { name } }).then((d) => d.exercise),
 
@@ -330,7 +378,7 @@ export const api = {
       body: { exercise_id, title: title || "", content_type: file.type, size_bytes: file.size },
     });
     await putFile(made.upload.url, file);
-    return call("POST", "/videos/" + id(made.video.id) + "/ready").then((d) => d.video);
+    return call("POST", "/videos/" + id(made.video.id) + "/ready", { again: true }).then((d) => d.video);
   },
   deleteVideo: (videoId) => call("DELETE", "/videos/" + id(videoId)),
 
@@ -338,7 +386,7 @@ export const api = {
   async addFile(patientId, file) {
     const made = await call("POST", "/patients/" + id(patientId) + "/files", { body: { name: file.name, content_type: file.type, size_bytes: file.size } });
     await putFile(made.file.upload_url, file, "file");
-    return call("POST", "/files/" + id(made.file.id) + "/ready").then((d) => d.files);
+    return call("POST", "/files/" + id(made.file.id) + "/ready", { again: true }).then((d) => d.files);
   },
   deleteFile: (fileId) => call("DELETE", "/files/" + id(fileId)),
 
@@ -354,10 +402,27 @@ export const api = {
 
   daySummary: (date) => call("POST", "/day-summary", { body: { date } }),
 
+  // Practice patient, feedback, and the owner's whole-clinic download and closing
+  samplePatient: () => call("POST", "/patients/sample"),
+  sendFeedback: (text, page) => call("POST", "/feedback", { body: { text, page } }),
+  /** Everything the clinic holds, as one object. `onProgress(done, total)` is called after each page. */
+  async exportClinic(onProgress) {
+    let out = null;
+    for (let offset = 0; offset !== null; ) {
+      const page = await call("GET", "/clinic/export", { query: { offset } });
+      if (!out) out = { exported_at: page.exported_at, exported_by: page.exported_by, clinic: page.clinic, people: page.people, patients: [] };
+      out.patients.push(...page.patients);
+      onProgress?.(out.patients.length, page.total);
+      offset = page.next_offset;
+    }
+    return out;
+  },
+  closeClinic: (confirm) => call("POST", "/clinic/close", { body: { confirm } }),
+
   // Organisation (owner): people, invites, settings, activity log
   saveSettings: (settings) => call("PATCH", "/clinic", { body: { settings } }).then((d) => d.clinic),
   updateMember: (memberId, changes) => call("PATCH", "/clinic/members/" + id(memberId), { body: changes }),
-  handOver: (memberId, to) => call("POST", "/clinic/members/" + id(memberId) + "/handover", { body: { to } }),
+  handOver: (memberId, to) => call("POST", "/clinic/members/" + id(memberId) + "/handover", { body: { to }, again: true }),
   invites: () => call("GET", "/clinic/invites").then((d) => d.invites),
   createInvite: (email, role) => call("POST", "/clinic/invites", { body: { email, role } }),
   deleteInvite: (inviteId) => call("DELETE", "/clinic/invites/" + id(inviteId)),

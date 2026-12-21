@@ -305,7 +305,7 @@ Nothing in `ai.ts`, `prompts.ts`, `formats.ts` or `fake.ts` touches the database
 export interface AiContext {
   sarvamKey: string;                 // always present, the fallback
   anthropicKey?: string | null;      // when present, Claude writes; Sarvam is the fallback
-  anthropicModel?: string;           // default "claude-sonnet-5-5"
+  anthropicModel?: string;           // one model for every task; default is one per task (see version 1.10)
   fake?: boolean;                    // return canned output, make no network call
 }
 export interface PatientBrief { name: string; age?: string | null; sex?: string | null; condition?: string | null; memory?: PatientMemory | null }
@@ -537,3 +537,41 @@ To switch it on (owner, once): create a Google OAuth client with the redirect ad
 - The patient record is read in one wave (was five steps). The organisation page, starting a session, sign-in bookkeeping and the recording upload run their independent steps together.
 - Indexes (migration 0010): three foreign keys had none; the activity log's index now matches how it is read; a therapist's patient list and the notes-to-sign counts have their own indexes.
 
+
+## Version 1.10 (21 December 2026): running it for paying clinics
+
+Migration `0011_physio_production.sql`.
+
+### Requests that get no answer
+- The app sends a request again by itself (after 0.6 s, then 1.8 s) when it got no answer: the connection failed, the answer was cut off part-way, or the hosting platform answered 502, 503, 504 or 546 with no error code of the app's.
+- Sent again: every GET, PUT, DELETE and PATCH (except `/me/password`), and the POSTs that give the same result twice (`plan/publish`, `videos/:id/ready`, `files/:id/ready`, `members/:id/handover`).
+- Never sent again: any other POST (a second patient, session or letter must not appear), and recordings (they have their own queue).
+- A DELETE that finds nothing on its second try counts as done.
+
+### AI cost
+- One model for each task (`TASK_MODELS` in `ai.ts`): note, plan and letters use `claude-sonnet-5-5`; live prompts, exercise wording, day summary and patient memory use `claude-haiku-5-5`.
+- Settings: `ANTHROPIC_MODEL` sets one model for every task; `PHYSIO_MODEL_NOTE`, `PHYSIO_MODEL_PLAN`, `PHYSIO_MODEL_DOCUMENT`, `PHYSIO_MODEL_ASSIST`, `PHYSIO_MODEL_EXERCISE`, `PHYSIO_MODEL_DAY`, `PHYSIO_MODEL_MEMORY` set one task and win over it.
+- Prompt caching: the system prompt is marked for reuse on every call. The live assistant's transcript is sent in blocks cut at fixed marks (every 6,000 characters), so each call repeats the earlier blocks exactly and only the newest lines are new. If Claude refuses a request (400) it is asked once more without the marks.
+- Token counts for every paid call go to `physio_ai_usage` (day, clinic, person, task, model). No text is stored.
+- No second company by default: when Claude fails, the call fails (the person tries again). Sarvam is asked only with `PHYSIO_WRITING_FALLBACK=sarvam`. The same for speech with `PHYSIO_SPEECH_FALLBACK=sarvam`. Without a Soniox or Anthropic key, Sarvam is still the only service, as before.
+
+### New routes
+| Route | Who | What |
+|---|---|---|
+| `POST /patients/sample` | owner, therapist | Makes (or returns) the caller's practice patient: invented details, one drafted session. `{ patient, session_id, created }`. `patient.sample` is true. |
+| `POST /feedback` | anyone signed in | `{ text, page }`. 3 to 4,000 characters, 20 a day for each person. Stored in `physio_feedback`. |
+| `GET /clinic/export?offset=` | owner | Everything the clinic holds, 20 patients a page: `{ total, offset, next_offset, patients }`, and on the first page `{ exported_at, exported_by, clinic, people }`. Files and videos are listed, not included. |
+| `POST /clinic/close` | owner | `{ confirm: <clinic name> }`. Deletes every record, file, video, invite and sign-in account of the clinic. Keeps one row in `physio_closures`. Cannot be undone. |
+
+`GET /health` also answers `errors_last_hour` (a count, or null).
+
+### For the people who run the service
+- `physio_errors`: every 5xx answer (method, route pattern, status, code, version). Never content.
+- `physio_ops_daily` (a view): for each clinic and day, people active, sessions, sessions signed, audio hours, AI calls and tokens, and estimated cost in US dollars from `physio_model_prices` and `physio_ops_prices`. Update those two tables when a provider changes its prices.
+- `.github/workflows/physio-uptime.yml`: every 15 minutes, checks `/health` and the app's page; fails when the backend is down, the page does not load, or more than 10 server errors were logged in an hour.
+
+### Screens
+- Today: a "Getting started" card with the four steps of a visit and "Open the practice patient". It stays hidden once hidden (remembered on the device).
+- Under every signed-in screen: Feedback, Where your data goes, Privacy, Terms.
+- Organisation (owner): "Your clinic's data" with "Download everything" and "Close the clinic" (the clinic's name must be typed).
+- Static pages: `/physio/data`, `/physio/privacy`, `/physio/terms`. They say "stored in Australia, processed overseas"; never "data stays in Australia".

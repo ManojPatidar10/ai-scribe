@@ -893,3 +893,53 @@
 section[aria-label="Patient link"] {
   scroll-margin-top: 72px;
 }
+
+/* Getting started (Today) */
+.cl-guide {
+  margin-bottom: var(--s4);
+}
+.cl-steps {
+  margin: 0;
+  padding-left: 1.25em;
+  display: grid;
+  gap: 6px;
+}
+.cl-policies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--s4);
+}
+.cl-policies a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+}
+
+/* Under every signed-in screen: feedback and the policy pages */
+.frame-foot {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: var(--s2) var(--s4) var(--s5);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--s4);
+  font-size: var(--t-1);
+  color: var(--ink-2);
+}
+.frame-foot a,
+.frame-foot > button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  color: inherit;
+}
+.frame-foot > button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

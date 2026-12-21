@@ -578,6 +578,11 @@ body {
   color: var(--ink-2);
   font-size: var(--t0);
 }
+.po-foot a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+}
 .po-state h1 {
   font-size: var(--t3);
   line-height: 1.1;

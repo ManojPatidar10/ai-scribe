@@ -351,6 +351,58 @@ function NeedsYou({ items, total }) {
 
 // ---------------------------------------------------------------- the screen
 
+/** Shown on Today until the person hides it: the four steps of a visit, and a practice patient to try them on. */
+function Guide({ me }) {
+  const key = "physio.guide." + (me.id || "");
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(key) === "hidden";
+    } catch (_) {
+      return false;
+    }
+  });
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  if (hidden) return null;
+
+  function hide() {
+    try {
+      localStorage.setItem(key, "hidden");
+    } catch (_) {
+      // Private browsing: it stays hidden until the page is reloaded.
+    }
+    setHidden(true);
+  }
+  async function practise() {
+    if (busy) return;
+    setBusy(true);
+    setProblem("");
+    try {
+      const made = await api.samplePatient();
+      navigate(made.session_id ? "/sessions/" + made.session_id : "/patients/" + made.patient.id);
+    } catch (err) {
+      setProblem(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return html`<section class="sheet stack cl-guide" aria-label="Getting started">
+    <div class="sheet-head cl-head-flat"><h2>Getting started</h2></div>
+    <ol class="cl-steps">
+      <li><strong>Add a patient.</strong> Or open the practice patient to look around first.</li>
+      <li><strong>Start a session.</strong> Ask the patient if you may record, then record the visit, or dictate after it.</li>
+      <li><strong>Check and sign the note.</strong> Read the draft, correct it, then sign. A signed note cannot be changed.</li>
+      <li><strong>Build the plan and share it.</strong> The patient opens the plan and exercises from a link on their phone.</li>
+    </ol>
+    <p class="muted small">The practice patient is invented. Nothing in it is real, and you can delete it at any time.</p>
+    ${problem ? html`<${Notice} kind="bad">${problem}<//>` : null}
+    <div class="og-actions">
+      <button type="button" class="btn" disabled=${busy} onClick=${practise}>${busy ? "Opening" : "Open the practice patient"}</button>
+      <button type="button" class="btn quiet" onClick=${hide}>Hide this</button>
+    </div>
+  </section>`;
+}
+
 export default function Screen() {
   const day = today();
   const me = auth.practitioner || {};
@@ -376,6 +428,7 @@ export default function Screen() {
 
   return html`<div class="page">
     ${head}
+    <${Guide} me=${me} />
     <${Tiles} counts=${plan.data?.counts} />
     <div class="cl-today">
       <div class="cl-today-main">

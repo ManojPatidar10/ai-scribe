@@ -133,6 +133,7 @@ export function frontDeskMay(method: string, route: string[]): boolean {
   const [a] = route;
   const n = route.length;
   if (a === "me") return true; // their own name, password and two-step sign-in
+  if (a === "feedback" && n === 1) return method === "POST"; // anyone may tell us what went wrong
   if (a === "clinic" && n === 1 && method === "GET") return true;
   if (a === "today" && n === 1 && method === "GET") return true;
   if (a === "appointments" && n <= 2) return true;

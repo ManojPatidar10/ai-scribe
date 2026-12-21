@@ -1,0 +1,61 @@
+/* Policy pages: privacy, terms, where your data goes. Plain documents, no script. */
+.legal {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: var(--s5) var(--s4) 64px;
+  line-height: 1.6;
+}
+.legal h1 {
+  font-family: var(--display);
+  font-size: var(--t3);
+  margin: var(--s4) 0 var(--s2);
+}
+.legal h2 {
+  font-family: var(--display);
+  font-size: var(--t2);
+  margin: var(--s5) 0 var(--s2);
+}
+.legal p,
+.legal ul,
+.legal table {
+  margin: 0 0 var(--s3);
+}
+.legal ul {
+  padding-left: 1.25em;
+}
+.legal li {
+  margin-bottom: 4px;
+}
+.legal .draft {
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--band-1);
+  background: var(--paper);
+  padding: var(--s3) var(--s4);
+  border-radius: 8px;
+}
+.legal .updated {
+  color: var(--ink-2);
+  font-size: var(--t-1);
+}
+.legal nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s4);
+  font-size: var(--t0);
+}
+.legal table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--paper);
+  font-size: var(--t0);
+}
+.legal th,
+.legal td {
+  text-align: left;
+  vertical-align: top;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line-2);
+}
+.legal .wide {
+  overflow-x: auto;
+}

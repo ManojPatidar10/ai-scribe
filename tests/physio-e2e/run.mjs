@@ -1239,6 +1239,141 @@ async function runSize(size) {
     ok("19 the Google person's page: no console errors or unexpected failed requests", stray.length === 0, stray.slice(0, 3).join(" | "));
   });
 
+  await step("20 getting started and the practice patient", async () => {
+    await page.goto(`${base}/physio/#/`);
+    const guide = page.locator('section[aria-label="Getting started"]');
+    await guide.waitFor();
+    ok("Today shows the four getting-started steps", (await guide.locator("ol li").count()) === 4);
+    await screen("getting-started");
+    await guide.getByRole("button", { name: "Open the practice patient" }).click();
+    await page.waitForFunction(() => /^#\/sessions\/[0-9a-f-]{36}/.test(location.hash));
+    await page.getByText("Before you sign").first().waitFor();
+    const list = (await apiGet("/patients")).patients;
+    const sample = list.find((x) => x.name === "Sample Patient");
+    ok("the practice patient opens on a draft note that is waiting to be signed", Boolean(sample) && /invented/.test(sample.condition || ""));
+    await page.goto(`${base}/physio/#/patients/${sample.id}`);
+    await heading("Sample Patient").waitFor();
+    ok("its record says the details are invented", (await page.getByText("Practice patient: invented details").count()) === 1);
+    await page.goto(`${base}/physio/#/`);
+    await guide.waitFor();
+    await guide.getByRole("button", { name: "Open the practice patient" }).click();
+    await page.waitForFunction(() => /^#\/sessions\//.test(location.hash));
+    ok("opening it again makes no second practice patient", (await apiGet("/patients")).patients.filter((x) => x.name === "Sample Patient").length === 1);
+    await page.goto(`${base}/physio/#/`);
+    await guide.waitFor();
+    await guide.getByRole("button", { name: "Hide this" }).click();
+    await guide.waitFor({ state: "detached" });
+    await page.reload();
+    await page.locator("h1.cl-date-title").waitFor();
+    await page.locator('section[aria-label="Today\'s visits"]').waitFor();
+    ok("once hidden, the steps stay hidden after a reload", (await guide.count()) === 0);
+  });
+
+  await step("21 feedback", async () => {
+    await page.goto(`${base}/physio/#/patients`);
+    await page.locator('section[aria-label="Patients"]').waitFor();
+    await button("Feedback").click();
+    await dialog().waitFor();
+    await button("Send", dialog()).click();
+    await dialog().getByText("Write a few words first.").waitFor();
+    ok("empty feedback is not sent", mock.state.feedback.length === 0);
+    await dialog().getByLabel("Your message").fill("The plan screen is slow to open.");
+    await screen("feedback", { tabs: 3 });
+    await button("Send", dialog()).click();
+    await toast("feedback was sent");
+    const sent = mock.state.feedback.at(-1);
+    ok("feedback reaches the service with the screen it came from", sent?.body === "The plan screen is slow to open." && sent?.page === "/patients" && sent?.role === "owner", JSON.stringify(sent));
+    ok("the dialog closes after sending", (await dialog().count()) === 0);
+  });
+
+  await step("22 a request that gets no answer is sent again by itself", async () => {
+    await page.goto(`${base}/physio/#/`);
+    await page.locator("h1.cl-date-title").waitFor();
+    const call = (body) => page.evaluate(`(async () => { const { api } = await import("/physio/js/api.js"); try { return { ok: await (${body})(api) }; } catch (e) { return { failed: e.code || e.name, status: e.status }; } })()`);
+    const end = watch.allow(0, "/functions/v1/physio/");
+    const end503 = watch.allow(503, "/functions/v1/physio/");
+    const end404 = watch.allow(404, "/patients/");
+
+    // A read: the platform answers in the app's place twice, the third try reaches the app.
+    // (A list no screen is loading at this moment, so the count is this call's alone.)
+    await hook("drop", { route: "GET /formats", times: 2 });
+    const asked = () => mock.state.callCounts.get("GET /formats") ?? 0;
+    const before = asked();
+    const read = await call("(api) => api.formats().then((list) => list.length)");
+    ok("a read that was cut off twice still answers", read.ok > 0, JSON.stringify(read));
+    ok("it was asked three times", asked() - before === 3, String(asked() - before));
+
+    // A write that is safe to repeat: carried out, answer lost, sent again.
+    const made = (await call("(api) => api.createPatient({ name: 'Retry Patient' }).then((p) => p.id)")).ok;
+    await hook("drop", { route: "PATCH /patients/:id", when: "after" });
+    const renamed = await call(`(api) => api.updatePatient(${JSON.stringify(made)}, { name: 'Retry Patient Two' }).then((p) => p.name)`);
+    ok("a change whose answer was lost is sent again and lands once", renamed.ok === "Retry Patient Two", JSON.stringify(renamed));
+
+    // A delete that was carried out before the answer was lost finds nothing the second time: that is success.
+    await hook("drop", { route: "DELETE /patients/:id", when: "after" });
+    const gone = await call(`(api) => api.deletePatient(${JSON.stringify(made)}).then(() => true)`);
+    ok("a delete whose answer was lost counts as done", gone.ok === true, JSON.stringify(gone));
+    ok("the patient is gone exactly once", !(await apiGet("/patients")).patients.some((x) => x.id === made));
+    end404();
+
+    // A write that would make a second record if repeated is never sent again.
+    const count = (await apiGet("/patients")).patients.length;
+    await hook("drop", { route: "POST /patients", when: "after" });
+    const dup = await call("(api) => api.createPatient({ name: 'Only Once' }).then((p) => p.id)");
+    ok("adding a patient is not repeated: the person is told the answer did not arrive", dup.failed === "offline" && dup.status === 0, JSON.stringify(dup));
+    await hook("drop", { route: "POST /patients" });
+    const refused = await call("(api) => api.createPatient({ name: 'Never Made' }).then((p) => p.id)");
+    ok("nor is it repeated when the platform answers in the app's place", refused.failed === "no_answer" && refused.status === 503, JSON.stringify(refused));
+    ok("so one patient was added, not two", (await apiGet("/patients")).patients.length === count + 1);
+    end();
+    end503();
+    await hook("reset");
+  });
+
+  await step("23 policies, the whole-clinic download and closing the clinic", async () => {
+    for (const [path, title] of [["/physio/data", "Where your data goes"], ["/physio/privacy", "Privacy policy"], ["/physio/terms", "Terms of use"]]) {
+      const res = await fetch(base + path);
+      const text = await res.text();
+      ok(`${path} is served and says it is the pilot version`, res.status === 200 && text.includes(`<h1>${title}</h1>`) && text.includes("Pilot version"), String(res.status));
+    }
+    const doc = await ctx.newPage();
+    await doc.goto(`${base}/physio/data`);
+    await doc.getByRole("heading", { name: "Where your data goes" }).waitFor();
+    const said = await doc.locator("main").innerText();
+    ok("the data page says records are stored in Australia and processed overseas", /Stored in Australia/.test(said) && /Processed overseas/.test(said) && !/data stays in Australia/i.test(said));
+    ok("the data page fits the screen", await doc.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    await doc.close();
+
+    await page.goto(`${base}/physio/#/clinic`);
+    const card = page.locator('section[aria-label="Your clinic\'s data"]');
+    await card.waitFor();
+    ok("the owner's data card links to the three policy pages", (await card.locator('a[href^="/physio/"]').count()) === 3);
+    const [download] = await Promise.all([page.waitForEvent("download"), card.getByRole("button", { name: "Download everything" }).click()]);
+    await toast("All records downloaded");
+    const file = JSON.parse(await (await import("node:fs/promises")).readFile(await download.path(), "utf8"));
+    ok("the download is one file named after the clinic", /-all-records\.json$/.test(download.suggestedFilename()), download.suggestedFilename());
+    ok("it holds the clinic, its people and every patient with their sessions", file.clinic?.name === "Harbourside Physio" && file.people.length >= 2 && file.patients.some((x) => x.patient.name === patientName && x.sessions.length >= 2), `${file.patients?.length} patients`);
+    ok("every patient of the clinic is in it", file.patients.length === [...mock.state.patients.values()].filter((x) => x.clinic_id === [...mock.state.clinics.values()].find((c) => c.name === "Harbourside Physio").id).length);
+
+    await card.getByRole("button", { name: "Close the clinic" }).click();
+    await dialog().waitFor();
+    const destroy = button("Delete everything", dialog());
+    ok("nothing can be deleted until the clinic's name is typed", await destroy.isDisabled());
+    await dialog().getByRole("textbox").fill("Harbourside");
+    ok("a partly typed name is not enough", await destroy.isDisabled());
+    await screen("close-clinic", { tabs: 3 });
+    await button("Keep the clinic", dialog()).click();
+    ok("backing out closes nothing", [...mock.state.clinics.values()].some((c) => c.name === "Harbourside Physio"));
+    await card.getByRole("button", { name: "Close the clinic" }).click();
+    await dialog().getByRole("textbox").fill("harbourside physio");
+    await destroy.click();
+    await heading("Sign in").waitFor();
+    await page.getByText("The clinic was closed and everything in it was deleted.").waitFor();
+    ok("closing the clinic signs the owner out and says what happened", (await hash()) === "#/login");
+    ok("the clinic, its patients and its people are gone", ![...mock.state.clinics.values()].some((c) => c.name === "Harbourside Physio") && ![...mock.state.patients.values()].some((x) => x.name === patientName) && ![...mock.state.practitioners.values()].some((x) => x.email === email));
+    ok("the sign-in screen links to the policies", (await page.locator(".cl-policies a").count()) === 3);
+  });
+
   for (const c of contexts) await c.close().catch(() => {});
   await mock.close();
 }

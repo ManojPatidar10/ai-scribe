@@ -408,6 +408,7 @@ function Visits({ timeline }) {
 const Foot = () =>
   html`<footer class="po-foot">
     <p>This page was prepared by your physiotherapist with help from AI and checked by them. It is not a substitute for contacting the clinic.</p>
+    <p><a href="/physio/privacy" target="_blank" rel="noopener">How your information is handled</a></p>
   </footer>`;
 
 // ---------------------------------------------------------------- the page

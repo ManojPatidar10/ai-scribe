@@ -333,6 +333,11 @@ export default function Screen({ mode = "login", query }) {
           ? html`Already have an account? <a href="#/login">Sign in</a>`
           : html`New to AI Scribe Physio? <a href="#/signup">Create an account</a><br />Forgotten your password? Ask your clinic owner for a link to set a new one.`}
       </p>
+      <p class="small muted cl-policies">
+        <a href="/physio/data" target="_blank" rel="noopener">Where your data goes</a>
+        <a href="/physio/privacy" target="_blank" rel="noopener">Privacy</a>
+        <a href="/physio/terms" target="_blank" rel="noopener">Terms</a>
+      </p>
     </form>
 
     <div class="cl-auth-figure"><${Goniometer} /></div>

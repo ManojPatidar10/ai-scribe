@@ -359,7 +359,7 @@ function newState() {
   return {
     clinics: new Map(), practitioners: new Map(), tokens: new Map(), refreshTokens: new Map(), formats: new Map(),
     patients: new Map(), sessions: new Map(), plans: new Map(), documents: new Map(), videos: new Map(),
-    progress: new Map(), usage: new Map(), daySummaries: new Map(), audit: [],
+    progress: new Map(), usage: new Map(), daySummaries: new Map(), audit: [], feedback: [], closures: [],
     visits: new Map(), invites: new Map(), files: new Map(), resets: new Map(), outcomes: new Map(),
     googleNext: null,          // { email, name }: the Google account the next visit to /__auth/authorize signs in as
     googleCodes: new Map(),    // one-time codes handed back from the stand-in for Google
@@ -367,7 +367,7 @@ function newState() {
     callCounts: new Map(),     // "METHOD /pattern" -> how many times it was called
     chunks: [],                // the last 200 transcribe uploads, as inspected
     authAttempts: [],          // times of sign-ups and sign-ins, for the optional auth rate limit
-    hooks: { latency: [], fail: [] },
+    hooks: { latency: [], fail: [], drop: [] },
   };
 }
 
@@ -539,7 +539,7 @@ export async function startMock(options = {}) {
   const patientShape = (p) => ({
     id: p.id, name: p.name, dob: p.dob, sex: p.sex, phone: p.phone, email: p.email, condition: p.condition,
     memory: normaliseMemory(p.memory), share_token: p.share_token, share_expires_at: p.share_token ? p.share_expires_at ?? null : null,
-    practitioner_id: p.practitioner_id ?? null, archived: Boolean(p.archived_at), created_at: p.created_at,
+    practitioner_id: p.practitioner_id ?? null, archived: Boolean(p.archived_at), sample: Boolean(p.is_sample), created_at: p.created_at,
   });
   /** What the front desk gets back: who the patient is and how to reach them, nothing clinical. */
   const contactShape = (p) => ({ id: p.id, name: p.name, dob: p.dob ?? null, sex: p.sex ?? null, phone: p.phone ?? null, email: p.email ?? null, practitioner_id: p.practitioner_id ?? null });
@@ -704,7 +704,7 @@ export async function startMock(options = {}) {
   const routes = [];
   const route = (method, pattern, auth, handler, extra = {}) => routes.push({ method, pattern, parts: pattern.split("/").filter(Boolean), auth, handler, key: `${method} ${pattern}`, ...extra });
 
-  route("GET", "/health", "public", () => ({ ok: true, version: "mock", speech_provider: "soniox", writing_provider: "anthropic", mock: true }));
+  route("GET", "/health", "public", () => ({ ok: true, version: "mock", speech_provider: "soniox", writing_provider: "anthropic", errors_last_hour: 0, mock: true }));
 
   // -- accounts (the same checks, in the same order, as auth.ts)
 
@@ -1322,11 +1322,11 @@ export async function startMock(options = {}) {
 
   // ---- a patient's whole record as one document
 
-  route("GET", "/patients/:id/export", "user", (c) => {
-    const patient = loadPatient(c.who, c.params.id);
+  route("GET", "/patients/:id/export", "user", (c) => exportOf(c, loadPatient(c.who, c.params.id), false));
+  function exportOf(c, patient, quiet) {
     const person = (id) => state.practitioners.get(id)?.name ?? null;
     const row = planRow(patient);
-    audit(c.who, "patient.export", "patient", patient.id);
+    if (!quiet) audit(c.who, "patient.export", "patient", patient.id);
     return {
       exported_at: nowIso(),
       exported_by: c.who.name,
@@ -1335,7 +1335,7 @@ export async function startMock(options = {}) {
       sessions: sessionsOf(patient.id).sort(oldestCreated).map((x) => ({
         id: x.id, date: x.session_date, mode: x.mode, status: x.status, format: x.format?.name ?? x.format_id, practitioner: person(x.practitioner_id),
         consent: x.consent ?? null, duration_seconds: Number(x.duration_seconds ?? 0), note: x.note ?? null, needs_review: x.needs_review ?? [],
-        visit_summary: x.visit_summary ?? null, signed_at: x.signed_at ?? null, transcript: sessionAnswer(x).transcript ?? "",
+        visit_summary: x.visit_summary ?? null, signed_at: x.signed_at ?? null, transcript: transcriptOf(x),
       })),
       plan: row?.plan ?? null,
       published_plan: row?.published ? row.published_plan ?? null : null,
@@ -1346,6 +1346,69 @@ export async function startMock(options = {}) {
       outcomes: outcomesOf(patient.id),
       visits: [...state.visits.values()].filter((v) => v.patient_id === patient.id).sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map((v) => ({ starts_at: v.starts_at, minutes: v.minutes, kind: v.kind, status: v.status, practitioner: person(v.practitioner_id) })),
     };
+  }
+
+  // ---- practice patient, feedback, whole-clinic export and closing
+  route("POST", "/patients/sample", "user", (c) => {
+    const mine = [...state.patients.values()].find((x) => x.clinic_id === c.who.clinic_id && x.practitioner_id === c.who.id && x.is_sample);
+    if (mine) return { patient: patientShape(mine), session_id: sessionsOf(mine.id).sort(oldestCreated).at(-1)?.id ?? null, created: false };
+    const p = {
+      id: randomUUID(), clinic_id: c.who.clinic_id, name: "Sample Patient", dob: null, sex: null, phone: null, email: null,
+      condition: "Left knee pain (invented record for practice)", memory: normaliseMemory(null), share_token: null, archived_at: null, is_sample: true,
+      created_by: c.who.id, practitioner_id: c.who.id, created_at: nowIso(), updated_at: nowIso(),
+    };
+    state.patients.set(p.id, p);
+    const format = resolveFormat(c.who, "followup");
+    const transcript = (realFake?.FAKE_TRANSCRIPT_LINES ?? ["Knee is a bit better this week."]).join(" ");
+    const draft = fake.fakeNote({ format, transcript, patient: briefOf(p), mode: "dictation" });
+    const s = {
+      id: randomUUID(), clinic_id: c.who.clinic_id, patient_id: p.id, practitioner_id: c.who.id, mode: "dictation", format_id: format.id, format,
+      status: "drafted", consent: null, session_date: localDay(settingsOf(c.who).timezone), duration_seconds: 0, note: normaliseNote(draft.note, format),
+      needs_review: draft.needs_review, visit_summary: draft.visit_summary, assistant: null,
+      llm_provider: "fake", llm_model: "sample", stt_provider: null, signed_at: null, created_at: nowIso(), updated_at: nowIso(), segments: new Map(),
+    };
+    s.segments.set(0, { seq: 0, start_ms: 0, dur_ms: 0, text: transcript, provider: "fake" });
+    state.sessions.set(s.id, s);
+    audit(c.who, "patient.create", "patient", p.id, { sample: true });
+    return { patient: patientShape(p), session_id: s.id, created: true };
+  });
+  route("POST", "/feedback", "user", (c) => {
+    const body = c.json();
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, 4000) : "";
+    if (text.length < 3) throw bad("Write a few words first.");
+    const page = typeof body.page === "string" ? body.page.replace(/[^a-z/_-]/gi, "").slice(0, 60) : "";
+    const since = Date.now() - 86_400_000;
+    if (state.feedback.filter((f) => f.practitioner_id === c.who.id && Date.parse(f.created_at) >= since).length >= 20) {
+      throw new HttpError(429, "daily_limit", "Thank you, that is the limit for one day. Please send the rest tomorrow.");
+    }
+    state.feedback.push({ clinic_id: c.who.clinic_id, practitioner_id: c.who.id, role: c.who.role, page, body: text, created_at: nowIso() });
+    return { ok: true };
+  });
+  route("GET", "/clinic/export", "owner", (c) => {
+    const PAGE = 20;
+    const offset = Math.max(0, Math.floor(Number(c.query.get("offset") ?? 0)) || 0);
+    const all = [...state.patients.values()].filter((x) => x.clinic_id === c.who.clinic_id).sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    const patients = all.slice(offset, offset + PAGE).map((x) => exportOf(c, x, true));
+    const answer = { total: all.length, offset, next_offset: offset + patients.length < all.length && patients.length > 0 ? offset + patients.length : null, patients };
+    if (offset === 0) {
+      answer.exported_at = nowIso();
+      answer.exported_by = c.who.name;
+      answer.clinic = { name: c.clinic.name, settings: c.clinic.settings };
+      answer.people = [...state.practitioners.values()].filter((m) => m.clinic_id === c.who.clinic_id).sort(oldestCreated)
+        .map((m) => ({ name: m.name, email: m.email, role: m.role, access_off: Boolean(m.suspended_at), joined: m.created_at }));
+      audit(c.who, "clinic.export", "clinic", c.clinic.id, { patients: all.length });
+    }
+    return answer;
+  });
+  route("POST", "/clinic/close", "owner", (c) => {
+    const same = (v) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().toLowerCase() : "");
+    const typed = same(c.json().confirm);
+    if (!typed || typed !== same(c.clinic.name)) throw bad("Type the clinic's name exactly as it is shown to confirm.");
+    state.closures.push({ clinic_id: c.clinic.id, clinic_name: c.clinic.name, closed_at: nowIso() });
+    const id = c.clinic.id;
+    removeClinic(id);
+    state.audit = state.audit.filter((a) => a.clinic_id !== id);
+    return { ok: true, closed: true };
   });
   route("POST", "/clinic/join-code", "owner", (c) => {
     c.clinic.join_code = joinCode();
@@ -2023,7 +2086,7 @@ export async function startMock(options = {}) {
       requests: state.calls.slice(-50),
       chunks: state.chunks.slice(-20),
       usage: Object.fromEntries(state.usage),
-      hooks: { latency: state.hooks.latency, fail: state.hooks.fail },
+      hooks: { latency: state.hooks.latency, fail: state.hooks.fail, drop: state.hooks.drop },
     };
   }
 
@@ -2044,9 +2107,15 @@ export async function startMock(options = {}) {
       state.hooks.fail.push({ route: q.get("route") ?? "*", status, code: q.get("code") ?? "", message: q.get("message") ?? "", retry_after: q.get("retry_after") ?? "", times: Math.max(1, Number(q.get("times") ?? 1) || 1) });
       return { ok: true, fail: state.hooks.fail };
     }
+    if (name === "drop") {
+      // Lose the answer: a bare 503 before the request is carried out, or (when=after) a cut-off answer once it has been.
+      state.hooks.drop.push({ route: q.get("route") ?? "*", after: q.get("when") === "after", times: Math.max(1, Number(q.get("times") ?? 1) || 1) });
+      return { ok: true, drop: state.hooks.drop };
+    }
     // reset
     state.hooks.latency = [];
     state.hooks.fail = [];
+    state.hooks.drop = [];
     if (q.get("data") === "1") Object.assign(state, newState());
     return { ok: true };
   }
@@ -2113,6 +2182,14 @@ export async function startMock(options = {}) {
         const forced = forcedError(s, code);
         if (forced) throw forced;
       }
+      const cut = state.hooks.drop.find((h) => hookCovers(h.route, method, pattern, path));
+      if (cut && --cut.times <= 0) state.hooks.drop.splice(state.hooks.drop.indexOf(cut), 1);
+      if (cut && !cut.after) {
+        // What the hosting platform sends when it answers in the app's place: an error with no JSON from the app.
+        status = 503;
+        res.writeHead(503, { ...CORS, "content-type": "text/plain" });
+        return res.end("upstream connect error");
+      }
       const armed = state.hooks.fail.find((h) => hookCovers(h.route, method, pattern, path));
       if (armed) {
         if (--armed.times <= 0) state.hooks.fail.splice(state.hooks.fail.indexOf(armed), 1);
@@ -2140,7 +2217,16 @@ export async function startMock(options = {}) {
           return (parsed = value);
         },
       };
-      send(res, 200, await match.route.handler(context));
+      const answer = await match.route.handler(context);
+      if (cut?.after) {
+        // Carried out, but the answer is cut off part-way. (A connection closed before any answer is
+        // not used here: the browser quietly sends such a request again by itself, even a POST.)
+        status = 0;
+        res.writeHead(200, { ...CORS, "content-type": "application/json", "content-length": 4096 });
+        res.write("{");
+        return void setTimeout(() => req.socket.destroy(), 30);
+      }
+      send(res, 200, answer);
     } catch (err) {
       status = err instanceof HttpError ? err.status : 500;
       sendError(res, err);
@@ -2242,7 +2328,7 @@ export async function startMock(options = {}) {
         res.writeHead(200, { "content-type": STATIC_TYPES[".js"], "cache-control": "no-store" });
         return res.end(`window.__PHYSIO_API_BASE__ = location.origin + ${JSON.stringify(API_PREFIX)};\n`);
       }
-      if (/^\/__(state|latency|fail|reset)$/.test(local)) {
+      if (/^\/__(state|latency|fail|drop|reset)$/.test(local)) {
         await readBody(req, MAX_JSON_BYTES);
         return send(res, 200, control(local.slice(3), url));
       }

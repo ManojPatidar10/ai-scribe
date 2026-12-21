@@ -1384,6 +1384,40 @@ export function buildAssistUserPrompt(input: AssistInput): string {
   ].join("\n\n");
 }
 
+/** Characters in one reusable piece of the transcript (about 1,500 tokens). */
+export const ASSIST_PIECE = 6000;
+
+/**
+ * The same text as buildAssistUserPrompt, cut into blocks for prompt caching. The live
+ * assistant is asked again every minute or two with a transcript that has only grown,
+ * so each call repeats most of the last one. Cuts fall at fixed marks in the transcript
+ * (every ASSIST_PIECE characters, moved back to the nearest space), which depend only
+ * on the text before them: an earlier block is therefore sent again unchanged, and only
+ * the last block (the newest lines and the closing instruction) is new each time.
+ */
+export function buildAssistUserParts(input: AssistInput): string[] {
+  const full = buildAssistUserPrompt(input);
+  const raw = typeof input.transcript === "string" ? input.transcript.trim() : "";
+  // A clipped transcript loses its middle, and the gap moves on every call: nothing repeats.
+  if (raw.length > ASSIST_TRANSCRIPT_LIMIT) return [full];
+  const open = "<transcript>\n";
+  const at = full.indexOf(open);
+  const end = full.lastIndexOf("\n</transcript>");
+  if (at < 0 || end < 0) return [full];
+  const from = at + open.length;
+  const parts: string[] = [];
+  let last = 0;
+  for (let mark = ASSIST_PIECE; mark < end - from; mark += ASSIST_PIECE) {
+    const space = full.lastIndexOf(" ", from + mark);
+    const cut = space > from + mark - 200 ? space + 1 : from + mark;
+    if (cut <= last) continue;
+    parts.push(full.slice(last, cut));
+    last = cut;
+  }
+  parts.push(full.slice(last));
+  return parts;
+}
+
 const DAY_STATUS_TEXT: Record<string, string> = {
   open: "open (no note written yet)",
   recording: "recording (no note written yet)",

@@ -34,6 +34,7 @@ import { outcomeFields, outcomeScore, patientScores } from "./outcomes.ts";
 import { HttpError, parseWav, timingSafeEqual } from "../scribe/util.ts";
 import { drain, readBytes } from "./body.ts";
 import {
+  addAiUsage,
   addAudioUsage,
   audit,
   checkAudioCap,
@@ -42,7 +43,9 @@ import {
   countGeneration,
   db,
   dbFail,
+  errorsLastHour,
   getSecret,
+  logError,
   type Row,
   setSecret,
   utcDay,
@@ -78,6 +81,7 @@ import {
   sleep,
 } from "./auth.ts";
 import { activeSpeechProvider, checkSonioxKey, transcribe } from "./speech.ts";
+import { FAKE_TRANSCRIPT_LINES, fakeNote } from "./fake.ts";
 import {
   FRONT_DESK_PATIENT_FIELDS,
   frontDeskMay,
@@ -99,6 +103,7 @@ import { BUILTIN_FORMATS, findBuiltin, type NoteFormat, validateSections } from 
 import { DOCUMENT_LABELS, isDocumentType, isEmptyNote, normaliseMemory, normaliseNote, normalisePlan } from "./prompts.ts";
 import {
   type AiContext,
+  type AiTask,
   assist,
   describeExercise,
   generateDocument,
@@ -109,7 +114,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.9.0";
+const VERSION = "physio-1.10.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -357,6 +362,7 @@ function patientShape(row: Row) {
     share_expires_at: row.share_token ? row.share_expires_at ?? null : null,
     practitioner_id: row.practitioner_id ?? null,
     archived: Boolean(row.archived_at),
+    sample: Boolean(row.is_sample),
     created_at: row.created_at,
   };
 }
@@ -588,28 +594,45 @@ async function aiContext(fake: boolean): Promise<AiContext> {
   const [sarvamKey, anthropicKey] = await Promise.all([getSecret("sarvam_api_key"), getSecret("anthropic_api_key")]);
   if (!sarvamKey && !anthropicKey) throw new HttpError(500, "not_configured", "No writing service key is stored for this app.");
   const ctx: AiContext = { sarvamKey: sarvamKey ?? "", anthropicKey: anthropicKey ?? null, fake: false };
+  // When Claude fails, patient text goes to a second company only if the operator has chosen that.
+  ctx.fallback = (Deno.env.get("PHYSIO_WRITING_FALLBACK") ?? "").trim().toLowerCase() === "sarvam";
+  // ANTHROPIC_MODEL sets one model for every task; PHYSIO_MODEL_NOTE, PHYSIO_MODEL_ASSIST and so on set one task.
   const model = Deno.env.get("ANTHROPIC_MODEL");
   if (model) ctx.anthropicModel = model;
+  const each: Partial<Record<AiTask, string>> = {};
+  for (const task of AI_TASKS) {
+    const chosen = (Deno.env.get(`PHYSIO_MODEL_${task.toUpperCase()}`) ?? "").trim();
+    if (chosen) each[task] = chosen;
+  }
+  if (Object.keys(each).length) ctx.anthropicModels = each;
   return ctx;
 }
+
+const AI_TASKS: AiTask[] = ["note", "plan", "document", "assist", "exercise", "day", "memory"];
 
 /** For every drafting route: builds the context and counts one generation against today's cap (not in fake mode). */
 async function startGeneration(req: Request, p: Practitioner): Promise<AiContext> {
   const fake = faking(req, p).ai;
   const ctx = await aiContext(fake);
-  if (!fake) await countGeneration(p.id, localDay(p.clinic.settings.timezone));
+  if (!fake) {
+    const day = localDay(p.clinic.settings.timezone);
+    await countGeneration(p.id, day);
+    ctx.onUsage = (used) => addAiUsage(p.clinic_id, p.id, day, used);
+  }
   return ctx;
 }
 
 // ---------------------------------------------------------------- health
 
 async function health() {
-  const [speech, writing] = await Promise.allSettled([activeSpeechProvider(), getSecret("anthropic_api_key")]);
+  const [speech, writing, errors] = await Promise.allSettled([activeSpeechProvider(), getSecret("anthropic_api_key"), errorsLastHour()]);
   return {
     ok: true,
     version: VERSION,
     speech_provider: speech.status === "fulfilled" ? speech.value : "unknown",
     writing_provider: writing.status === "fulfilled" ? (writing.value ? "anthropic" : "sarvam") : "unknown",
+    // Server errors logged in the last hour (null when the database could not be asked). The uptime check reads it.
+    errors_last_hour: errors.status === "fulfilled" ? errors.value : null,
   };
 }
 
@@ -1799,7 +1822,7 @@ async function portalOutcome(req: Request, patient: Row) {
  * request for their record, or to move to other software. Video and file contents are
  * not included; they are listed by name.
  */
-async function exportPatient(p: Practitioner, id: string) {
+async function exportPatient(p: Practitioner, id: string, quiet = false) {
   const patient = await loadPatient(p, id);
   const clinicId = p.clinic_id;
   const [sessions, planRow, documents, videos, files, progress, visits, people] = await Promise.all([
@@ -1817,7 +1840,7 @@ async function exportPatient(p: Practitioner, id: string) {
   }
   const sessionRows: Row[] = sessions.data ?? [];
   const transcripts = await Promise.all(sessionRows.map((s) => loadSegments(s.id as string).then(transcriptOf)));
-  await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.export", entity: "patient", entity_id: patient.id });
+  if (!quiet) await audit({ clinic_id: clinicId, practitioner_id: p.id, action: "patient.export", entity: "patient", entity_id: patient.id });
   return {
     exported_at: new Date().toISOString(),
     exported_by: p.name,
@@ -2648,6 +2671,8 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 1 && m === "PATCH") return (p) => patchClinic(req, p);
     if (n === 2 && b === "join-code" && m === "POST") return (p) => newClinicJoinCode(p);
     if (n === 2 && b === "activity" && m === "GET") return (p) => clinicActivity(url, p);
+    if (n === 2 && b === "export" && m === "GET") return (p) => exportClinic(url, p);
+    if (n === 2 && b === "close" && m === "POST") return (p) => closeClinic(req, p);
     if (n === 2 && b === "invites" && m === "GET") return (p) => listInvites(p);
     if (n === 2 && b === "invites" && m === "POST") return (p) => createInvite(req, p);
     if (n === 3 && b === "invites" && m === "DELETE") return (p) => deleteInvite(p, c);
@@ -2672,6 +2697,7 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
   if (a === "patients") {
     if (n === 1 && m === "GET") return (p) => listPatients(url, p);
     if (n === 1 && m === "POST") return (p) => createPatient(req, p);
+    if (n === 2 && b === "sample" && m === "POST") return (p) => createSamplePatient(p);
     if (n === 2 && m === "GET") return (p) => patientDetail(p, b);
     if (n === 2 && m === "PATCH") return (p) => patchPatient(req, p, b);
     if (n === 2 && m === "DELETE") return (p) => deletePatient(p, b);
@@ -2715,7 +2741,172 @@ function signedInRoute(req: Request, url: URL, route: string[]): SignedInHandler
     if (n === 2 && m === "DELETE") return (p) => deleteVideo(p, b);
   }
   if (a === "day-summary" && n === 1 && m === "POST") return (p) => daySummary(req, p);
+  if (a === "feedback" && n === 1 && m === "POST") return (p) => sendFeedback(req, p);
   return null;
+}
+
+// ---------------------------------------------------------------- practice patient, feedback, whole-clinic export and closing
+
+const SAMPLE_NAME = "Sample Patient";
+
+/**
+ * A practice record made of invented data, so a new person can open a note, edit it, sign it
+ * and build a plan before seeing a real patient. One for each person; asking again returns it.
+ */
+async function createSamplePatient(p: Practitioner) {
+  const { data: found, error: findError } = await db().from("physio_patients").select("*").eq("clinic_id", p.clinic_id).eq("practitioner_id", p.id).eq("is_sample", true).limit(1);
+  if (findError) throw dbFail("sample patient read", findError);
+  if (found?.length) {
+    const { data: last } = await db().from("physio_sessions").select("id").eq("clinic_id", p.clinic_id).eq("patient_id", found[0].id).order("created_at", { ascending: false }).limit(1);
+    return { patient: patientShape(found[0]), session_id: last?.[0]?.id ?? null, created: false };
+  }
+  const { data: patient, error } = await db()
+    .from("physio_patients")
+    .insert({
+      name: SAMPLE_NAME,
+      condition: "Left knee pain (invented record for practice)",
+      clinic_id: p.clinic_id,
+      created_by: p.id,
+      practitioner_id: p.id,
+      memory: normaliseMemory(null),
+      is_sample: true,
+    })
+    .select("*")
+    .single();
+  if (error) throw dbFail("sample patient insert", error);
+  const format = await resolveFormat(p.clinic_id, "followup");
+  const transcript = FAKE_TRANSCRIPT_LINES.join(" ");
+  const draft = fakeNote({ format, transcript, patient: briefOf(patient), mode: "dictation" });
+  const { data: session, error: sessionError } = await db()
+    .from("physio_sessions")
+    .insert({
+      clinic_id: p.clinic_id,
+      patient_id: patient.id,
+      practitioner_id: p.id,
+      mode: "dictation",
+      format_id: format.id,
+      format,
+      status: "drafted",
+      consent: null,
+      session_date: localDay(p.clinic.settings.timezone),
+      note: normaliseNote(draft.note, format),
+      needs_review: draft.needs_review,
+      visit_summary: draft.visit_summary,
+      llm_provider: "fake",
+      llm_model: "sample",
+    })
+    .select("id")
+    .single();
+  if (sessionError) throw dbFail("sample session insert", sessionError);
+  const { error: segmentError } = await db().from("physio_segments").insert({ session_id: session.id, seq: 0, start_ms: 0, dur_ms: 0, text: transcript, provider: "fake" });
+  if (segmentError) throw dbFail("sample transcript insert", segmentError);
+  await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "patient.create", entity: "patient", entity_id: patient.id, meta: { sample: true } });
+  return { patient: patientShape(patient), session_id: session.id, created: true };
+}
+
+const FEEDBACK_A_DAY = 20;
+
+async function sendFeedback(req: Request, p: Practitioner) {
+  const body = await readJson(req);
+  const text = typeof body.text === "string" ? body.text.trim().slice(0, 4000) : "";
+  if (text.length < 3) throw bad("Write a few words first.");
+  const page = typeof body.page === "string" ? body.page.replace(/[^a-z/_-]/gi, "").slice(0, 60) : "";
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const { count, error: countError } = await db().from("physio_feedback").select("id", { count: "exact", head: true }).eq("practitioner_id", p.id).gte("created_at", since);
+  if (countError) throw dbFail("feedback count", countError);
+  if ((count ?? 0) >= FEEDBACK_A_DAY) throw new HttpError(429, "daily_limit", "Thank you, that is the limit for one day. Please send the rest tomorrow.");
+  const { error } = await db().from("physio_feedback").insert({ clinic_id: p.clinic_id, practitioner_id: p.id, role: p.role, page, body: text, version: VERSION });
+  if (error) throw dbFail("feedback insert", error);
+  return { ok: true };
+}
+
+const EXPORT_PAGE = 20;
+
+/**
+ * Everything the clinic holds, a page of patients at a time (the app joins the pages into one file).
+ * Files and videos are listed by name; their contents are downloaded from each patient's record.
+ */
+async function exportClinic(url: URL, p: Practitioner) {
+  requireOwner(p);
+  const offset = Math.max(0, Math.floor(Number(url.searchParams.get("offset") ?? 0)) || 0);
+  const { data: ids, error, count } = await db()
+    .from("physio_patients")
+    .select("id", { count: "exact" })
+    .eq("clinic_id", p.clinic_id)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+    .range(offset, offset + EXPORT_PAGE - 1);
+  if (error) throw dbFail("clinic export read", error);
+  const patients = [];
+  // A few at a time: each patient is a dozen reads.
+  for (let i = 0; i < (ids ?? []).length; i += 4) {
+    patients.push(...(await Promise.all((ids ?? []).slice(i, i + 4).map((row) => exportPatient(p, row.id as string, true)))));
+  }
+  const total = count ?? offset + patients.length;
+  const next = offset + patients.length < total && patients.length > 0 ? offset + patients.length : null;
+  const answer: Row = { total, offset, next_offset: next, patients };
+  if (offset === 0) {
+    const { data: people, error: peopleError } = await db().from("physio_practitioners").select("name,email,role,suspended_at,created_at").eq("clinic_id", p.clinic_id).order("created_at", { ascending: true });
+    if (peopleError) throw dbFail("clinic export people", peopleError);
+    answer.exported_at = new Date().toISOString();
+    answer.exported_by = p.name;
+    answer.clinic = { name: p.clinic.name, settings: p.clinic.settings };
+    answer.people = (people ?? []).map((m: Row) => ({ name: m.name, email: m.email, role: m.role, access_off: Boolean(m.suspended_at), joined: m.created_at }));
+    await audit({ clinic_id: p.clinic_id, practitioner_id: p.id, action: "clinic.export", entity: "clinic", entity_id: p.clinic_id, meta: { patients: total } });
+  }
+  return answer;
+}
+
+const sameName = (v: unknown) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().toLowerCase() : "");
+
+/**
+ * The owner closes the clinic: every record, file, video, invite and account of the clinic is deleted.
+ * It cannot be undone. The clinic row goes first (everything that hangs from it goes with it), then the
+ * stored files, then the sign-in accounts. What is kept: that the clinic existed and when it was closed.
+ */
+async function closeClinic(req: Request, p: Practitioner) {
+  requireOwner(p);
+  const body = await readJson(req);
+  if (!sameName(body.confirm) || sameName(body.confirm) !== sameName(p.clinic.name)) throw bad("Type the clinic's name exactly as it is shown to confirm.");
+  const clinicId = p.clinic_id;
+  const [members, videos, files, patients] = await Promise.all([
+    db().from("physio_practitioners").select("id").eq("clinic_id", clinicId),
+    db().from("physio_videos").select("storage_path").eq("clinic_id", clinicId),
+    db().from("physio_files").select("storage_path").eq("clinic_id", clinicId),
+    db().from("physio_patients").select("id", { count: "exact", head: true }).eq("clinic_id", clinicId),
+  ]);
+  for (const [what, r] of [["people", members], ["videos", videos], ["files", files], ["patients", patients]] as const) {
+    if (r.error) throw dbFail(`close clinic ${what} read`, r.error);
+  }
+  const ids = (members.data ?? []).map((m) => m.id as string);
+  const { data: closure, error: closureError } = await db()
+    .from("physio_closures")
+    .insert({ clinic_id: clinicId, clinic_name: p.clinic.name, people: ids.length, patients: patients.count ?? 0 })
+    .select("id")
+    .single();
+  if (closureError) throw dbFail("closure insert", closureError);
+  const { error } = await db().from("physio_clinics").delete().eq("id", clinicId);
+  if (error) {
+    await db().from("physio_closures").delete().eq("id", closure.id);
+    throw dbFail("clinic delete", error);
+  }
+  await Promise.all([
+    removeStoredVideos((videos.data ?? []).map((v) => v.storage_path)),
+    removeStoredFiles((files.data ?? []).map((f) => f.storage_path)),
+    db().from("physio_audit").delete().eq("clinic_id", clinicId),
+    ids.length ? db().from("physio_day_summaries").delete().in("practitioner_id", ids) : Promise.resolve(),
+  ]);
+  let left = 0;
+  for (const id of ids) {
+    forgetPractitioner(id);
+    const { error: userError } = await db().auth.admin.deleteUser(id);
+    if (userError && (userError as { status?: number }).status !== 404) left++;
+  }
+  if (left) {
+    console.error(`close clinic: ${left} sign-in account(s) could not be deleted`);
+    await db().from("physio_closures").update({ users_left: left }).eq("id", closure.id);
+  }
+  return { ok: true, closed: true };
 }
 
 async function handle(req: Request, url: URL, route: string[]): Promise<Response> {
@@ -2784,18 +2975,23 @@ async function answer(req: Request): Promise<Response> {
     return await handle(req, url, route);
   } catch (err) {
     if (err instanceof HttpError) {
-      if (err.status >= 500) console.error(`${req.method} ${loggable(route)} -> ${err.status} ${err.code}`);
+      if (err.status >= 500) {
+        console.error(`${req.method} ${loggable(route)} -> ${err.status} ${err.code}`);
+        await logError({ method: req.method, route: loggable(route), status: err.status, code: err.code, version: VERSION });
+      }
       return fail(err.status, err.code, err.message);
     }
     const name = err instanceof Error ? err.name : "Error";
     if (name === "TimeoutError" || name === "AbortError") {
       console.error(`${req.method} ${loggable(route)} -> 504 upstream_timeout`);
+      await logError({ method: req.method, route: loggable(route), status: 504, code: "upstream_timeout", version: VERSION });
       return fail(504, "upstream_timeout", "The AI service took too long to answer. Try again.");
     }
     // The log gets the error's name and where in the code it was thrown, never its message:
     // a message can quote what it failed on (a JSON parse error quotes the text, for example).
     const at = err instanceof Error ? (err.stack ?? "").split("\n").find((l) => l.trim().startsWith("at "))?.trim().slice(0, 200) ?? "" : "";
     console.error(`${req.method} ${loggable(route)} -> 500 ${name} ${at}`);
+    await logError({ method: req.method, route: loggable(route), status: 500, code: name, version: VERSION });
     return fail(500, "server_error", "Something went wrong on the server. Try again.");
   }
 }

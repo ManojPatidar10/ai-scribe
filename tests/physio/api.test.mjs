@@ -1039,6 +1039,10 @@ test("organisation: settings, invites, own patients, front desk, schedule, hand-
   expectError(await D.get(`/patients/${ids.patientA}`), 403, "forbidden", "The front desk cannot open a patient's record");
   expectError(await D.post("/sessions", { patient_id: ids.patientA, mode: "dictation", format_id: "initial" }), 403, "forbidden", "The front desk cannot start a session");
   expectError(await D.get("/formats"), 403, "forbidden", "The front desk cannot reach clinical routes");
+  expectError(await D.post("/patients/sample"), 403, "forbidden", "The front desk cannot make a practice patient");
+  expectOk(await D.post("/feedback", { text: "The schedule is easy to read.", page: "/schedule" }), "The front desk can send feedback");
+  expectError(await T.get("/clinic/export"), 403, "forbidden", "Only the owner can download the whole clinic");
+  expectError(await T.post("/clinic/close", { confirm: "anything" }), 403, "forbidden", "Only the owner can close the clinic");
   expectError(await D.post("/patients", { name: `Desk Patient ${tag}` }), 400, "bad_request", "The front desk must name the patient's therapist");
   const deskPatient = expectOk(await D.post("/patients", { name: `Desk Patient ${tag}`, phone: "0400 000 000", condition: "Knee pain", practitioner_id: therapistId }), "The front desk can add a patient for a therapist").patient;
   assert.equal(deskPatient.memory, undefined, "The front desk gets contact details back, not the record");
@@ -1193,6 +1197,60 @@ test("outcome measures: recorded in clinic, scored by the patient, kept with the
   expectError(await B.client.post(at, { measure: "pain", score: 1 }), 404, "not_found", "Another clinic cannot add a record");
   expectOk(await C.client.del(`/outcomes/${fromPatient[0].id}`), "A record can be deleted");
   assert.equal(expectOk(await C.client.get(`/patients/${patient.id}`), "GET /patients/:id works").outcomes.length, 2, "The deleted record is gone");
+});
+
+test("running the service: practice patient, feedback, whole-clinic download, closing the clinic", async () => {
+  const health = expectOk(await createClient({ base: BASE }).get("/health"), "GET /health works");
+  assert.ok(health.errors_last_hour === null || Number.isInteger(health.errors_last_hour), "/health says how many server errors were logged in the last hour");
+
+  const C = await createSignedInAccount(BASE, { onResult: countAuth });
+  // Practice patient: invented, one for each person, an ordinary record in every other way.
+  const made = expectOk(await C.client.post("/patients/sample"), "A practice patient can be made");
+  assert.equal(made.created, true, "The first call makes it");
+  assert.equal(made.patient.sample, true, "The record says it is a practice patient");
+  assert.match(made.patient.condition, /invented/i, "Its main problem says the record is invented");
+  const again = expectOk(await C.client.post("/patients/sample"), "Asking again works");
+  assert.equal(again.created, false, "Asking again makes no second one");
+  assert.equal(again.patient.id, made.patient.id, "The same practice patient comes back");
+  assert.equal(again.session_id, made.session_id, "With the same session");
+  const draft = expectOk(await C.client.get(`/sessions/${made.session_id}`), "The practice session opens").session;
+  assert.equal(draft.status, "drafted", "The practice session has a draft note waiting to be signed");
+  assert.ok(draft.note.sections.some((s) => s.lines.length), "The draft note has content");
+  assert.ok(draft.segments.length === 1 && draft.segments[0].text.length > 50, "The practice session has a transcript");
+  expectOk(await C.client.post(`/sessions/${made.session_id}/sign`), "The practice note can be signed like any other");
+  const real = expectOk(await C.client.post("/patients", { name: `Export Patient ${randomTag(6)}`, condition: "Shoulder pain" }), "A patient can be added").patient;
+  assert.equal(real.sample, false, "An ordinary patient is not marked as practice");
+
+  // Feedback.
+  expectError(await C.client.post("/feedback", { text: " " }), 400, "bad_request", "Empty feedback answers 400");
+  expectError(await C.client.post("/feedback", {}), 400, "bad_request", "Feedback needs text");
+  expectOk(await C.client.post("/feedback", { text: "The draft note missed the exercises.", page: "/sessions/:id" }), "Feedback is accepted");
+
+  // Everything the clinic holds, in pages.
+  const all = expectOk(await C.client.get("/clinic/export"), "The owner can download the whole clinic");
+  expectShape(all, { total: "number", offset: "number", patients: "array", people: "array", clinic: "object", exported_at: "string", exported_by: "string" }, "clinic export");
+  assert.equal(all.total, 2, "Both patients are counted");
+  assert.equal(all.next_offset, null, "A small clinic fits in one page");
+  assert.equal(all.people.length, 1, "The clinic's people are listed");
+  assert.equal(all.people[0].email, C.account.email, "With their email address");
+  const sampleOut = all.patients.find((x) => x.patient.id === made.patient.id);
+  assert.ok(sampleOut && sampleOut.sessions.length === 1 && sampleOut.sessions[0].transcript.length > 50, "Each patient comes with sessions and transcripts");
+  assert.ok(sampleOut.sessions[0].signed_at, "And with what was signed");
+  assert.equal(sampleOut.patient.share_token, undefined, "The private link is left out");
+  const later = expectOk(await C.client.get("/clinic/export?offset=2"), "A page past the end works");
+  assert.deepEqual([later.patients.length, later.next_offset, later.people], [0, null, undefined], "It is empty and carries no clinic header");
+
+  // Closing the clinic deletes everything and ends every sign-in.
+  const clinicName = expectOk(await C.client.get("/clinic"), "GET /clinic works").clinic.name;
+  expectError(await C.client.post("/clinic/close", {}), 400, "bad_request", "Closing needs the clinic's name");
+  expectError(await C.client.post("/clinic/close", { confirm: clinicName + " x" }), 400, "bad_request", "A wrong name closes nothing");
+  expectOk(await C.client.get(`/patients/${real.id}`), "The patient is still there after a refused close");
+  const closed = expectOk(await C.client.post("/clinic/close", { confirm: `  ${clinicName.toUpperCase()} ` }), "The owner can close the clinic by typing its name");
+  assert.equal(closed.closed, true, "The answer says it is closed");
+  const after = await C.client.get("/me");
+  assert.equal(after.status, 401, `A closed clinic's sign-in no longer works; got ${after.status}`);
+  const back = await createClient({ base: BASE, onResult: countAuth }).post("/auth/login", { email: C.account.email, password: C.account.password });
+  assert.ok(back.status === 400 || back.status === 401, `The account cannot sign in again; got ${back.status}`);
 });
 
 test("google sign-in: the provider check answers, and a code that Google did not give is refused", async () => {

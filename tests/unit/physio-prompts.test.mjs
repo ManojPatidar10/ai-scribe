@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findBuiltin } from "../../supabase/functions/physio/formats.ts";
 import {
-  ASSIST_SYSTEM_PROMPT, buildAssistUserPrompt, buildDaySummaryUserPrompt, buildDocumentUserPrompt, buildExerciseUserPrompt,
+  ASSIST_PIECE, ASSIST_SYSTEM_PROMPT, ASSIST_TRANSCRIPT_LIMIT, buildAssistUserParts, buildAssistUserPrompt, buildDaySummaryUserPrompt, buildDocumentUserPrompt, buildExerciseUserPrompt,
   buildMemoryUserPrompt, buildNoteUserPrompt, buildPlanUserPrompt, clinicalNumbers, DAY_SUMMARY_SYSTEM_PROMPT, diagnosisWarnings,
   DOCUMENT_SYSTEM_PROMPT, EXERCISE_NOT_RECOGNISED, EXERCISE_SYSTEM_PROMPT, finishDaySummary, groundingWarnings, isEmptyNote,
   medicineNames, MEMORY_SYSTEM_PROMPT, normaliseAssist, normaliseDaySummary, normaliseDocument, normaliseExercise, normaliseMemory,
@@ -313,4 +313,26 @@ test("planGroundingWarnings: exercises, dosage, goals and diagnosis must be in t
   assert.ok(w.some((x) => x.includes("Run a marathon")));
   assert.ok(w.some((x) => x.includes("Sit to stand") && x.includes("4 sets")));
   assert.ok(w.some((x) => x.includes("Nordic curls") && x.includes("not named")));
+});
+
+test("the live assistant's prompt is cut into blocks that repeat exactly as the transcript grows", () => {
+  const words = (n) => Array.from({ length: n }, (_, i) => `word${i}`).join(" ");
+  const base = { format: followup, patient: { name: "A" } };
+  // Short: one block, identical to the plain prompt.
+  assert.deepEqual(buildAssistUserParts({ ...base, transcript: "hello there" }), [buildAssistUserPrompt({ ...base, transcript: "hello there" })]);
+  const early = { ...base, transcript: words(2600) };
+  const later = { ...base, transcript: words(4400) };
+  const a = buildAssistUserParts(early);
+  const b = buildAssistUserParts(later);
+  assert.ok(a.length >= 3 && b.length > a.length, `${a.length} then ${b.length} blocks`);
+  // Nothing is lost or added by cutting.
+  assert.equal(a.join(""), buildAssistUserPrompt(early));
+  assert.equal(b.join(""), buildAssistUserPrompt(later));
+  // Every block of the earlier call but its last is sent again unchanged, in the same place.
+  assert.deepEqual(b.slice(0, a.length - 1), a.slice(0, -1));
+  for (const part of b.slice(0, -1)) assert.ok(part.length <= ASSIST_PIECE + 2000 && /\s$/.test(part), "a cut falls after a space");
+  assert.match(b.at(-1), /Write the suggestions JSON now\.$/);
+  // A clipped transcript loses its middle, so nothing repeats: one block.
+  assert.equal(buildAssistUserParts({ ...base, transcript: "x ".repeat(ASSIST_TRANSCRIPT_LIMIT) }).length, 1);
+  assert.equal(typeof ASSIST_SYSTEM_PROMPT, "string");
 });

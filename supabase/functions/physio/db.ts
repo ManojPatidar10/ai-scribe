@@ -257,3 +257,61 @@ export async function countGeneration(practitionerId: string, day: string = utcD
   const totals = await addUsage(practitionerId, 0, 1, day);
   if (totals.generations > DAILY_GENERATIONS) throw dailyLimit("drafting (400 a day)");
 }
+
+// ---------------------------------------------------------------- operator records
+
+export interface AiUsageRow {
+  task: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+/** Counts one paid model call (token numbers only). A failure here never stops the work. */
+export async function addAiUsage(clinicId: string, practitionerId: string, day: string, u: AiUsageRow): Promise<void> {
+  try {
+    const { error } = await db().rpc("physio_add_ai_usage", {
+      p_day: day,
+      p_clinic: clinicId,
+      p_practitioner: practitionerId,
+      p_task: u.task,
+      p_model: u.model,
+      p_in: u.input_tokens,
+      p_out: u.output_tokens,
+      p_cache_read: u.cache_read_tokens,
+      p_cache_write: u.cache_write_tokens,
+    });
+    if (error) console.error(`physio_add_ai_usage failed: ${error.code ?? "?"}`);
+  } catch (_) {
+    console.error("physio_add_ai_usage failed");
+  }
+}
+
+/** Writes one server error to the log table: the route pattern and the code, never content. Never throws. */
+export async function logError(entry: { method: string; route: string; status: number; code: string; version: string }): Promise<void> {
+  try {
+    const { error } = await db().from("physio_errors").insert({
+      method: entry.method.slice(0, 10),
+      route: entry.route.slice(0, 120),
+      status: entry.status,
+      code: entry.code.slice(0, 60),
+      version: entry.version,
+    });
+    if (error) console.error(`error log failed: ${error.code ?? "?"}`);
+  } catch (_) {
+    console.error("error log failed");
+  }
+}
+
+/** How many server errors were logged in the last hour, or null when that could not be read. */
+export async function errorsLastHour(): Promise<number | null> {
+  try {
+    const since = new Date(Date.now() - 3_600_000).toISOString();
+    const { count, error } = await db().from("physio_errors").select("id", { count: "exact", head: true }).gte("at", since);
+    return error ? null : count ?? 0;
+  } catch (_) {
+    return null;
+  }
+}

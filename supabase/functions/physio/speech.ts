@@ -1,16 +1,16 @@
 // Speech to text for one audio chunk (16 kHz mono WAV, at most 30 seconds).
 //
 //   - Soniox when Vault holds `soniox_api_key`.
-//   - Otherwise Sarvam (`en-IN`), and Sarvam is also the fallback for any chunk that
-//     Soniox fails on.
+//   - Otherwise Sarvam (`en-IN`). With a Soniox key stored, a chunk Soniox fails on is
+//     reported as failed (the app keeps it and sends it again); it goes to Sarvam only
+//     when PHYSIO_SPEECH_FALLBACK=sarvam, so audio is not sent to a second company unasked.
 //   - For test clinics in fake mode: a canned line, no paid call.
 //
 // The audio is passed to the speech service and never stored here. What we upload to
 // Soniox is deleted again before this function returns, whether or not it worked.
 //
 // The Soniox client is written from their API reference and has not been run against
-// the live service (no key yet), so it is small and trusts nothing: any surprise throws
-// and the Sarvam fallback takes over.
+// the live service (no key yet), so it is small and trusts nothing: any surprise throws.
 
 import { HttpError, parseWav } from "../scribe/util.ts";
 import { speechToText } from "../scribe/sarvam.ts";
@@ -175,6 +175,8 @@ export async function transcribe(wav: Uint8Array, opts: TranscribeOptions = {}):
     } catch (err) {
       sonioxFailure = err instanceof HttpError ? err : sonioxError(0, "request");
     }
+    // A patient's audio goes to a second company only if the operator has chosen that (PHYSIO_SPEECH_FALLBACK=sarvam).
+    if ((Deno.env.get("PHYSIO_SPEECH_FALLBACK") ?? "").trim().toLowerCase() !== "sarvam") throw sonioxFailure;
   }
 
   const sarvamKey = await getSecret("sarvam_api_key");

@@ -1,0 +1,64 @@
+# Asks the live backend and the site every 15 minutes whether they are up.
+#
+# The run fails (and GitHub emails whoever last changed this schedule, if their Actions
+# notifications are on) when:
+#   - the backend's /health does not answer "ok" after three tries, or
+#   - the backend logged more than MAX_ERRORS server errors in the last hour, or
+#   - the app's page does not load.
+#
+# No secrets are used: /health is public and holds no clinic data.
+# GitHub may start a scheduled run a few minutes late, and switches schedules off in a
+# repository with no activity for 60 days.
+name: Physio uptime check
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: physio-uptime
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      API: https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio/health?forceFunctionRegion=ap-southeast-2
+      SITE: https://ai-scribe-alpha-nine.vercel.app/physio/
+      MAX_ERRORS: "10"
+    steps:
+      - name: Ask the backend and the site
+        run: |
+          set -u
+          problems=""
+          body=""
+          for try in 1 2 3; do
+            if body=$(curl -sS --max-time 20 "$API"); then
+              if [ "$(printf '%s' "$body" | jq -r '.ok // false' 2>/dev/null)" = "true" ]; then break; fi
+            fi
+            body=""
+            sleep 20
+          done
+          if [ -z "$body" ]; then
+            problems="$problems\n- The backend did not answer ok in three tries."
+          else
+            version=$(printf '%s' "$body" | jq -r '.version // "?"')
+            errors=$(printf '%s' "$body" | jq -r '.errors_last_hour // "unknown"')
+            echo "Backend ok: version $version, server errors in the last hour: $errors"
+            case "$errors" in
+              ''|*[!0-9]*) ;;
+              *) if [ "$errors" -gt "$MAX_ERRORS" ]; then problems="$problems\n- $errors server errors were logged in the last hour (limit $MAX_ERRORS). See the physio_errors table."; fi ;;
+            esac
+          fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$SITE" || echo 000)
+          echo "Site answered $code"
+          if [ "$code" != "200" ]; then problems="$problems\n- The app's page answered $code."; fi
+          if [ -n "$problems" ]; then
+            printf 'AI Scribe Physio needs attention:%b\n' "$problems" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "All good." >> "$GITHUB_STEP_SUMMARY"

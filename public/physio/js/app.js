@@ -4,6 +4,7 @@ import { api, auth } from "/physio/js/api.js";
 import { Busy, navigate, Notice, toast, ToastHost, useRoute } from "/physio/js/ui.js";
 import { outbox } from "/physio/js/outbox.js";
 import { takeGoogleReturn } from "/physio/js/google.js";
+import { FeedbackButton } from "/physio/js/feedback.js";
 
 outbox.tidy();
 
@@ -148,7 +149,15 @@ function Frame({ nav, children }) {
         </nav>
       </div>
     </header>
-    <main>${children}</main></div>`;
+    <main>
+      ${children}
+      <footer class="frame-foot no-print">
+        <${FeedbackButton} />
+        <a href="/physio/data" target="_blank" rel="noopener">Where your data goes</a>
+        <a href="/physio/privacy" target="_blank" rel="noopener">Privacy</a>
+        <a href="/physio/terms" target="_blank" rel="noopener">Terms</a>
+      </footer>
+    </main></div>`;
 }
 
 /**
