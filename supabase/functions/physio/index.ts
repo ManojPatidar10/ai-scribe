@@ -115,7 +115,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.11.0";
+const VERSION = "physio-1.11.1";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;

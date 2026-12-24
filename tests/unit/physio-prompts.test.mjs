@@ -36,7 +36,7 @@ test("every system prompt carries the shared safety rules and asks for one JSON 
   }
   assert.match(NOTE_SYSTEM_PROMPT, /"dictation"/);
   assert.match(NOTE_SYSTEM_PROMPT, /no speaker labels/);
-  assert.match(NOTE_SYSTEM_PROMPT, /"lines": \[\]/);
+  assert.match(NOTE_SYSTEM_PROMPT, /"sections" is one object/);
   assert.match(NOTE_SYSTEM_PROMPT, /Never write filler such as "Not discussed"/);
   assert.match(NOTE_SYSTEM_PROMPT, /visit_summary/);
   assert.match(PLAN_SYSTEM_PROMPT, /lightest load to the heaviest/);
@@ -58,7 +58,7 @@ test("the note prompt lists the format's sections in order and fences the transc
   assert.match(p, /Recording mode: live/);
   assert.match(p, /On warfarin/);
   assert.equal((p.match(/<\/transcript>/g) ?? []).length, 1, "the transcript cannot close its own fence");
-  assert.match(p, /"sections":\[\{"key":"subjective","lines":\[\]\}/);
+  assert.match(p, /"sections":\{"subjective":\[\],"objective":\[\]/);
   assert.match(buildNoteUserPrompt({ format: followup, mode: "dictation", patient: { name: "A" }, transcript: "x" }), /Recording mode: dictation/);
 });
 

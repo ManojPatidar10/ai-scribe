@@ -209,6 +209,30 @@ test("callModel: Claude out of credit says so, asks once, and record text never 
   assert.ok(logged.some((l) => /invalid_request_error/.test(l)) && !logged.some((l) => /Margaret/.test(l)));
 });
 
+test("generateNote: every section survives, in the layouts Claude has used", async () => {
+  const all = { subjective: ["Pain 3/10"], objective: ["L knee flexion 120°"], treatment: ["Step ups"], assessment: ["Improving"], plan: ["Sit to stand 3 x 10, twice a day"] };
+  const { subjective, ...rest } = all;
+  const layouts = [
+    all, // what the prompt asks for
+    [{ key: "subjective", lines: subjective, ...rest }], // real reply, 24 Dec 2026: one item holding all
+    Object.entries(all).map(([key, lines]) => ({ key, lines })),
+  ];
+  for (const sections of layouts) {
+    calls = [];
+    stub(claude({ sections, visit_summary: "", needs_review: [] }));
+    const r = await generateNote({ sarvamKey: "", anthropicKey: "k" }, { format: followup, transcript, patient, mode: "live" });
+    assert.deepEqual(Object.fromEntries(r.value.note.sections.map((s) => [s.key, s.lines])), all);
+    assert.ok(!r.value.needs_review.some((l) => /could not be placed/.test(l)));
+  }
+  assert.deepEqual(JSON.parse(calls[0].body.messages[0].content[0].text.split("\n").at(-1)).sections, { subjective: [], objective: [], treatment: [], assessment: [], plan: [] });
+});
+
+test("generateNote: a line with no section to go to is reported, not dropped in silence", async () => {
+  stub(claude({ sections: { subjective: ["Pain 3/10"], findings: ["L knee flexion 120°"] }, visit_summary: "", needs_review: [] }));
+  const r = await generateNote({ sarvamKey: "", anthropicKey: "k" }, { format: followup, transcript, patient, mode: "live" });
+  assert.match(r.value.needs_review[0], /could not be placed/);
+});
+
 test("callModel: token counts are reported for each paid call, and a failing recorder stops nothing", async () => {
   const seen = [];
   const reply = () => ({ body: { model: "claude-haiku-5-5-20261001", content: [{ type: "text", text: "{}" }], usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 5600, cache_creation_input_tokens: 78 } } });

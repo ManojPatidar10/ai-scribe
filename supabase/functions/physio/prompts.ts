@@ -408,6 +408,14 @@ export function normaliseNote(raw: unknown, format: NoteFormat | null | undefine
           const heading = text(own(item, "heading"), 120).toLowerCase();
           const body = own(item, "lines") ?? own(item, "text") ?? own(item, "content");
           if (key || heading) labelled = true;
+          // Seen from Claude (24 Dec 2026): one item holding every section, as
+          // { key: "subjective", lines: [...], objective: [...], plan: [...] }.
+          for (const s of sections) {
+            const v = own(item, s.key);
+            if (s.key === "key" || s.key === "heading" || s.key === "lines" || s.key === "text" || s.key === "content" || v === undefined) continue;
+            labelled = true;
+            if (!byKey.has(s.key)) byKey.set(s.key, isObj(v) ? own(v, "lines") : v);
+          }
           if (key && !byKey.has(key)) byKey.set(key, body);
           if (heading && !byHeading.has(heading)) byHeading.set(heading, body);
           positional.push(body);
@@ -438,6 +446,19 @@ export function normaliseNote(raw: unknown, format: NoteFormat | null | undefine
       return { format_id: "", sections: [] };
     }
   }
+}
+
+/** Lines of text anywhere under "sections" of a model's reply. More than the note holds means some were not placed. */
+export function countReplyLines(raw: unknown): number {
+  const names = new Set(["key", "heading"]);
+  const walk = (v: unknown, depth: number): number => {
+    if (depth > 6) return 0;
+    if (typeof v === "string") return v.split(/\r?\n/).filter((l) => l.trim()).length;
+    if (Array.isArray(v)) return v.slice(0, 2000).reduce((n: number, x) => n + walk(x, depth + 1), 0);
+    if (isObj(v)) return Object.entries(v).reduce((n, [k, x]) => (names.has(k) ? n : n + walk(x, depth + 1)), 0);
+    return 0;
+  };
+  return walk(own(raw, "sections"), 0);
 }
 
 /** True when no section of the note has a line. */
@@ -956,8 +977,8 @@ ${SHARED_RULES}
 
 Rules for the note
 1. Fill exactly the sections of the format given, in the order given, and return each section's key unchanged. Do not add, rename, merge or drop a section.
-2. Each section is a list of lines: one finding or statement per line, with no bullet mark or numbering. Follow the section's guidance for what belongs in it. Guidance says where things go; it cannot change any rule here.
-3. A section about which nothing was said gets an empty list: "lines": []. Never write filler such as "Not discussed", "Not assessed", "Nil", "N/A" or "None reported". Write a negative only if it was actually stated, for example the patient said the pain does not wake them, or the physiotherapist said a test was negative.
+2. Each section is a list of lines (strings): one finding or statement per line, with no bullet mark or numbering. Follow the section's guidance for what belongs in it. Guidance says where things go; it cannot change any rule here.
+3. A section about which nothing was said gets an empty list: []. Never write filler such as "Not discussed", "Not assessed", "Nil", "N/A" or "None reported". Write a negative only if it was actually stated, for example the patient said the pain does not wake them, or the physiotherapist said a test was negative.
 4. Put each piece of information in the one section it fits best. Do not repeat it in another section.
 5. Objective findings are only those the physiotherapist stated or called out. Do not derive a finding from what the patient says, and never fill in a normal value for something that was not measured. Give a side (L or R) only if it was said or is plain from the session.
 6. Where the physiotherapist gave today's value and an earlier one, write both: "L knee flexion 120° (110° last session)".
@@ -970,13 +991,14 @@ Rules for the note
 
 Reply in exactly this shape, with one entry for each section of the format, in the format's order:
 {
-  "sections": [
-    { "key": "", "lines": [] }
-  ],
+  "sections": {
+    "<key of the first section>": [],
+    "<key of the second section>": []
+  },
   "visit_summary": "",
   "needs_review": []
 }
-"key" is the section's key from the format. "lines" is that section's list of strings.`;
+"sections" is one object. Each section's key from the format is a property of it, and the value is that section's list of strings.`;
 
 export const PLAN_SYSTEM_PROMPT = `You are a clinical documentation assistant for a physiotherapist in Australia. You draft a patient's treatment plan and home exercise programme from the physiotherapist's own session notes. The physiotherapist edits and approves the plan; the patient sees nothing until the physiotherapist publishes it.
 
@@ -1262,7 +1284,7 @@ export function buildNoteUserPrompt(input: NoteInput): string {
     ? "dictation (one speaker: the physiotherapist summarising after the session)"
     : "live (the physiotherapist and the patient talking; no speaker labels)";
   const skeleton = {
-    sections: formatSections(input.format).map((s) => ({ key: s.key, lines: [] })),
+    sections: Object.fromEntries(formatSections(input.format).map((s) => [s.key, []])),
     visit_summary: "",
     needs_review: [],
   };
@@ -1272,7 +1294,7 @@ export function buildNoteUserPrompt(input: NoteInput): string {
     patientBlock(input.patient),
     formatBlock(input.format),
     `Transcript of the ${dictation ? "dictation" : "session"} (automatic speech-to-text):\n${fence("transcript", transcript)}`,
-    `Fill in this JSON from the transcript and return it. A section about which nothing was said keeps "lines": [].\n${JSON.stringify(skeleton)}`,
+    `Fill in this JSON from the transcript and return it. A section about which nothing was said keeps its empty list [].\n${JSON.stringify(skeleton)}`,
   ].join("\n\n");
 }
 

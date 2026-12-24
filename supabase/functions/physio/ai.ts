@@ -20,6 +20,7 @@ import type {
   Note, NoteInput, PatientMemory, Plan, PlanInput,
 } from "./prompts.ts";
 import {
+  countReplyLines,
   ASSIST_SYSTEM_PROMPT, buildAssistUserParts, buildDaySummaryUserPrompt, buildDocumentUserPrompt, buildExerciseUserPrompt,
   buildMemoryUserPrompt, buildNoteUserPrompt, buildPlanUserPrompt, clipTranscript, countWords, DAY_SUMMARY_SYSTEM_PROMPT,
   diagnosisWarnings, DOCUMENT_LABELS, DOCUMENT_SYSTEM_PROMPT, EMPTY_NOTE_NUDGE, emptyNote, emptyPlan, EXERCISE_NOT_RECOGNISED,
@@ -384,9 +385,6 @@ export async function generateNote(ctx: AiContext, input: NoteInput): Promise<Ge
   const prompt = buildNoteUserPrompt({ ...input, transcript, mode: input.mode === "dictation" ? "dictation" : "live" });
   let reply = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt, 4000, "note");
   let draft = readNote(reply.data, input);
-  if (words > EMPTY_NOTE_RETRY_WORDS && draft.note.sections.filter((x) => x.lines.length).length < 2) {
-    console.error(`physio ai: a long transcript filled fewer than two sections; reply shape ${replyShape(reply.data)}`);
-  }
   if (isEmptyNote(draft.note) && words > EMPTY_NOTE_RETRY_WORDS) {
     try {
       const second = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt + EMPTY_NOTE_NUDGE, 4000, "note");
@@ -399,6 +397,12 @@ export async function generateNote(ctx: AiContext, input: NoteInput): Promise<Ge
 
   const first: string[] = [];
   const checks: string[] = [];
+  // Nothing the model wrote may vanish without a word. Counted before tidying, which drops filler on purpose.
+  const placed = normaliseNote(reply.data, input.format).sections.reduce((n, x) => n + x.lines.length, 0);
+  if (countReplyLines(reply.data) > placed) {
+    console.error(`physio ai: note lines could not be placed; reply shape ${replyShape(reply.data)}`);
+    first.push("Part of the drafted note could not be placed in a section, so something may be missing. Compare the note with the transcript, or write it again.");
+  }
   if (isEmptyNote(draft.note)) {
     draft.visit_summary = "";
     first.push(

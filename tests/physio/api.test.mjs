@@ -1403,6 +1403,10 @@ test("real AI: canned speech, real note, plan and document", { skip: REAL_AI ? f
   // Invented patient: safe to print, and the only way to judge what the model wrote.
   console.log(`real note (${noted.llm_model}): ${JSON.stringify({ sections: noted.note.sections, needs_review: noted.needs_review, visit_summary: noted.visit_summary, heard: noted.segments.map((g) => g.text.slice(0, 40)) })}`);
   const lineCount = noted.note.sections.reduce((n, s) => n + s.lines.length, 0);
+  for (const key of ["subjective", "objective", "treatment", "plan"]) {
+    assert.ok(noted.note.sections.find((s) => s.key === key).lines.length > 0, `The consult has something for ${key}, so the real note must too`);
+  }
+  assert.match(JSON.stringify(noted.note), /120/, "The measured knee flexion is in the note");
   assert.ok(lineCount >= 4, `The real note is not empty (at least 4 lines from a 12-line consult); got ${lineCount}`);
   assert.ok(noted.visit_summary.length > 0 && !noted.visit_summary.includes("[?]"), "The real note has a patient-safe visit summary");
   const plan = expectOk(await ai.generatePlan(pat.id), "The real model drafts the plan").plan;
