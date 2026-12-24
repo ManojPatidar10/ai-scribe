@@ -350,6 +350,18 @@ const MIN_WORDS = 3;
 const EMPTY_NOTE_RETRY_WORDS = 40;
 const ASSIST_MIN_WORDS = 12;
 
+/** The shape of a reply for the log: key names and line counts only, never text. */
+export function replyShape(v: unknown, depth = 0): string {
+  if (Array.isArray(v)) return depth > 4 ? `[${v.length}]` : v.every((x) => typeof x === "string") ? `[${v.length} text]` : `[${v.slice(0, 12).map((x) => replyShape(x, depth + 1)).join(",")}]`;
+  if (typeof v === "object" && v !== null) {
+    return `{${Object.entries(v).slice(0, 12).map(([k, x]) => {
+      const name = /^[a-z_]{1,30}$/i.test(k) ? k : "?";
+      return name === "key" && typeof x === "string" && /^[a-z0-9_-]{1,30}$/i.test(x) ? `key=${x}` : `${name}:${replyShape(x, depth + 1)}`;
+    }).join(",")}}`;
+  }
+  return typeof v;
+}
+
 function readNote(data: Record<string, unknown>, input: NoteInput): NoteDraft {
   return {
     note: tidyModelNote(normaliseNote(data, input.format)),
@@ -372,6 +384,9 @@ export async function generateNote(ctx: AiContext, input: NoteInput): Promise<Ge
   const prompt = buildNoteUserPrompt({ ...input, transcript, mode: input.mode === "dictation" ? "dictation" : "live" });
   let reply = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt, 4000, "note");
   let draft = readNote(reply.data, input);
+  if (words > EMPTY_NOTE_RETRY_WORDS && draft.note.sections.filter((x) => x.lines.length).length < 2) {
+    console.error(`physio ai: a long transcript filled fewer than two sections; reply shape ${replyShape(reply.data)}`);
+  }
   if (isEmptyNote(draft.note) && words > EMPTY_NOTE_RETRY_WORDS) {
     try {
       const second = await callModel(ctx, NOTE_SYSTEM_PROMPT, prompt + EMPTY_NOTE_NUDGE, 4000, "note");
