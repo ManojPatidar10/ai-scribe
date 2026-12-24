@@ -1400,13 +1400,13 @@ test("real AI: canned speech, real note, plan and document", { skip: REAL_AI ? f
   const noted = expectOk(await ai.writeNote(ses.id), "The real model writes the note").session;
   expectSessionDetail(noted, "real-model SessionDetail");
   assert.ok(["anthropic", "sarvam"].includes(noted.llm_provider), `With x-fake-ai: speech the real writer runs (llm_provider anthropic|sarvam); got ${noted.llm_provider}`);
+  // Invented patient: safe to print, and the only way to judge what the model wrote.
+  console.log(`real note (${noted.llm_model}): ${JSON.stringify({ sections: noted.note.sections, needs_review: noted.needs_review, visit_summary: noted.visit_summary, heard: noted.segments.map((g) => g.text.slice(0, 40)) })}`);
   const lineCount = noted.note.sections.reduce((n, s) => n + s.lines.length, 0);
   assert.ok(lineCount >= 4, `The real note is not empty (at least 4 lines from a 12-line consult); got ${lineCount}`);
   assert.ok(noted.visit_summary.length > 0 && !noted.visit_summary.includes("[?]"), "The real note has a patient-safe visit summary");
   const plan = expectOk(await ai.generatePlan(pat.id), "The real model drafts the plan").plan;
   expectPlan(plan, "real-model Plan");
-  // Invented patient: safe to print, and the only way to judge what the model wrote.
-  console.log(`real note: ${JSON.stringify(noted.note.sections)}`);
   console.log(`real plan: ${JSON.stringify(plan)}`);
   assert.ok(plan.exercises.length > 0, "The real plan has the home exercises said in the consult");
   const doc = expectOk(await ai.post(`/patients/${pat.id}/documents`, { type: "gp_letter", session_id: ses.id }), "The real model drafts a GP letter").document;

@@ -38,6 +38,10 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      only:
+        description: Run only the API tests whose name matches this (empty runs all)
+        type: string
+        default: ""
   push:
     branches: [main]
     paths: ["tests/physio/RUN-LIVE"]
@@ -133,13 +137,14 @@ jobs:
       - name: Run the API tests against the deployed backend
         working-directory: tests
         env:
+          ONLY: ${{ inputs.only }}
           PHYSIO_REAL_AI: ${{ needs.options.outputs.real_ai == 'yes' && '1' || '0' }}
           PHYSIO_RESULTS_FILE: ${{ github.workspace }}/tests/api-results.json
         run: |
           set -o pipefail
           node --test --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=tap --test-reporter-destination=api-results.tap \
-            physio/api.test.mjs
+            ${ONLY:+--test-name-pattern="$ONLY"} physio/api.test.mjs
       - name: Summarise the API tests
         if: always()
         working-directory: tests
