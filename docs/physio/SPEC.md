@@ -84,8 +84,8 @@ key) reads or writes them. See the migration for exact columns. Summary:
 - `physio_audit` (at, clinic_id, practitioner_id, action, entity, entity_id, meta)
 - Storage bucket `physio-videos` (private, 40 MB per file, mp4/quicktime/webm).
 - SQL functions (call with `rpc`): `get_app_secret(secret_name)` reads a Vault secret;
-  `set_app_secret(secret_name, secret_value)` writes `soniox_api_key` or `anthropic_api_key`
-  only; `physio_add_usage(p_practitioner, p_day, p_audio, p_generations)` adds to the
+  `set_app_secret(secret_name, secret_value)` writes `sarvam_api_key`, `soniox_api_key`
+  or `anthropic_api_key` only; `physio_add_usage(p_practitioner, p_day, p_audio, p_generations)` adds to the
   day's counters atomically and returns the new totals `{ audio_seconds, generations }`.
 
 Vault secrets used: `sarvam_api_key`, `soniox_api_key` (may be absent),
@@ -146,7 +146,7 @@ So: every import must be a relative path with the `.ts` extension, or an `npm:` 
 | `index.ts` | backend-core | Router and every HTTP handler |
 | `db.ts` | backend-core | Supabase clients, `getSecret`, audit, usage caps |
 | `auth.ts` | backend-core | signup, login, refresh, token check, GitHub OIDC check |
-| `speech.ts` | backend-core | `transcribe(wav)`: Soniox if a key exists, else Sarvam (`en-IN`) |
+| `speech.ts` | backend-core | `transcribe(wav)`: Sarvam (`en-IN`); Soniox only with `PHYSIO_SPEECH_PROVIDER=soniox` and a key |
 | `formats.ts` | backend-ai | Built-in note formats, format validation |
 | `prompts.ts` | backend-ai | System prompts, prompt builders, normalisers (pure, no network) |
 | `ai.ts` | backend-ai | Model calls and the functions listed below |
@@ -193,7 +193,7 @@ Public
 
 | Method and path | Body | Answer |
 |---|---|---|
-| GET `/health` | | `{ ok, version, speech_provider: "soniox"\|"sarvam", writing_provider: "anthropic"\|"sarvam" }` |
+| GET `/health` | | `{ ok, version, speech_provider: "soniox"\|"sarvam", speech_ready, writing_provider: "anthropic"\|"sarvam" }` |
 | POST `/auth/signup` | `{ name, email, password, invite_code?, clinic_name?, join_code? }` | `{ session, practitioner }` |
 | POST `/auth/login` | `{ email, password }` | `{ session, practitioner }` |
 | POST `/auth/refresh` | `{ refresh_token }` | `{ session }` |
@@ -252,8 +252,8 @@ Admin
 
 | Method and path | Body | Answer |
 |---|---|---|
-| POST `/admin/keys/check` | `{ soniox_sha256?, anthropic_sha256? }` | `{ soniox: "same"\|"different"\|"missing", anthropic: ... }` compares with the SHA-256 (hex) of what is stored |
-| POST `/admin/keys` | `{ soniox_api_key?, anthropic_api_key? }` | `{ soniox: "stored, key accepted"\|"stored, key rejected"\|"not sent", anthropic: ... }` never echo a key |
+| POST `/admin/keys/check` | `{ sarvam_sha256?, soniox_sha256?, anthropic_sha256? }` | `{ sarvam: ..., soniox: "same"\|"different"\|"missing", anthropic: ... }` compares with the SHA-256 (hex) of what is stored |
+| POST `/admin/keys` | `{ sarvam_api_key?, soniox_api_key?, anthropic_api_key? }` | `{ sarvam: ..., soniox: "stored, key accepted"\|"stored, key rejected"\|"not sent", anthropic: ... }` never echo a key |
 | POST `/admin/test-account` | | `{ email, password, clinic_id }` |
 | POST `/admin/test-cleanup` | `{ older_than_minutes? }` | `{ deleted_clinics }` |
 
@@ -553,7 +553,7 @@ Migration `0011_physio_production.sql`.
 - Settings: `ANTHROPIC_MODEL` sets one model for every task; `PHYSIO_MODEL_NOTE`, `PHYSIO_MODEL_PLAN`, `PHYSIO_MODEL_DOCUMENT`, `PHYSIO_MODEL_ASSIST`, `PHYSIO_MODEL_EXERCISE`, `PHYSIO_MODEL_DAY`, `PHYSIO_MODEL_MEMORY` set one task and win over it.
 - Prompt caching: the system prompt is marked for reuse on every call. The live assistant's transcript is sent in blocks cut at fixed marks (every 6,000 characters), so each call repeats the earlier blocks exactly and only the newest lines are new. If Claude refuses a request (400) it is asked once more without the marks.
 - Token counts for every paid call go to `physio_ai_usage` (day, clinic, person, task, model). No text is stored.
-- No second company by default: when Claude fails, the call fails (the person tries again). Sarvam is asked only with `PHYSIO_WRITING_FALLBACK=sarvam`. The same for speech with `PHYSIO_SPEECH_FALLBACK=sarvam`. Without a Soniox or Anthropic key, Sarvam is still the only service, as before.
+- No second company by default: when Claude fails, the call fails (the person tries again). Sarvam is asked only with `PHYSIO_WRITING_FALLBACK=sarvam`. The same for speech with `PHYSIO_SPEECH_FALLBACK=sarvam`. Speech runs on Sarvam (decided 24 Dec 2026); without an Anthropic key Sarvam writes too.
 
 ### New routes
 | Route | Who | What |

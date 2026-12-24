@@ -704,7 +704,7 @@ export async function startMock(options = {}) {
   const routes = [];
   const route = (method, pattern, auth, handler, extra = {}) => routes.push({ method, pattern, parts: pattern.split("/").filter(Boolean), auth, handler, key: `${method} ${pattern}`, ...extra });
 
-  route("GET", "/health", "public", () => ({ ok: true, version: "mock", speech_provider: "soniox", writing_provider: "anthropic", errors_last_hour: 0, mock: true }));
+  route("GET", "/health", "public", () => ({ ok: true, version: "mock", speech_provider: "sarvam", speech_ready: true, writing_provider: "anthropic", errors_last_hour: 0, mock: true }));
 
   // -- accounts (the same checks, in the same order, as auth.ts)
 

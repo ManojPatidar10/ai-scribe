@@ -565,14 +565,14 @@ function RecordScreen({ id }) {
 
           <p class="muted small">
             ${recording || phase === "paused"
-              ? "The screen stays on while you record. The audio is turned into text and then discarded."
+              ? "The screen stays on while you record. The audio is turned into text, and we do not store it."
               : phase === "ready" || phase === "starting"
                 ? hasEarlier
                   ? fmtDuration(seconds) + " is already recorded. New audio is added to the same transcript."
                   : live
-                    ? "Put the device between you and " + patientName.split(/\s+/)[0] + ". The audio is turned into text and then discarded."
-                    : "Say what you would write, in any order. The audio is turned into text and then discarded."
-                : "The audio is discarded once it is text. Only the text below is kept."}
+                    ? "Put the device between you and " + patientName.split(/\s+/)[0] + ". The audio is turned into text, and we do not store it."
+                    : "Say what you would write, in any order. The audio is turned into text, and we do not store it."
+                : "We do not store the audio. Only the text below is kept."}
           </p>
         </section>
 

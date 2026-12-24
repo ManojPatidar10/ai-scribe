@@ -23,7 +23,7 @@
 
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import {
   adminAuthHeaders, AuthRateLimitError, cleanup, clinicToday, createClient, createSignedInAccount, createTestAccount, DATE_RE, isLocalBase, login, MOCK_INVITE_CODE,
   MOCK_PORT, MOCK_SELFTEST_TOKEN, randomTag, sleep, tinyWebm, today, toneWav, totp, UUID_RE,
@@ -255,6 +255,7 @@ test("health answers without sign-in, in the contract's shape", async () => {
   expectShape(body, { ok: "boolean", version: "string", speech_provider: "string", writing_provider: "string" }, "/health");
   assert.equal(body.ok, true, "/health must say ok: true");
   assert.ok(["soniox", "sarvam"].includes(body.speech_provider), `/health speech_provider must be soniox|sarvam; got ${body.speech_provider}`);
+  assert.equal(typeof body.speech_ready, "boolean", "/health speech_ready says whether the speech key is stored");
   assert.ok(["anthropic", "sarvam"].includes(body.writing_provider), `/health writing_provider must be anthropic|sarvam; got ${body.writing_provider}`);
 });
 
@@ -1407,6 +1408,24 @@ test("real AI: canned speech, real note, plan and document", { skip: REAL_AI ? f
   assert.ok(plan.exercises.length > 0, "The real plan has the home exercises said in the consult");
   const doc = expectOk(await ai.post(`/patients/${pat.id}/documents`, { type: "gp_letter", session_id: ses.id }), "The real model drafts a GP letter").document;
   assert.ok(doc.title.length > 0 && doc.body.length > 200, "The real GP letter has a title and a body");
+});
+
+test("real speech: a spoken clip is transcribed, then the real model writes the note", { skip: REAL_AI ? false : "set PHYSIO_REAL_AI=1 to run (calls the paid speech and writing services)", timeout: 300_000 }, async () => {
+  // Synthetic voice (ffmpeg flite), made-up words: no person was recorded.
+  const wav = new Uint8Array(await readFile(new URL("./fixtures/speech.wav", import.meta.url)));
+  const dur = (wav.length - 44) / 32000;
+  const real = createClient({ base: BASE, token: A.client.token, timeoutMs: 120_000, onResult: countAuth });
+  const pat = expectOk(await real.createPatient({ name: "Real Speaker", dob: "1961-05-06", condition: "Left knee pain" }), "POST /patients works").patient;
+  const ses = expectOk(await real.createSession({ patient_id: pat.id, mode: "live", format_id: "followup", consent: { given: true, method: "verbal" } }), "POST /sessions works").session;
+  const r = expectOk(await real.transcribe(ses.id, { seq: 0, start: 0, dur, wav }), "The real speech service transcribes the clip");
+  assert.equal(r.provider, "sarvam", "Speech runs on Sarvam");
+  console.log(`real speech transcript: ${r.text}`);
+  assert.match(r.text, /knee/i, "The transcript has the word knee");
+  assert.match(r.text, /stairs/i, "The transcript has the word stairs");
+  const noted = expectOk(await real.writeNote(ses.id), "The real model writes the note from the real transcript").session;
+  expectSessionDetail(noted, "real-speech SessionDetail");
+  assert.match(JSON.stringify(noted.note), /knee/i, "The note is about the knee");
+  console.log(`real speech note (${noted.llm_provider}): ${JSON.stringify(noted.note.sections)}`);
 });
 
 // ---------------------------------------------------------------- budget

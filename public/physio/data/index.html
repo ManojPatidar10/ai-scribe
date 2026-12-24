@@ -28,8 +28,8 @@
       <ul>
         <li><strong>Stored in Australia.</strong> Patient records, notes, transcripts, plans, letters, files and exercise videos are stored in Sydney.</li>
         <li><strong>Processed overseas.</strong> Audio is turned into text, and text is turned into drafts, on servers outside Australia.</li>
-        <li><strong>Audio is not kept.</strong> A recording is sent in short parts, turned into text and discarded. The text is what is kept.</li>
-        <li><strong>Not sold, not used for advertising.</strong> We do not use your records to train AI models.</li>
+        <li><strong>We do not keep audio.</strong> A recording is sent in short parts, turned into text and discarded from our servers. The text is what we keep. The speech service has its own rules, below.</li>
+        <li><strong>Not sold, not used for advertising.</strong> We do not use your records to train AI models. The speech service has its own policy on training, below.</li>
       </ul>
 
       <h2>Every service that handles the data</h2>
@@ -40,8 +40,8 @@
           </thead>
           <tbody>
             <tr><td>Supabase</td><td>Database, file storage, sign-in, and the app's backend</td><td>All records and accounts</td><td>Sydney, Australia</td></tr>
-            <tr><td>Soniox</td><td>Turns audio into text</td><td>Audio of the session, in parts of up to 30 seconds</td><td>Outside Australia (United States)</td></tr>
-            <tr><td>Anthropic (Claude)</td><td>Drafts the note, plan, letters and live prompts</td><td>The transcript and the parts of the patient's record needed for the draft</td><td>Outside Australia (the location can vary)</td></tr>
+            <tr><td>Sarvam AI</td><td>Turns audio into text. Also drafts the note, plan, letters and live prompts when Claude is not switched on</td><td>Audio of the session, in parts of up to 30 seconds. When it drafts, the transcript and the parts of the record needed for the draft</td><td>Outside Australia (India; its terms allow transfer to other countries)</td></tr>
+            <tr><td>Anthropic (Claude)</td><td>Drafts the note, plan, letters and live prompts, when switched on</td><td>The transcript and the parts of the patient's record needed for the draft</td><td>Outside Australia (the location can vary)</td></tr>
             <tr><td>Vercel</td><td>Delivers the app's pages to the browser</td><td>No patient records. Like any web host, it sees the address of the device that asks for a page</td><td>Worldwide network</td></tr>
             <tr><td>Google</td><td>Sign-in, only for people who choose "Continue with Google"</td><td>That person's name and email address</td><td>Google's own locations</td></tr>
           </tbody>
@@ -52,16 +52,17 @@
       <ul>
         <li>The patient's agreement is recorded before a live session can start. Without it, the app does not record.</li>
         <li>The device sends the audio in short parts. Each part is turned into text and the audio is not stored on our servers.</li>
-        <li>Each part we upload to Soniox is deleted from Soniox as soon as its text comes back.</li>
+        <li>How long Sarvam AI keeps what it receives depends on the retention setting of our account with it, described below.</li>
         <li>If a part cannot be sent, it waits on the recording device until it can, and is removed after sending, after a week, or at sign-out.</li>
       </ul>
 
       <h2>What the two overseas services say about the data</h2>
       <ul>
-        <li>Soniox states that content sent to its API is not used to train or improve its models. <a href="https://soniox.com/docs/stt/data-residency" rel="noopener">Soniox: data residency</a>. An Australian region is not available yet.</li>
+        <li>Sarvam AI's privacy policy says it can use content sent to it to train and improve its models unless the customer opts out, and that it may process data outside India. Its documentation says API data is kept until the customer sets a retention period, which can be none. <a href="https://www.sarvam.ai/privacy-policy" rel="noopener">Sarvam AI: privacy policy</a>, <a href="https://docs.sarvam.ai/api/platform/data-retention" rel="noopener">Sarvam AI: data retention</a>.</li>
+        <li><strong>During the pilot build, use made-up patients only.</strong> Do not record a real patient until we have confirmed here that training is opted out and retention is set to none.</li>
         <li>Anthropic's documentation says prompts and outputs sent to its API are not retained by default, that content flagged by its safety systems can be kept for longer, and that retained data is not used for model training without permission. <a href="https://platform.claude.com/docs/en/manage-claude/api-and-data-retention" rel="noopener">Anthropic: API and data retention</a>.</li>
       </ul>
-      <p>We checked both pages on 21 December 2026. Read them for the current detail.</p>
+      <p>We checked Sarvam AI's pages on 24 December 2026 and Anthropic's on 21 December 2026. Read them for the current detail.</p>
 
       <h2>Who can see a clinic's records</h2>
       <ul>

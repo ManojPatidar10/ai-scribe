@@ -331,7 +331,7 @@ function NewSession({ query }) {
                   </label>
                 </div>
               </div>
-              <p class="muted small">The audio is turned into text and then discarded. Only the text and the note are kept.</p>
+              <p class="muted small">The audio is turned into text. We do not store it: only the text and the note are kept here.</p>
             </fieldset>`
           : html`<div class="stack tight">
               <h2>Consent</h2>

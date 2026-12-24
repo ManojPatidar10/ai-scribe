@@ -5,8 +5,10 @@
 # signs a short-lived identity token for this repository's main branch; no shared
 # password is involved. A key is only sent when it differs from what is already stored.
 #
-# To use: add repository secrets SONIOX_API_KEY and ANTHROPIC_API_KEY (Settings ->
-# Secrets and variables -> Actions). This runs every 30 minutes, or press "Run workflow".
+# To use: add repository secret SARVAM_API_KEY (speech, and writing when there is no
+# Anthropic key) and, for better notes, ANTHROPIC_API_KEY (Settings -> Secrets and
+# variables -> Actions). SONIOX_API_KEY is copied too but is not used unless the backend
+# is switched to Soniox (see supabase/functions/physio/speech.ts). This runs every 30 minutes, or press "Run workflow".
 name: Sync API keys
 
 on:
@@ -31,30 +33,34 @@ jobs:
     timeout-minutes: 5
     env:
       API: https://ikqkelvxelclsrsyngez.supabase.co/functions/v1/physio
+      SARVAM_RAW: ${{ secrets.SARVAM_API_KEY }}
       SONIOX_RAW: ${{ secrets.SONIOX_API_KEY }}
       ANTHROPIC_RAW: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
       - name: Send keys that changed
         run: |
           set -euo pipefail
+          SARVAM=$(printf '%s' "${SARVAM_RAW:-}" | tr -d '[:space:]')
           SONIOX=$(printf '%s' "${SONIOX_RAW:-}" | tr -d '[:space:]')
           ANTHROPIC=$(printf '%s' "${ANTHROPIC_RAW:-}" | tr -d '[:space:]')
-          if [ -z "${SONIOX}${ANTHROPIC}" ]; then
-            echo "No SONIOX_API_KEY or ANTHROPIC_API_KEY in GitHub Secrets yet. Nothing to do."
+          if [ -z "${SARVAM}${SONIOX}${ANTHROPIC}" ]; then
+            echo "No SARVAM_API_KEY, SONIOX_API_KEY or ANTHROPIC_API_KEY in GitHub Secrets yet. Nothing to do."
             exit 0
           fi
           sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
           TOKEN=$(curl -sS --fail -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=physio-admin" | jq -r .value)
           echo "::add-mask::${TOKEN}"
           CHECK=$(jq -n \
+            --arg v "$( [ -n "$SARVAM" ] && sha "$SARVAM" || true )" \
             --arg s "$( [ -n "$SONIOX" ] && sha "$SONIOX" || true )" \
             --arg a "$( [ -n "$ANTHROPIC" ] && sha "$ANTHROPIC" || true )" \
-            '{soniox_sha256: $s, anthropic_sha256: $a} | with_entries(select(.value != ""))')
+            '{sarvam_sha256: $v, soniox_sha256: $s, anthropic_sha256: $a} | with_entries(select(.value != ""))')
           STATE=$(curl -sS --fail-with-body -X POST "${API}/admin/keys/check" \
             -H "Authorization: Bearer ${TOKEN}" -H "content-type: application/json" -d "${CHECK}")
           echo "Stored keys compared with GitHub Secrets: ${STATE}"
-          BODY=$(jq -n --arg s "$SONIOX" --arg a "$ANTHROPIC" --argjson st "${STATE}" \
-            '(if $s != "" and $st.soniox != "same" then {soniox_api_key: $s} else {} end)
+          BODY=$(jq -n --arg v "$SARVAM" --arg s "$SONIOX" --arg a "$ANTHROPIC" --argjson st "${STATE}" \
+            '(if $v != "" and $st.sarvam != "same" then {sarvam_api_key: $v} else {} end)
+             + (if $s != "" and $st.soniox != "same" then {soniox_api_key: $s} else {} end)
              + (if $a != "" and $st.anthropic != "same" then {anthropic_api_key: $a} else {} end)')
           if [ "${BODY}" = "{}" ]; then
             echo "Keys are already up to date."

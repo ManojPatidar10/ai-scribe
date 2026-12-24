@@ -173,3 +173,22 @@ export async function translateText(
   const data = await res.json();
   return typeof data?.translated_text === "string" ? data.translated_text.trim() : "";
 }
+
+/** One tiny request (a single output token) to see whether Sarvam accepts a key. Used by /admin/keys. */
+export async function checkSarvamKey(key: string): Promise<"accepted" | "rejected" | "unknown"> {
+  try {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "api-subscription-key": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: CHAT_MODEL, max_tokens: 1, messages: [{ role: "user", content: "Hi" }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 401 || res.status === 403) return "rejected";
+    // 402 means the key is good but the account has no credits.
+    if (res.ok || res.status === 402) return "accepted";
+    return "unknown";
+  } catch (_) {
+    return "unknown";
+  }
+}

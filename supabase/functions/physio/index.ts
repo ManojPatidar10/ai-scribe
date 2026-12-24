@@ -80,7 +80,8 @@ import {
   signup,
   sleep,
 } from "./auth.ts";
-import { activeSpeechProvider, checkSonioxKey, transcribe } from "./speech.ts";
+import { checkSarvamKey } from "../scribe/sarvam.ts";
+import { activeSpeechProvider, checkSonioxKey, speechReady, transcribe } from "./speech.ts";
 import { FAKE_TRANSCRIPT_LINES, fakeNote } from "./fake.ts";
 import {
   FRONT_DESK_PATIENT_FIELDS,
@@ -114,7 +115,7 @@ import {
   updateMemory,
 } from "./ai.ts";
 
-const VERSION = "physio-1.10.0";
+const VERSION = "physio-1.11.0";
 
 const MAX_JSON_BYTES = 400 * 1024;
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
@@ -625,11 +626,13 @@ async function startGeneration(req: Request, p: Practitioner): Promise<AiContext
 // ---------------------------------------------------------------- health
 
 async function health() {
-  const [speech, writing, errors] = await Promise.allSettled([activeSpeechProvider(), getSecret("anthropic_api_key"), errorsLastHour()]);
+  const [speech, ready, writing, errors] = await Promise.allSettled([activeSpeechProvider(), speechReady(), getSecret("anthropic_api_key"), errorsLastHour()]);
   return {
     ok: true,
     version: VERSION,
     speech_provider: speech.status === "fulfilled" ? speech.value : "unknown",
+    // False until the speech service's key is stored: the app opens but cannot transcribe.
+    speech_ready: ready.status === "fulfilled" ? ready.value : null,
     writing_provider: writing.status === "fulfilled" ? (writing.value ? "anthropic" : "sarvam") : "unknown",
     // Server errors logged in the last hour (null when the database could not be asked). The uptime check reads it.
     errors_last_hour: errors.status === "fulfilled" ? errors.value : null,
@@ -2481,7 +2484,7 @@ async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-type StoredKey = "soniox_api_key" | "anthropic_api_key";
+type StoredKey = "sarvam_api_key" | "soniox_api_key" | "anthropic_api_key";
 
 async function compareStoredKey(name: StoredKey, given: unknown): Promise<"same" | "different" | "missing"> {
   clearSecretCache(name);
@@ -2494,6 +2497,7 @@ async function compareStoredKey(name: StoredKey, given: unknown): Promise<"same"
 
 async function adminKeysCheck(body: Row) {
   return {
+    sarvam: await compareStoredKey("sarvam_api_key", body.sarvam_sha256),
     soniox: await compareStoredKey("soniox_api_key", body.soniox_sha256),
     anthropic: await compareStoredKey("anthropic_api_key", body.anthropic_sha256),
   };
@@ -2533,10 +2537,12 @@ async function storeAndCheck(name: StoredKey, key: string | null, check: (key: s
 }
 
 async function adminKeys(body: Row) {
-  // Both values are checked for shape before either is stored.
+  // Every value is checked for shape before any is stored.
+  const sarvam = sentKey(body, "sarvam_api_key", "Sarvam");
   const soniox = sentKey(body, "soniox_api_key", "Soniox");
   const anthropic = sentKey(body, "anthropic_api_key", "Anthropic");
   const answer = {
+    sarvam: await storeAndCheck("sarvam_api_key", sarvam, checkSarvamKey),
     soniox: await storeAndCheck("soniox_api_key", soniox, checkSonioxKey),
     anthropic: await storeAndCheck("anthropic_api_key", anthropic, checkAnthropicKey),
   };

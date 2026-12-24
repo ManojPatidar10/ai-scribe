@@ -1,9 +1,11 @@
 // Speech to text for one audio chunk (16 kHz mono WAV, at most 30 seconds).
 //
-//   - Soniox when Vault holds `soniox_api_key`.
-//   - Otherwise Sarvam (`en-IN`). With a Soniox key stored, a chunk Soniox fails on is
-//     reported as failed (the app keeps it and sends it again); it goes to Sarvam only
-//     when PHYSIO_SPEECH_FALLBACK=sarvam, so audio is not sent to a second company unasked.
+//   - Sarvam (`en-IN`), using Vault `sarvam_api_key`. This is the service in use.
+//   - Soniox only when the operator sets PHYSIO_SPEECH_PROVIDER=soniox and Vault holds
+//     `soniox_api_key`. Storing a Soniox key alone changes nothing. A chunk Soniox fails
+//     on is reported as failed (the app keeps it and sends it again); it goes to Sarvam
+//     only when PHYSIO_SPEECH_FALLBACK=sarvam, so audio never reaches a second company unasked.
+//     Before switching, correct public/physio/data (it names the speech service).
 //   - For test clinics in fake mode: a canned line, no paid call.
 //
 // The audio is passed to the speech service and never stored here. What we upload to
@@ -31,9 +33,20 @@ const SONIOX_POLL_MS = 400;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** The Soniox key when the operator has chosen Soniox and stored one; otherwise null (Sarvam is used). */
+async function chosenSonioxKey(): Promise<string | null> {
+  if ((Deno.env.get("PHYSIO_SPEECH_PROVIDER") ?? "").trim().toLowerCase() !== "soniox") return null;
+  return await getSecret("soniox_api_key");
+}
+
 /** Which speech service a chunk would go to right now. Used by /health. */
 export async function activeSpeechProvider(): Promise<"soniox" | "sarvam"> {
-  return (await getSecret("soniox_api_key")) ? "soniox" : "sarvam";
+  return (await chosenSonioxKey()) ? "soniox" : "sarvam";
+}
+
+/** True when the service in use has a key stored, so recording can work. Used by /health. */
+export async function speechReady(): Promise<boolean> {
+  return !!((await chosenSonioxKey()) ?? (await getSecret("sarvam_api_key")));
 }
 
 /**
@@ -165,7 +178,7 @@ export async function checkSonioxKey(key: string): Promise<"accepted" | "rejecte
 export async function transcribe(wav: Uint8Array, opts: TranscribeOptions = {}): Promise<{ text: string; provider: SpeechProvider }> {
   if (opts.fake) return { text: fakeTranscript(opts.seq ?? 0), provider: "fake" };
 
-  const sonioxKey = await getSecret("soniox_api_key");
+  const sonioxKey = await chosenSonioxKey();
   if (isDigitalSilence(wav)) return { text: "", provider: sonioxKey ? "soniox" : "sarvam" };
 
   let sonioxFailure: HttpError | null = null;

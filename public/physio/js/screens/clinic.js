@@ -786,7 +786,7 @@ function Safety({ settings, onSaved }) {
     </label>
     ${failure ? html`<${Notice} kind="bad">${failure}<//>` : null}
     <p class="small muted">
-      Recorded audio is turned into text and discarded: the server never stores it. A part that could not be sent waits on the recording device, for a week at most, and is
+      Recorded audio is turned into text: our server never stores it. A part that could not be sent waits on the recording device, for a week at most, and is
       removed once it is sent or the person signs out. Only the transcript and the note are kept. Signed notes are never deleted by these settings.
     </p>
   </section>`;

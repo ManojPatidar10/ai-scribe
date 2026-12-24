@@ -67,7 +67,7 @@ export function dbFail(where: string, error: { code?: string; message?: string }
 // ---------------------------------------------------------------- secrets (Supabase Vault)
 
 /** Keys that the key-sync job can replace at any time are re-read after a minute. */
-const SHORT_LIVED = new Set(["soniox_api_key", "anthropic_api_key"]);
+const SHORT_LIVED = new Set(["sarvam_api_key", "soniox_api_key", "anthropic_api_key"]);
 const SHORT_TTL_MS = 60_000;
 const LONG_TTL_MS = 5 * 60_000;
 
@@ -93,8 +93,8 @@ export function clearSecretCache(name?: string): void {
   else secretCache.clear();
 }
 
-/** Stores a speech or writing key in Vault (the SQL function allows only those two names). */
-export async function setSecret(name: "soniox_api_key" | "anthropic_api_key", value: string): Promise<void> {
+/** Stores a speech or writing key in Vault (the SQL function allows only those three names). */
+export async function setSecret(name: "sarvam_api_key" | "soniox_api_key" | "anthropic_api_key", value: string): Promise<void> {
   const { error } = await db().rpc("set_app_secret", { secret_name: name, secret_value: value });
   clearSecretCache(name);
   if (error) {
