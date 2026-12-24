@@ -196,6 +196,19 @@ test("callModel: repeated text is marked for reuse, and a refused request is ask
   assert.equal(calls.length, 2);
 });
 
+test("callModel: Claude out of credit says so, asks once, and record text never reaches the log", async () => {
+  const refused = (message) => () => ({ status: 400, body: { type: "error", error: { type: "invalid_request_error", message } } });
+  stub(refused("Your credit balance is too low to access the Anthropic API."));
+  await assert.rejects(callModel({ sarvamKey: "", anthropicKey: "k" }, "S", "U", 5), (e) => e.status === 402 && e.code === "credits_exhausted");
+  assert.equal(calls.length, 1);
+  const logged = [];
+  console.error = (m) => logged.push(m);
+  calls = [];
+  stub(refused("bad text: Margaret Hill"), refused("bad text: Margaret Hill"));
+  await assert.rejects(callModel({ sarvamKey: "", anthropicKey: "k" }, "S", "U", 5), (e) => e.code === "upstream_error");
+  assert.ok(logged.some((l) => /invalid_request_error/.test(l)) && !logged.some((l) => /Margaret/.test(l)));
+});
+
 test("callModel: token counts are reported for each paid call, and a failing recorder stops nothing", async () => {
   const seen = [];
   const reply = () => ({ body: { model: "claude-haiku-5-5-20261001", content: [{ type: "text", text: "{}" }], usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 5600, cache_creation_input_tokens: 78 } } });

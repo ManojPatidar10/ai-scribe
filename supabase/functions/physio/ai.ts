@@ -182,26 +182,40 @@ async function anthropicOnce(ctx: AiContext, body: Record<string, unknown>): Pro
   });
 }
 
+/**
+ * Why Claude refused a request, for the log and the user. The upstream sentence is logged only
+ * when it is about the account, the model or the version, so nothing from a record can reach a log.
+ */
+async function refusal(res: Response): Promise<{ noCredit: boolean; note: string }> {
+  try {
+    const body = await res.json();
+    const type = String(body?.error?.type ?? "").replace(/[^a-z_]/g, "").slice(0, 40);
+    const said = String(body?.error?.message ?? "");
+    const noCredit = /credit balance|usage limits?|billing/i.test(said);
+    const safe = noCredit || /anthropic-version|workspace|organi[sz]ation|^model:/i.test(said);
+    return { noCredit, note: `${type}${safe ? `: ${said.replace(/\s+/g, " ").slice(0, 200)}` : ""}` };
+  } catch (_) {
+    return { noCredit: false, note: "" };
+  }
+}
+
 async function anthropicJson(ctx: AiContext, system: string, user: UserPrompt, maxTokens: number, task: AiTask): Promise<ModelReply> {
   const model = modelFor(ctx, task);
   let res = await anthropicOnce(ctx, anthropicBody(model, system, user, maxTokens, true));
   if (res.status === 400) {
     // The request itself was refused. Ask once more in the plainest form, in case the reuse marks were the reason.
-    try {
-      await res.body?.cancel();
-    } catch (_) {
-      // nothing to release
+    const why = await refusal(res);
+    if (why.noCredit) {
+      console.error(`physio ai: anthropic has no credit (${why.note})`);
+      throw new HttpError(402, "credits_exhausted", "The writing service has run out of credit.");
     }
     console.error("physio ai: anthropic refused the request (status 400); asking again without reuse marks");
     res = await anthropicOnce(ctx, anthropicBody(model, system, user, maxTokens, false));
   }
   if (!res.ok) {
-    try {
-      await res.body?.cancel();
-    } catch (_) {
-      // nothing to release
-    }
-    throw new ModelFailure(`status ${res.status}`);
+    const why = await refusal(res);
+    if (why.noCredit) throw new HttpError(402, "credits_exhausted", "The writing service has run out of credit.");
+    throw new ModelFailure(`status ${res.status} ${why.note}`.trim());
   }
   const body = await res.json();
   const blocks: unknown[] = Array.isArray(body?.content) ? body.content : [];
