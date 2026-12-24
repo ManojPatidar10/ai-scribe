@@ -1405,6 +1405,9 @@ test("real AI: canned speech, real note, plan and document", { skip: REAL_AI ? f
   assert.ok(noted.visit_summary.length > 0 && !noted.visit_summary.includes("[?]"), "The real note has a patient-safe visit summary");
   const plan = expectOk(await ai.generatePlan(pat.id), "The real model drafts the plan").plan;
   expectPlan(plan, "real-model Plan");
+  // Invented patient: safe to print, and the only way to judge what the model wrote.
+  console.log(`real note: ${JSON.stringify(noted.note.sections)}`);
+  console.log(`real plan: ${JSON.stringify(plan)}`);
   assert.ok(plan.exercises.length > 0, "The real plan has the home exercises said in the consult");
   const doc = expectOk(await ai.post(`/patients/${pat.id}/documents`, { type: "gp_letter", session_id: ses.id }), "The real model drafts a GP letter").document;
   assert.ok(doc.title.length > 0 && doc.body.length > 200, "The real GP letter has a title and a body");
